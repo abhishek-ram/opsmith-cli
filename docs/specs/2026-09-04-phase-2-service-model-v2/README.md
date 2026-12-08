@@ -113,3 +113,39 @@ This phase invalidates more of the skill than any other, because it replaces the
 - **2e.** `release` trusts the working directory's copy. A checkout whose copy is older than the machine's, because another checkout or CI ran `update` since, deploys the older file and undoes that update. Keeping the file committed avoids this; whether it stays committed is phase 3's to decide.
 - Users who hand-edited the LLM-generated compose file lose those edits on the first `release` or `update` after upgrading. The changelog must say so, `compose diff` shows the change, and the compose override file from phase 3, shipped in the same release, is where such edits go.
 - The split adds eight merge points where the tree must be coherent. The mitigation is the rule at the top and the stopgaps above: tests are green, and a v1 project still deploys, after every part.
+
+## As built
+
+A part's spec stops changing once the part lands. Where the code departs from it is recorded here instead, part by part, so that a later part is built against what exists rather than what was planned. Before starting a part, read the entries for the parts it depends on.
+
+### 2a: eight deviations from [the spec](2a-schema-v2-and-upgrade.md)
+
+**`config.upgrade` is asked before the work, not at the first save.** Every save comes after the work it records - `env create` saves once it has deployed, `destroy` once it has torn down - so a refusal there would leave the cloud and the file disagreeing. `confirm_config_upgrade` in `core/config.py` is called first thing by `create_environment`, `update`, `destroy_environment` and a `setup` rescan, and declining is `InteractionCancelled` before anything has happened. `DeploymentConfig.save` writes the backup itself, from the original text kept by `load`, so a strategy's own save needs nothing. The key is in `TRANSIENT_KEYS`.
+
+**The provider/dependency-type compatibility check is still a warning**, though the spec lists it among the rules: an error would reject v1 configurations that validate today, which breaks the phase's first acceptance criterion. **The duplicate-provider rule is kept** beside the new instance-uniqueness rule, because until 2d the model writes the compose file from one snippet per provider and two `postgresql` instances would collide; drop it when rendering is by instance.
+
+**`ServiceInfo` has `ports`**, which the spec does not: the rule "a route's port is `service_port` or another port the container serves" cannot be checked without a field listing the others. **`Route` has `timeout_s`**, also not in the spec: a per-route proxy timeout belongs in the configuration, where every strategy can render it, rather than in an ejected `traefik.yml`, which would also need a compose override naming the renderer's internal service names. It is accepted and validated here; the 2c spec was amended to render it, since 2c has not been built.
+
+The structural rules are `ConfigIssue` checks in `core/config.py` (`check_service`, `check_config_structure`), not pydantic validators in `types.py`, because a model validator reports the model's location and acceptance criterion 3 wants the field's. Only single-object shape rules (`FileMount`, `HealthCheck`) are pydantic. Two rules were added beside the spec's: a `WORKER` cannot have routes, and a `STATIC_SITE` cannot have an image source.
+
+The dict-level upgrade lives in `core/upgrade.py`, re-exported by `core/config.py` as `upgrade_config`, because `types.py` upgrades the state file's snapshots on load and could not import `core/config.py`, which imports it.
+
+Change detection reports changed fields under a new `fields_modified` key, as `services.<slug>.<field>` and `infra.<instance>.<field>`, rather than changing the shape of `services_modified`; the six existing keys still decide whether there is anything to do.
+
+**A rescan keeps every slug the model kept**, which the spec does not mention: detection rebuilt every slug from `<language>_<type>`, and after the rename that would have turned `python_backend_api_1` into `python_web_service_1` and orphaned what it names.
+
+### 2b: seven deviations from [the spec](2b-references-secrets-and-providers.md)
+
+**`validate_references` returns `ConfigIssue`s, not `ReferenceError`s**, which would shadow a Python builtin; a `ConfigIssue` is what `config validate` reports anyway. It does the whole template walk - the grammar, every reference, and where and how `secret()` is called - and `secret_keys` reads the same walk. The duplicate-key rule and the settings rule are in `core/config.py`.
+
+**The grammar is narrower than "Jinja2, expression-only".** An expression is a reference, a string or number literal (`{{ '{{' }}` is how a literal brace is written), or `secret()` with literal arguments; filters, operators, method calls, `none`/`true`/`false` and `{% %}` blocks are refused. Every strategy has to render what is accepted, and a narrow grammar can widen without breaking a configuration where a wide one cannot narrow. Rendering uses an immutable sandbox with `StrictUndefined` and a `finalize` that refuses `None`, against nested `SimpleNamespace`s rather than dicts, so `infra.items` is an instance and not a dict method.
+
+**"Must resolve" means "has a value".** Besides unknown names, validation refuses an attribute that binds to null for its provider (`infra.redis.password`, decided by `InfraProviderSpec.binds`), `services.<slug>` of a static site, `services.<slug>.port` without a `service_port`, `domains.<slug>` of a service with neither routes nor `STATIC_SITE` - 2d's domains-by-routes rule - and any `inputs.*` until phase 5 declares inputs. Each would otherwise render as nothing, or as "None".
+
+**`answers` is keyed by the bare `.env` key**, not `envvar.<KEY>`, so infra credentials, generated values and prompted values share one mapping in the shape of the env file; 2d builds it from the answer store. `resolve_env_vars` renders a `value` that does not call `secret()` and ignores any answer for that key; reads a `secret()` value and a key with no `value` from `answers`; and raises `MissingValues` naming every key it lacks. That is a `LookupError`, so `INTERNAL`, because reaching it means the caller skipped generating or asking. 2c's previews fill in placeholders before calling, rather than passing a flag.
+
+**The monolithic bindings are in `deployment_strategies/monolithic/bindings.py`, and `monolithic` became a package** (`monolithic/strategy.py` is the old module, moved unchanged). 2c's renderer has to call the bindings and 2d's strategy imports the renderer, so living in the strategy's module would make an import cycle. The bindings also expose `infra_env_keys(dep)` - the v1 keys for the default instance, `<INSTANCE>_<KEY>` with anything not alphanumeric made `_` for any other - because 2c masks and 2d generates by those keys and no function the spec lists names them. `secret_keys(config)` stays app env vars only, as specified, and 2c unions the two for masking. MySQL's `root_password` is in `infra_env_keys` but is no `InfraBinding` field: it is generated and never referenced. Credentials in a URL are percent-encoded.
+
+**An unknown `settings` key is an error**, at `infra_deps.<i>.settings.<key>`, inside `check_infra_deps` so the setup editor applies it too. The spec lists no such rule, but without it nothing reads `settings_keys`, and a misspelt setting would be silently ignored. A v1 file has no settings.
+
+**The sizing defaults were chosen here.** The spec takes them "from the current machine-requirements prompt", which names none and never has; the registry's values are estimates for 2g to start from. And `resolve_files` renders `content` mounts only: a `source` file is not a template, and is copied by whatever has the repository path, which `resolve_files` does not take.

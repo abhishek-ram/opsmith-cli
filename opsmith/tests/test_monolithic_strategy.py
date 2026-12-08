@@ -35,7 +35,7 @@ from opsmith.core.errors import (
     UnknownEnvironment,
 )
 from opsmith.core.interaction import HeadlessInteraction
-from opsmith.deployment_strategies.monolithic import (
+from opsmith.deployment_strategies.monolithic.strategy import (
     DockerComposeContent,
     DockerComposeLogValidation,
     MonolithicDeploymentStrategy,
@@ -134,7 +134,7 @@ def registered_provider():
 def no_waiting():
     """Removes the fixed sleeps the strategy uses to let cloud resources settle."""
     with patch("opsmith.deployment_strategies.base.time.sleep"):
-        with patch("opsmith.deployment_strategies.monolithic.time.sleep"):
+        with patch("opsmith.deployment_strategies.monolithic.strategy.time.sleep"):
             yield
 
 

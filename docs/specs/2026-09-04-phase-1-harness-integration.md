@@ -178,3 +178,25 @@ opsmith agent status
 - Frontend services still need a local build toolchain on the machine running `release`; the skill must say so.
 - **The skill ships against schema v1, which phase 2 replaces.** Configs a harness authors at 0.6.0 are upgraded in memory and rewritten on the next save, which is the same path a hand-written config takes, so nothing breaks; what churns is the skill's own hand-authoring section and every harness transcript that quotes it. Mitigations: `config-schema.md` is generated, `metadata.version` pins the skill to a release, and the 1.0.0 changelog says plainly that the v1 examples are gone.
 - Shipping the agent surface before the config schema is stable means the first outside reports arrive against a schema that is about to change. That is the intended trade: the reports are worth more before phase 2 is built than after.
+
+## As built
+
+This spec stopped changing when phase 1 shipped as 0.6.0. Where the code departs from it is recorded here instead.
+
+### Nine deviations
+
+`opsmith/skill/` holds the skill's files directly, where the spec has `opsmith/skills/opsmith/`. The installed directory name comes from `SKILL_NAME` rather than from the source tree, which is one less level of repetition for the one skill that will ever ship from here.
+
+`dockerfile validate --service` is optional: with no service it checks every service built from a Dockerfile, as `config validate` checks the whole configuration. `--timeout` is the container watch only - the thirty-minute build ceiling is not configurable, because shortening it turns a slow but correct build into a false failure, which is the worst thing a validator can do.
+
+**A failing Dockerfile is `DOCKER_FAILED`, exit 4**, with the same report in `details` that a success would have carried in `result`, following `config validate` raising `InvalidConfig` on an invalid config. The case the model excuses - docker failed, but not because of the Dockerfile - is exit 0 with `ok: true`, `build_ok: false` and `dockerfile_at_fault: false`. That last field is what makes the pair legible rather than contradictory.
+
+The detector returns `DockerfileCheck`, not the spec's `DockerfileValidationResult`, which is one letter from the existing `DockerfileValidation` that carries the model's output. The command's envelope model is `DockerfileValidateResult`.
+
+**`opsmith agent *` does not require a configured model**, which needed `@no_model`; the spec does not notice that `handle_errors` demands one of every command.
+
+`agent install` edits `AGENTS.md` and `CLAUDE.md` only under `--agents-md`, not by default, and `--target` gained `auto`, which the spec's flag list does not carry, and has no `all`, which acceptance criterion 4 names. `--target` takes one harness per run, and the record accumulates across runs, so that criterion is met by one install per target, twice over. A user-scope install records itself to `~/.opsmith/agent-install.json`, not to `.opsmith/agent-install.json`: it is not about any one project and may happen outside a repository.
+
+`config validate|schema|show` return typed results now, because the generated `commands.md` names each command's result model and *an untyped JSON object* would have been the entry for the most important command in the skill's workflow. `ConfigSchemaResult.schema_document` carries a `serialization_alias`, and `_envelope_result` dumps `by_alias`, because a field named `schema` shadows a method of `BaseModel` and the envelope has always called it `schema`.
+
+`--mcp` is a documented no-op that reports that MCP configuration arrives with phase 7, rather than printing instructions for something that does not exist. And **acceptance criteria 1 and 2 are manual**: a real harness session cannot be a pytest, and `skills-ref` is not a dependency, so the frontmatter assertions in `test_skill_refs.py` stand in for it. Both are in the release checklist at the end of [the skill's reference page](../reference/2026-09-21-agent-skill.md).

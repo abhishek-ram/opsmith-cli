@@ -139,7 +139,8 @@ def no_real_dns(dns: FakeDns, monkeypatch):
     """
     monkeypatch.setattr("opsmith.utils.dns_record_is_published", dns.is_published)
     monkeypatch.setattr(
-        "opsmith.deployment_strategies.monolithic.dns_record_is_published", dns.is_published
+        "opsmith.deployment_strategies.monolithic.strategy.dns_record_is_published",
+        dns.is_published,
     )
 
 

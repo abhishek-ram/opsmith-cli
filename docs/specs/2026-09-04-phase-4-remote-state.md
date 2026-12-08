@@ -118,6 +118,8 @@ Object layout in the bucket:
 <app_slug>/tfstate/...
 ```
 
+> **As built in 0e:** the answer store is not in the repository. `answers.yml` and `secrets.yml` live under `~/.opsmith/projects/<name>-<digest>/environments/<env>/` (`project_state_dir`, overridable with `state_dir:` in `.opsmith.conf.yml`). This spec was written before that; read [phase 0's *As built*](2026-09-04-phase-0-headless-core/README.md#as-built) before building it.
+
 - `DeploymentConfig.save`, `MonolithicDeploymentState.save` and the answer store upload after the local write when the environment's backend is cloud. Upload failures are warnings, not errors, and are retried on the next save.
 - `destroy` removes `<app_slug>/config/environments/<env>/` and `<app_slug>/tfstate/<env>/` after a successful Terraform destroy. The bucket itself is never deleted by opsmith; `destroy --delete-state-bucket` is offered only when no environments remain.
 - Conflict detection: `.opsmith/.sync.json` records the etag of each object last written or pulled. On load, if the remote etag differs from the recorded one and the content differs from local, emit a warning with `opsmith pull` as the hint; in non-interactive mode fail with `STATE_CONFLICT` (exit 7) unless `--force-local`.

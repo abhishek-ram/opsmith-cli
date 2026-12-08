@@ -38,7 +38,7 @@ EXEMPT_DIRECTORIES: Set[str] = {"tests"}
 #: two can disagree, which is what the test below exists to stop.
 DECLARED_AND_ASKED_BY_HAND: Dict[str, Set[str]] = {
     "core/operations.py": {"env.cloud_provider", "env.name", "env.strategy"},
-    "deployment_strategies/monolithic.py": {
+    "deployment_strategies/monolithic/strategy.py": {
         "env.instance_type",
         "envvar.<*>",
         "build_env.<*>.<*>",
@@ -57,7 +57,7 @@ EXPECTED_KEYS: Set[str] = {
     "env.name",  # cli/commands/deploy.py
     "env.region",  # cloud_providers/, declared rather than asked
     "env.domain.<*>",  # core/operations.py, declared rather than asked
-    "envvar.<*>",  # deployment_strategies/monolithic.py
+    "envvar.<*>",  # deployment_strategies/monolithic/strategy.py
     "dockerfile.edit",  # service_detector.py
 }
 

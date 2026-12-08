@@ -422,7 +422,10 @@ field; the ones that decide how a service runs are:
 Each infrastructure dependency has an `instance` name, which defaults to its provider.
 `opsmith config validate` checks these rules and reports the path to each field that breaks one:
 routes only go to ports the service serves, volume names are unique, `depends_on` only names things
-that exist, and so on.
+that exist, and so on. It also checks an env var's `value` and a file's `content`, which may refer
+to what is deployed, as in `{{ infra.postgresql.url }}`: each reference has to name something the
+configuration declares, `{{ secret() }}` may only stand alone in an env var's value, and two
+services declaring one env var have to give it the same value.
 
 These fields are accepted and validated now, and take effect as later releases render them.
 

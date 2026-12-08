@@ -139,6 +139,8 @@ Projects created before this phase may carry edits inside generated directories.
 
 Everything under `environments/<env>/<module>/` is reproducible from templates, overlays, config and state. `GitRepo.ensure_gitignore` upgrades its block to ignore `.opsmith/environments/*/*/` with negations for `state.yml`, `answers.yml` and for the `templates`, `overrides` and `files` directories, so only owned files and state are committed. Files already committed under generated paths are left alone; the upgrade prints the `git rm --cached` command once.
 
+> **As built in 0e:** the answer store is not in the repository. `answers.yml` and `secrets.yml` live under `~/.opsmith/projects/<name>-<digest>/environments/<env>/` (`project_state_dir`, overridable with `state_dir:` in `.opsmith.conf.yml`). This spec was written before that; read [phase 0's *As built*](2026-09-04-phase-0-headless-core/README.md#as-built) before building it.
+
 ### Ownership manifest
 
 `opsmith/core/ownership.py` declares path patterns with their category:

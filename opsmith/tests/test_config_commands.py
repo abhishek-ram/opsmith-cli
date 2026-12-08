@@ -110,6 +110,24 @@ def test_validate_reports_a_schema_error_with_its_path(runner, cli, tmp_project)
     assert errors[0]["message"]
 
 
+def test_validate_reports_a_reference_to_nothing_at_its_env_var(runner, cli, tmp_project):
+    """
+    An env value that refers to an instance the configuration does not declare exits 2, with the
+    path to that env var's value, and is caught without a strategy, an environment or docker.
+    """
+    broken = json.loads(json.dumps(VALID_CONFIG))
+    broken["services"][0]["env_vars"] = [{"key": "DATABASE_URL", "value": "{{ infra.nope.url }}"}]
+    _write_config(tmp_project, broken)
+
+    result, envelope = _invoke(runner, cli, "config", "validate")
+
+    assert result.exit_code == 2
+    assert envelope["error"]["code"] == "INVALID_CONFIG"
+    errors = envelope["error"]["details"]["errors"]
+    assert [error["path"] for error in errors] == ["services.0.env_vars.0.value"]
+    assert "'nope' is not an infrastructure instance" in errors[0]["message"]
+
+
 def test_validate_catches_the_rules_the_editors_enforce(runner, cli, tmp_project):
     """
     The rules that used to live in the setup editors - an unreplaced 'user_choice' provider and

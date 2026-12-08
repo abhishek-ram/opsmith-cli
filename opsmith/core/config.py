@@ -14,8 +14,10 @@ import yaml
 from pydantic import ValidationError
 
 from opsmith.core.errors import InteractionCancelled, InvalidConfig
+from opsmith.core.render import validate_references
 from opsmith.core.results import ConfigIssue, ValidateResult
 from opsmith.core.upgrade import needs_upgrade, upgrade_config
+from opsmith.infra.providers import provider_spec
 from opsmith.types import (
     COMPATIBLE_PROVIDERS,
     V1_BACKUP_FILENAME,
@@ -36,6 +38,7 @@ __all__ = [
     "ConfigIssue",
     "ValidateResult",
     "check_config_structure",
+    "check_env_var_keys",
     "check_infra_deps",
     "check_service",
     "confirm_config_upgrade",
@@ -112,7 +115,8 @@ def check_infra_deps(deps: List[InfrastructureDependency], prefix: str = "") -> 
     replaced before anything can be deployed. Two entries with the same instance name would render
     two services onto one name. Two entries with the same provider would too, for as long as the
     model writes the compose file from one snippet per provider; that rule goes once the compose
-    file is rendered by instance.
+    file is rendered by instance. A setting the provider does not accept would be silently
+    ignored, so it is refused instead.
 
     :param deps: The dependencies to check.
     :param prefix: The path they live at in the document being validated.
@@ -158,7 +162,34 @@ def check_infra_deps(deps: List[InfrastructureDependency], prefix: str = "") -> 
             )
         seen_providers.add(dep.provider)
 
+        if dep.provider is not InfrastructureProviderEnum.USER_CHOICE:
+            issues += _check_settings(dep, _dotted_path((index, "settings"), prefix))
+
     return issues
+
+
+def _check_settings(dep: InfrastructureDependency, prefix: str) -> List[ConfigIssue]:
+    """
+    Refuses any setting the dependency's provider does not accept.
+
+    :param dep: The dependency, whose provider has a spec.
+    :param prefix: The path of its settings in the document being validated.
+    :return: One issue per setting the provider does not accept.
+    """
+    accepted = provider_spec(dep.provider).settings_keys
+    if accepted:
+        expected = f"It accepts: {', '.join(accepted)}."
+    else:
+        expected = "It accepts none."
+
+    return [
+        ConfigIssue(
+            path=_dotted_path((key,), prefix),
+            message=f"'{key}' is not a setting {dep.provider.value} accepts. {expected}",
+        )
+        for key in dep.settings
+        if key not in accepted
+    ]
 
 
 def warn_incompatible_providers(
@@ -342,6 +373,46 @@ def check_config_structure(config: DeploymentConfig) -> List[ConfigIssue]:
     return issues
 
 
+def check_env_var_keys(config: DeploymentConfig) -> List[ConfigIssue]:
+    """
+    Refuses an env var key that two services declare with different values.
+
+    The monolithic strategy writes one ``.env`` file that every service reads its variables from,
+    so a key has one value however many services declare it. Two services whose ``DATABASE_URL``
+    point at different instances would both get whichever was written last.
+
+    Only ``value`` is compared. A version 1 configuration has no values, so it always passes.
+
+    :param config: The parsed configuration.
+    :return: One issue per declaration that disagrees with the first one, at its value.
+    """
+    issues: List[ConfigIssue] = []
+    first: Dict[str, Tuple[str, Optional[str]]] = {}
+
+    for service_index, service in enumerate(config.services):
+        for env_index, env_var in enumerate(service.env_vars):
+            if env_var.key not in first:
+                first[env_var.key] = (service.name_slug, env_var.value)
+                continue
+
+            first_slug, first_value = first[env_var.key]
+            if env_var.value != first_value:
+                issues.append(
+                    ConfigIssue(
+                        path=_dotted_path(
+                            ("services", service_index, "env_vars", env_index, "value")
+                        ),
+                        message=(
+                            f"{env_var.key} is also declared by '{first_slug}', with a different"
+                            " value. Every service reads one .env file, so a key has one value:"
+                            " give it the same value everywhere, or use a different key."
+                        ),
+                    )
+                )
+
+    return issues
+
+
 def parse_service(text: str) -> Tuple[Optional[ServiceInfo], List[ConfigIssue]]:
     """
     Parses one service from the YAML an editor produced.
@@ -428,6 +499,8 @@ def validate_config_data(data: Any) -> ValidateResult:
 
     errors = check_config_structure(config)
     errors += check_infra_deps(config.infra_deps, prefix="infra_deps")
+    errors += validate_references(config)
+    errors += check_env_var_keys(config)
     warnings += warn_incompatible_providers(config.infra_deps, prefix="infra_deps")
     return ValidateResult(ok=not errors, errors=errors, warnings=warnings)
 
