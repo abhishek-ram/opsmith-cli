@@ -4,6 +4,26 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-08
+
+### Fixed
+
+- The compose file on the machine is backed up before a deploy replaces it. `env create`,
+  `release` and `update` copy `docker-compose.yml` to `/home/<user>/app/` on the machine, and
+  overwrote the previous one with no copy kept, though `.env` and `traefik.yml` beside it were
+  already backed up. The file replaced may be one the model wrote, which nothing can write again.
+  It is now kept beside the new one as `docker-compose.yml.<pid>.<date>@<time>~`, as the other two
+  are. To roll back, copy it over `docker-compose.yml` and run `docker compose up -d` in that
+  directory.
+
+### Changed
+
+- Old backups on the machine are removed. The backups of `docker-compose.yml`, `.env` and
+  `traefik.yml` were never cleaned up, and every `.env` backup holds the environment's secrets.
+  Each deploy now keeps the ten newest backups of each file and removes the rest. A file is backed
+  up only when a deploy changes it, so the ten are the last ten versions, however many deploys
+  that spans. Nothing else in the directory is touched.
+
 ## [0.7.0] - 2026-10-02
 
 Faster image builds. This release carries no phase of the

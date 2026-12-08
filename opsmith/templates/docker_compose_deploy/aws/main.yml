@@ -8,6 +8,10 @@
     # dest_env_file: path for .env file on remote machine
     # ansible_user: the user on the remote machine
     # registry_host_url: "registry.com"
+    # How many earlier versions of each deployed file are kept on the machine. A failing deploy
+    # tries up to three compose files, each backing up the one before, so ten still holds the
+    # last working file after three failed runs in a row.
+    backups_kept: 10
   tasks:
     - name: Ensure destination directory exists
       ansible.builtin.file:
@@ -17,6 +21,8 @@
         group: "{{ ansible_user }}"
         mode: "0755"
 
+    # Backed up like the two files below, because the file this replaces may be one the model
+    # wrote, which nothing can write again. Rolling back is copying the backup over it.
     - name: Copy docker-compose.yml to remote
       ansible.builtin.copy:
         src: "{{ src_docker_compose }}"
@@ -24,6 +30,7 @@
         owner: "{{ ansible_user }}"
         group: "{{ ansible_user }}"
         mode: "0644"
+        backup: yes
 
     - name: Copy .env file to remote
       ansible.builtin.copy:
@@ -44,6 +51,39 @@
         mode: "0644"
         backup: yes
       when: traefik_yml_content is defined
+
+    # A copy task backs a file up only when it changes it, as <file>.<pid>.<date>@<time>~. Only
+    # names of exactly that form are matched, so nothing else in the directory is touched, and
+    # hidden is set because the .env backups start with a dot.
+    - name: Find the backups of the deployed files
+      ansible.builtin.find:
+        paths: "{{ item | dirname }}"
+        patterns: '^{{ item | basename | regex_escape }}\.[0-9]+\.[0-9]{4}-[0-9]{2}-[0-9]{2}@[0-9]{2}:[0-9]{2}:[0-9]{2}~$'
+        use_regex: true
+        hidden: true
+      loop:
+        - "{{ dest_docker_compose }}"
+        - "{{ dest_env_file }}"
+        - "{{ dest_docker_compose | dirname }}/traefik.yml"
+      register: deployed_file_backups
+
+    # Counted per file, so frequent .env backups never push out the only compose one. A backup
+    # keeps the modification time of the version it copied, so newest first is the order they
+    # were deployed in; the name cannot be sorted on, because the pid comes before the date.
+    - name: Choose the backups beyond the newest of each file
+      ansible.builtin.set_fact:
+        stale_backups: "{{ (stale_backups | default([])) + (item.files | sort(attribute='mtime', reverse=true))[backups_kept | int:] }}"
+      loop: "{{ deployed_file_backups.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Remove the backups beyond the newest of each file
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ stale_backups | default([]) }}"
+      loop_control:
+        label: "{{ item.path }}"
 
     - name: Create acme.json for Traefik SSL
       ansible.builtin.file:
