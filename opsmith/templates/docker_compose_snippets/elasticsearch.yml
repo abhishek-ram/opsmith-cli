@@ -1,4 +1,4 @@
-elasticsearch:
+{{ instance }}:
   image: {% if architecture == 'arm64' %}arm64v8/elasticsearch{% else %}rapidfort/elasticsearch-official{% endif %}:{{ version }}
   restart: always
   environment:
@@ -9,8 +9,6 @@ elasticsearch:
       soft: -1
       hard: -1
   volumes:
-    - elasticsearch-data:/usr/share/elasticsearch/data
-  network:
-    - default
+    - {{ instance }}-data:/usr/share/elasticsearch/data
   ports:
     - "9200:9200"

@@ -1,13 +1,11 @@
-mongodb:
+{{ instance }}:
   image: {% if architecture == 'arm64' %}arm64v8/mongo{% else %}rapidfort/mongodb-official{% endif %}:{{ version }}
   restart: always
   environment:
-    - MONGO_INITDB_DATABASE={{ app_name }}
-    - MONGO_INITDB_ROOT_USERNAME={{ '${MONGO_INITDB_ROOT_USERNAME}' }}
-    - MONGO_INITDB_ROOT_PASSWORD={{ '${MONGO_INITDB_ROOT_PASSWORD}' }}
-  network:
-    - default
+    - MONGO_INITDB_DATABASE={{ settings.database | default(app_name) }}
+    - MONGO_INITDB_ROOT_USERNAME={{ env_refs.MONGO_INITDB_ROOT_USERNAME }}
+    - MONGO_INITDB_ROOT_PASSWORD={{ env_refs.MONGO_INITDB_ROOT_PASSWORD }}
   volumes:
-    - mongodb-data:/data/db
+    - {{ instance }}-data:/data/db
   ports:
     - "27017:27017"

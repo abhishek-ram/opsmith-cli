@@ -1,0 +1,76 @@
+{#-
+  One container service of the compose stack, whatever its type.
+
+  Every value goes through tojson, so whatever a value holds - a quote, a colon, a backtick - the
+  result is YAML that parses back to exactly that value. The renderer parses this and assembles
+  the stack as data; formatting here does not reach the deployed file.
+
+  Variables:
+    slug: the compose service name.
+    image: the image to run.
+    command, entrypoint: lists replacing the image's, or nothing.
+    env_keys: the env keys the service reads, each set from the .env file of the same name.
+    volumes: compose volume strings, named volumes and read-only file mounts.
+    healthcheck: the compose healthcheck mapping, or nothing.
+    depends_on: the services and infrastructure instances it starts after.
+    logging: the logging options every service shares.
+    routes: one per route, each with
+      name: the router and service name, <slug>-r<index>. The router listens on HTTPS only:
+        traefik.yml redirects every plain HTTP request on the web entrypoint, so a route needs no
+        router of its own there.
+      rule: the Traefik rule matching the route's domain and path prefix.
+      port: the container port the route reaches.
+      strip_prefix: the prefix removed before the request reaches the service, or nothing.
+      transport: the serversTransport carrying the route's timeout, defined in traefik.yml, or
+        nothing.
+-#}
+{{ slug | tojson }}:
+  image: {{ image | tojson }}
+  restart: always
+{%- if command %}
+  command: {{ command | tojson }}
+{%- endif %}
+{%- if entrypoint %}
+  entrypoint: {{ entrypoint | tojson }}
+{%- endif %}
+{%- if env_keys %}
+  environment:
+{%- for key in env_keys %}
+    - {{ (key ~ "=${" ~ key ~ "}") | tojson }}
+{%- endfor %}
+{%- endif %}
+{%- if volumes %}
+  volumes:
+{%- for volume in volumes %}
+    - {{ volume | tojson }}
+{%- endfor %}
+{%- endif %}
+{%- if healthcheck %}
+  healthcheck: {{ healthcheck | tojson }}
+{%- endif %}
+{%- if depends_on %}
+  depends_on: {{ depends_on | tojson }}
+{%- endif %}
+  logging: {{ logging | tojson }}
+{%- if routes %}
+  labels:
+    - "traefik.enable=true"
+{%- for route in routes %}
+{%- set router = "traefik.http.routers." ~ route.name %}
+{%- set service = "traefik.http.services." ~ route.name %}
+{%- set middlewares = "security-headers@file" ~ ((("," ~ route.name ~ "-strip") if route.strip_prefix else "")) %}
+    - {{ (router ~ ".rule=" ~ route.rule) | tojson }}
+    - {{ (router ~ ".entrypoints=websecure") | tojson }}
+    - {{ (router ~ ".tls=true") | tojson }}
+    - {{ (router ~ ".tls.certresolver=letsencrypt") | tojson }}
+    - {{ (router ~ ".middlewares=" ~ middlewares) | tojson }}
+    - {{ (router ~ ".service=" ~ route.name) | tojson }}
+    - {{ (service ~ ".loadbalancer.server.port=" ~ route.port) | tojson }}
+{%- if route.transport %}
+    - {{ (service ~ ".loadbalancer.serversTransport=" ~ route.transport ~ "@file") | tojson }}
+{%- endif %}
+{%- if route.strip_prefix %}
+    - {{ ("traefik.http.middlewares." ~ route.name ~ "-strip.stripprefix.prefixes=" ~ route.strip_prefix) | tojson }}
+{%- endif %}
+{%- endfor %}
+{%- endif %}

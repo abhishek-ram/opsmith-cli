@@ -7,12 +7,9 @@
     # These variables are expected to be passed via --extra-vars
     # docker_path: "path/to/build/folder"
     # dockerfile_path: "Dockerfile"
-    # image_name_slug: "my-service"
+    # image_url: "registry.com/my-repo/my-service:latest", named by the cloud provider in Python
     # registry_url: "registry.com/my-repo"
-    # image_tag_name: "latest"
     # platform: "linux/amd64"
-    image_name: "{{ registry_url }}/{{ image_name_slug }}"
-    image_tag: "{{ image_tag_name }}"
     registry_host: "{{ registry_url.split('/')[0] }}"
     # Opsmith's own builder. It is named on each build rather than selected with --use, so the
     # user's default builder never changes, and it is never removed, so its cache carries across
@@ -44,7 +41,7 @@
           --builder {{ builder_name }} \
           --platform {{ platform }} \
           --file {{ dockerfile_path }} \
-          --tag {{ image_name }}:{{ image_tag }} \
+          --tag {{ image_url }} \
           --push \
           --progress=plain \
           {{ docker_path }}
@@ -59,4 +56,4 @@
 
     - name: Print image URL
       debug:
-        msg: "OPSMITH_OUTPUT_IMAGE_URL={{ image_name }}:{{ image_tag }}"
+        msg: "OPSMITH_OUTPUT_IMAGE_URL={{ image_url }}"

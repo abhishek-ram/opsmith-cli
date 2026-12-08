@@ -97,8 +97,8 @@ class MissingValues(LookupError):
     Something a render reads was never supplied: a secret not generated, or a value not asked for.
 
     It is not an ``OpsmithError`` because no user can cause it. A deploy generates every secret
-    and asks for every value before it renders, and a preview fills in placeholders, so reaching
-    this is a bug in the caller - which ``handle_errors`` reports as ``INTERNAL``.
+    and asks for every value before it renders, so reaching this is a bug in the caller - which
+    ``handle_errors`` reports as ``INTERNAL``.
     """
 
     def __init__(self, keys: List[str]):

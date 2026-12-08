@@ -271,3 +271,48 @@ def test_gcp_credentials_failures_are_still_reported_as_such(ctx):
             GCPProvider.detect_account(ctx)
 
     assert "cloud.google.com" in raised.value.help_url
+
+
+# --- image names -------------------------------------------------------------------------------
+
+
+def test_aws_names_an_image_by_tag_in_the_apps_repository():
+    """
+    ECR holds one repository per app, so a service's image is a tag in it. This is the name the
+    build pushes and the compose file runs, and what every deployed AWS environment already has.
+    """
+    provider = AWSProvider(
+        {
+            "name": "AWS",
+            "region": "us-east-1",
+            "account_id": "123456789012",
+            "ssm_plugin": "/usr/local/bin/session-manager-plugin",
+        }
+    )
+
+    reference = provider.image_reference(
+        "123456789012.dkr.ecr.us-east-1.amazonaws.com/acme", "api", "latest"
+    )
+
+    assert reference == "123456789012.dkr.ecr.us-east-1.amazonaws.com/acme:api-latest"
+
+
+def test_gcp_names_an_image_as_its_own_repository():
+    """
+    Artifact Registry holds one image per name under the app's repository, which is the default
+    every provider inherits, and the name every deployed GCP environment already has.
+    """
+    provider = GCPProvider(
+        {
+            "name": "GCP",
+            "region": "us-central1",
+            "project_id": "acme-prod",
+            "zone": "us-central1-a",
+        }
+    )
+
+    reference = provider.image_reference(
+        "us-central1-docker.pkg.dev/acme-prod/acme", "api", "latest"
+    )
+
+    assert reference == "us-central1-docker.pkg.dev/acme-prod/acme/api:latest"

@@ -1,0 +1,64 @@
+x-logging:
+  driver: journald
+  options:
+    labels: service,version
+    tag: '{{.Name}}-{{.ID}}'
+services:
+  traefik:
+    image: traefik:latest
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./acme.json:/etc/traefik/acme.json
+    logging:
+      driver: journald
+      options:
+        labels: service,version
+        tag: '{{.Name}}-{{.ID}}'
+  postgresql:
+    image: rapidfort/postgresql-official:16
+    restart: always
+    environment:
+      - POSTGRES_DB=acme
+      - POSTGRES_USER=odoo
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    volumes:
+      - postgresql-data:/var/lib/postgresql/data
+    ports:
+      - 5432:5432
+  odoo:
+    image: odoo:17
+    restart: always
+    environment:
+      - HOST=${HOST}
+      - USER=${USER}
+      - PASSWORD=${PASSWORD}
+    volumes:
+      - odoo_data:/var/lib/odoo
+      - ./files/odoo/0:/etc/odoo/odoo.conf:ro
+      - ./files/odoo/1:/mnt/extra-addons/addons.txt:ro
+    depends_on:
+      - postgresql
+    logging:
+      driver: journald
+      options:
+        labels: service,version
+        tag: '{{.Name}}-{{.ID}}'
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.odoo-r0.rule=Host(`erp.acme.test`) && PathPrefix(`/`)
+      - traefik.http.routers.odoo-r0.entrypoints=websecure
+      - traefik.http.routers.odoo-r0.tls=true
+      - traefik.http.routers.odoo-r0.tls.certresolver=letsencrypt
+      - traefik.http.routers.odoo-r0.middlewares=security-headers@file
+      - traefik.http.routers.odoo-r0.service=odoo-r0
+      - traefik.http.services.odoo-r0.loadbalancer.server.port=8069
+networks:
+  default:
+    name: acme
+volumes:
+  postgresql-data: {}
+  odoo_data: {}

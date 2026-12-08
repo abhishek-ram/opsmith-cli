@@ -1,13 +1,11 @@
-postgresql:
+{{ instance }}:
   image: {% if architecture == 'arm64' %}arm64v8/postgres{% else %}rapidfort/postgresql-official{% endif %}:{{ version }}
   restart: always
   environment:
-    - POSTGRES_DB={{ app_name }}
-    - POSTGRES_USER={{ app_name }}
-    - POSTGRES_PASSWORD=${{POSTGRES_PASSWORD}}
-  network:
-    - default
+    - POSTGRES_DB={{ settings.database | default(app_name) }}
+    - POSTGRES_USER={{ settings.username | default(app_name) }}
+    - POSTGRES_PASSWORD={{ env_refs.POSTGRES_PASSWORD }}
   volumes:
-    - postgresql-data:/var/lib/postgresql/data
+    - {{ instance }}-data:/var/lib/postgresql/data
   ports:
     - "5432:5432"

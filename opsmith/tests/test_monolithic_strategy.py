@@ -374,8 +374,7 @@ def test_deploy_passes_the_expected_ansible_extra_vars(
     assert build["extra_vars"] == {
         "docker_path": str(tmp_path),
         "dockerfile_path": str(tmp_path / ".opsmith" / "docker" / SERVICE_SLUG / "Dockerfile"),
-        "image_name_slug": SERVICE_SLUG,
-        "image_tag_name": "latest",
+        "image_url": IMAGE_URL,
         "registry_url": REGISTRY_URL,
         "platform": "linux/arm64",
         "region": "us-test-1",

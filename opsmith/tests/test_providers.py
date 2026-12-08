@@ -1,9 +1,13 @@
-"""The infrastructure provider registry, checked against the compose snippets it replaces.
+"""The infrastructure provider registry, checked against the compose snippets.
 
 The snippets are what every environment deployed before schema version 2 was built from, so they
 are the record of what those environments hold: the env keys their credentials live under, the
 images they run and the ports they listen on. A spec that disagreed with them would render a
 compose file that reattaches a database under a new password, or pulls a different image.
+
+They are rendered here the way the version 1 compose step renders them - the provider as the
+instance, no settings - with undefined variables refused, so a snippet naming a credential the
+spec does not know fails rather than rendering it empty.
 """
 
 import re
@@ -18,12 +22,17 @@ import yaml
 import opsmith
 from opsmith.cloud_providers.base import CpuArchitectureEnum
 from opsmith.core.errors import InvalidConfig
+from opsmith.deployment_strategies.monolithic.compose import infra_snippet_variables
 from opsmith.infra.providers import (
     INFRA_PROVIDER_SPECS,
     URL_PLACEHOLDERS,
     provider_spec,
 )
-from opsmith.types import InfrastructureProviderEnum
+from opsmith.types import (
+    DependencyTypeEnum,
+    InfrastructureDependency,
+    InfrastructureProviderEnum,
+)
 
 SNIPPETS_DIR = Path(opsmith.__file__).parent / "templates" / "docker_compose_snippets"
 
@@ -34,16 +43,8 @@ PROVIDERS = [
     if provider is not InfrastructureProviderEnum.USER_CHOICE
 ]
 
-#: A list-form env entry in a snippet, such as ``- POSTGRES_PASSWORD=${{POSTGRES_PASSWORD}}``.
-ENV_ENTRY = re.compile(r"^\s*-\s*\"?([A-Za-z_][A-Za-z0-9_.]*)=(.*)$")
-
-
-def _snippet_text(provider: InfrastructureProviderEnum) -> str:
-    """
-    :param provider: The provider.
-    :return: The raw text of its version 1 compose snippet.
-    """
-    return (SNIPPETS_DIR / f"{provider.value}.yml").read_text()
+#: A list-form env entry that reads the env file, such as ``POSTGRES_PASSWORD=${POSTGRES_PASSWORD}``.
+ENV_FILE_ENTRY = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*)=\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 
 
 def _rendered_snippet(
@@ -56,9 +57,16 @@ def _rendered_snippet(
     :param arch: The architecture of the machine it is rendered for.
     :return: The snippet's one service entry.
     """
-    environment = jinja2.Environment(loader=jinja2.FileSystemLoader(SNIPPETS_DIR), autoescape=False)
+    environment = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(SNIPPETS_DIR),
+        autoescape=False,
+        undefined=jinja2.StrictUndefined,
+    )
+    dependency = InfrastructureDependency(
+        dependency_type=DependencyTypeEnum.DATABASE, provider=provider, version="16"
+    )
     text = environment.get_template(f"{provider.value}.yml").render(
-        version="16", app_name="acme", architecture=arch.value, environment_name="dev"
+        **infra_snippet_variables(dependency, "acme", arch)
     )
     return yaml.safe_load(text)[provider.value]
 
@@ -87,17 +95,22 @@ def test_user_choice_has_no_spec():
 @pytest.mark.parametrize("provider", PROVIDERS, ids=lambda provider: provider.value)
 def test_secret_env_names_the_keys_the_v1_snippet_used(provider):
     """
-    The keys in secret_env are exactly the env keys the snippet filled from the .env file, which
-    are the ones whose value holds a '$'. Those are the names the credentials of every deployed
+    The keys in secret_env are exactly the env keys the snippet fills from the .env file, each
+    from the .env key of the same name. Those are the names the credentials of every deployed
     environment are stored under.
     """
-    snippet_keys = set()
-    for line in _snippet_text(provider).splitlines():
-        match = ENV_ENTRY.match(line)
-        if match and "$" in match.group(2):
-            snippet_keys.add(match.group(1))
+    snippet = _rendered_snippet(provider, CpuArchitectureEnum.X86_64)
+    environment = snippet.get("environment") or []
+    entries = environment if isinstance(environment, list) else []
 
-    assert set(provider_spec(provider).secret_env) == snippet_keys
+    read_from_env_file = {}
+    for entry in entries:
+        match = ENV_FILE_ENTRY.match(str(entry))
+        if match:
+            read_from_env_file[match.group(1)] = match.group(2)
+
+    assert set(provider_spec(provider).secret_env) == set(read_from_env_file)
+    assert all(container_key == env_key for container_key, env_key in read_from_env_file.items())
 
 
 @pytest.mark.parametrize("provider", PROVIDERS, ids=lambda provider: provider.value)

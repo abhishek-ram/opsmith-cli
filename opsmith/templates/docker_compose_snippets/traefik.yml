@@ -1,8 +1,32 @@
+{#-
+  Variables:
+    domain_email: the address Let's Encrypt registers certificates under.
+    servers_transports: one entry per route with a timeout, each with a name and timeout_s. A
+      route's service names its transport by label; the transport itself can only be defined
+      here, in the file provider.
+    entrypoint_timeout_s: the longest route timeout, when it exceeds Traefik's 60s default read
+      timeout, or nothing. The limit is per entrypoint, so raising it loosens it for every route;
+      without it a long upload is cut at 60s whatever its route says.
+-#}
 entryPoints:
   web:
     address: ":80"
+    # Every plain HTTP request, for any host, is redirected to HTTPS. Traefik answers the ACME
+    # HTTP challenge on this entrypoint before the redirect, so certificates still renew.
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
   websecure:
     address: ":443"
+{%- if entrypoint_timeout_s %}
+    transport:
+      respondingTimeouts:
+        readTimeout: "{{ entrypoint_timeout_s }}s"
+        writeTimeout: "{{ entrypoint_timeout_s }}s"
+{%- endif %}
 
 providers:
   docker:
@@ -19,18 +43,14 @@ certificatesResolvers:
       httpChallenge:
         entryPoint: web
 
-# Global redirect HTTP to HTTPS
 http:
-  routers:
-    http-catchall:
-      rule: hostregexp(`{host:.+}`)
-      entrypoints:
-        - web
-      middlewares:
-        - redirect-to-https
-      service: noop@internal
-
   middlewares:
+{#-
+  Nothing Opsmith renders names redirect-to-https: the web entrypoint redirects. It stays defined
+  because compose files the model wrote name it - the per-type snippets until 2d, and the files
+  already on machines until their first update renders them again - and a router naming a
+  middleware that does not exist is reported as broken.
+#}
     redirect-to-https:
       redirectScheme:
         scheme: https
@@ -40,10 +60,19 @@ http:
         hostsProxyHeaders:
           - "X-Forwarded-Host"
         referrerPolicy: "same-origin"
-        sslRedirect: true
         stsSeconds: 31536000
         stsIncludeSubdomains: true
         stsPreload: true
         contentTypeNosniff: true
         browserXssFilter: true
         forceSTSHeader: true
+{%- if servers_transports %}
+
+  # Per-route timeouts: how long the service may take to start responding.
+  serversTransports:
+{%- for transport in servers_transports %}
+    {{ transport.name }}:
+      forwardingTimeouts:
+        responseHeaderTimeout: "{{ transport.timeout_s }}s"
+{%- endfor %}
+{%- endif %}

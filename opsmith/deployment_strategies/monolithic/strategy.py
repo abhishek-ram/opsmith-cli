@@ -40,6 +40,7 @@ from opsmith.core.results import (
     UpdateResult,
 )
 from opsmith.deployment_strategies.base import BaseDeploymentStrategy
+from opsmith.deployment_strategies.monolithic.compose import infra_snippet_variables
 from opsmith.prompts import (
     DOCKER_COMPOSE_GENERATION_PROMPT_TEMPLATE,
     DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE,
@@ -513,7 +514,11 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         )
 
         traefik_template = self.docker_compose_snippets_env.get_template("traefik.yml")
-        traefik_content = traefik_template.render(domain_email=environment.domain_email or "")
+        traefik_content = traefik_template.render(
+            domain_email=environment.domain_email or "",
+            servers_transports=[],
+            entrypoint_timeout_s=None,
+        )
 
         extra_vars = {
             "app_name": deployment_config.app_name_slug,
@@ -641,11 +646,17 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         for infra in deployment_config.infra_deps:
             template = self.docker_compose_snippets_env.get_template(f"{infra.provider.value}.yml")
 
+            # The model has always been handed one snippet per provider, named after it, with
+            # no settings. It keeps getting exactly that until the renderer replaces it.
+            as_provider = infra.model_copy(
+                update={"instance": infra.provider.value, "settings": {}}
+            )
             content = template.render(
-                version=infra.version,
-                app_name=deployment_config.app_name_slug,
-                architecture=environment_state.require_virtual_machine().architecture.value,
-                environment_name=environment.name,
+                **infra_snippet_variables(
+                    as_provider,
+                    deployment_config.app_name_slug,
+                    environment_state.require_virtual_machine().architecture,
+                )
             )
             infra_snippets_list.append(f"# {infra.provider}\n{content}")
         infra_snippets = "\n\n".join(infra_snippets_list)

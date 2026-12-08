@@ -1,0 +1,97 @@
+x-logging:
+  driver: journald
+  options:
+    labels: service,version
+    tag: '{{.Name}}-{{.ID}}'
+services:
+  traefik:
+    image: traefik:latest
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./acme.json:/etc/traefik/acme.json
+    logging:
+      driver: journald
+      options:
+        labels: service,version
+        tag: '{{.Name}}-{{.ID}}'
+  postgresql:
+    image: rapidfort/postgresql-official:16
+    restart: always
+    environment:
+      - POSTGRES_DB=acme
+      - POSTGRES_USER=acme
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    volumes:
+      - postgresql-data:/var/lib/postgresql/data
+    ports:
+      - 5432:5432
+  redis:
+    image: rapidfort/redis-official:7
+    restart: always
+    ports:
+      - 6379:6379
+    volumes:
+      - redis-data:/data
+  api:
+    image: registry.test/acme/api:latest
+    restart: always
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - SECRET_KEY=${SECRET_KEY}
+      - STRIPE_API_KEY=${STRIPE_API_KEY}
+      - LOG_LEVEL=${LOG_LEVEL}
+    healthcheck:
+      interval: 10s
+      retries: 5
+      start_period: 30s
+      test:
+        - CMD-SHELL
+        - curl -fsS http://localhost:8000/health > /dev/null || wget -q -O /dev/null http://localhost:8000/health || exit 1
+      timeout: 5s
+    depends_on:
+      - postgresql
+      - redis
+    logging:
+      driver: journald
+      options:
+        labels: service,version
+        tag: '{{.Name}}-{{.ID}}'
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.api-r0.rule=Host(`api.acme.test`) && PathPrefix(`/`)
+      - traefik.http.routers.api-r0.entrypoints=websecure
+      - traefik.http.routers.api-r0.tls=true
+      - traefik.http.routers.api-r0.tls.certresolver=letsencrypt
+      - traefik.http.routers.api-r0.middlewares=security-headers@file
+      - traefik.http.routers.api-r0.service=api-r0
+      - traefik.http.services.api-r0.loadbalancer.server.port=8000
+  worker:
+    image: registry.test/acme/worker:latest
+    restart: always
+    command:
+      - celery
+      - -A
+      - acme
+      - worker
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+    depends_on:
+      - postgresql
+      - redis
+    logging:
+      driver: journald
+      options:
+        labels: service,version
+        tag: '{{.Name}}-{{.ID}}'
+networks:
+  default:
+    name: acme
+volumes:
+  postgresql-data: {}
+  redis-data: {}

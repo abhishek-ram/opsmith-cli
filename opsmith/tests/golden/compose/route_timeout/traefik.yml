@@ -1,0 +1,56 @@
+entryPoints:
+  web:
+    address: ":80"
+    # Every plain HTTP request, for any host, is redirected to HTTPS. Traefik answers the ACME
+    # HTTP challenge on this entrypoint before the redirect, so certificates still renew.
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
+  websecure:
+    address: ":443"
+    transport:
+      respondingTimeouts:
+        readTimeout: "600s"
+        writeTimeout: "600s"
+
+providers:
+  docker:
+    endpoint: "unix:///var/run/docker.sock"
+    exposedByDefault: false
+  file:
+    filename: /etc/traefik/traefik.yml
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: ops@acme.test
+      storage: /etc/traefik/acme.json
+      httpChallenge:
+        entryPoint: web
+
+http:
+  middlewares:
+    redirect-to-https:
+      redirectScheme:
+        scheme: https
+
+    security-headers:
+      headers:
+        hostsProxyHeaders:
+          - "X-Forwarded-Host"
+        referrerPolicy: "same-origin"
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        stsPreload: true
+        contentTypeNosniff: true
+        browserXssFilter: true
+        forceSTSHeader: true
+
+  # Per-route timeouts: how long the service may take to start responding.
+  serversTransports:
+    api-r1:
+      forwardingTimeouts:
+        responseHeaderTimeout: "600s"

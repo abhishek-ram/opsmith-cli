@@ -280,6 +280,23 @@ class BaseCloudProvider(abc.ABC, Generic[AccountT, DetailT]):
         """
         raise NotImplementedError
 
+    def image_reference(self, registry_url: str, name: str, tag: str) -> str:
+        """
+        Names an image in this provider's container registry.
+
+        The build pushes to exactly this reference and the compose file runs it, so the two can
+        never disagree. Most registries hold one repository per image, which is this default. A
+        provider whose registry is one repository per app overrides it.
+
+        It is pure: it reaches neither the network nor the account's credentials.
+
+        :param registry_url: The registry, as the container registry step reported it.
+        :param name: The image's name, which is the service's slug.
+        :param tag: The image's tag.
+        :return: The full image reference, such as ``registry.example/app/api:latest``.
+        """
+        return f"{registry_url}/{name}:{tag}"
+
     def __init__(self, provider_detail: dict, *args, **kwargs):
         """
         Initializes the cloud provider.

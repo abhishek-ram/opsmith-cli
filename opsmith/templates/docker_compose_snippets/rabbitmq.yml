@@ -1,13 +1,11 @@
-rabbitmq:
+{{ instance }}:
   image: {% if architecture == 'arm64' %}arm64v8/rabbitmq{% else %}rapidfort/rabbitmq-official{% endif %}:{{ version }}
   restart: always
   environment:
-    - RABBITMQ_DEFAULT_USER={{ '${RABBITMQ_DEFAULT_USER}' }}
-    - RABBITMQ_DEFAULT_PASS={{ '${RABBITMQ_DEFAULT_PASS}' }}
-  network:
-    - default
+    - RABBITMQ_DEFAULT_USER={{ env_refs.RABBITMQ_DEFAULT_USER }}
+    - RABBITMQ_DEFAULT_PASS={{ env_refs.RABBITMQ_DEFAULT_PASS }}
   ports:
     - "5672:5672"
     - "15672:15672"
   volumes:
-    - rabbitmq-data:/var/lib/rabbitmq
+    - {{ instance }}-data:/var/lib/rabbitmq

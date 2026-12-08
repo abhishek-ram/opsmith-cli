@@ -66,7 +66,7 @@ and is the first thing a new user does.
 | `cli/` | Everything that knows about a terminal: `app.py` (Typer assembly, global options, the error handler), `output.py` (renderers), `interaction.py` (`TerminalInteraction`), `state.py` (`CliState`), `flags.py` (the flag-to-answer table), `skill_refs.py` (the skill reference generator, here because it walks the Typer app), `agent_install.py` (where the skill goes in each harness), `commands/` (one per command, plus the `@requires` and `@no_model` declarations in its `__init__.py`) |
 | `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `upgrade.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py` |
 | `cloud_providers/` | AWS and GCP, plus the registry third parties plug into |
-| `deployment_strategies/` | `base.py` holds the shared steps; the `monolithic/` package composes them in `strategy.py`, and `bindings.py` says what references resolve to on its one machine |
+| `deployment_strategies/` | `base.py` holds the shared steps; the `monolithic/` package composes them in `strategy.py`, `bindings.py` says what references resolve to on its one machine, and `compose.py` is the pure renderer from config, bindings and answers to a `ComposeBundle` |
 | `infra/` | `providers.py`, the registry of what Opsmith knows about each infrastructure provider: port, images, connection URL, the v1 secret env keys, accepted settings, sizing |
 | `infra_provisioners/` | Terraform and Ansible wrappers; the only code that shells out |
 | `templates/` | Terraform modules, Ansible playbooks and compose snippets, by step and provider |
@@ -193,6 +193,9 @@ machine's, from `state.yml`. The build runs on a buildx builder named `opsmith`,
 `--builder` and never `--use`d or removed, so the user's default builder is left alone and the
 cache carries across images and runs. It is a `docker-container` builder because BuildKit ships
 QEMU, which is what lets a host build for a machine of the other architecture with no setup.
+The image's name is made in Python, by `BaseCloudProvider.image_reference` (AWS overrides it,
+since ECR is one repository per app), and handed to the playbook as `image_url`, so the name is
+decided once rather than in each provider's playbook.
 
 A strategy implements six methods, all of which return a result: `deploy`, `release`, `update`,
 `run`, `destroy` and `status`. `status` reads the environment's own `state.yml` and must not
@@ -272,7 +275,10 @@ subcommands and typed results) and `0g` (provider questions and `env plan`) have
 **Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
 rendering) is under way and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
-upgrade) and `2b` (references, secrets and provider specs) have landed, and `2c` is next.
+upgrade), `2b` (references, secrets and provider specs) and `2c` (the compose renderer) have
+landed, and `2d` is next. Until 2d the model still writes the compose file a deploy uses, and
+nothing calls the renderer but its tests. 2c's `compose render|diff|validate` commands were
+dropped, because a command every strategy shares should not be named for one strategy's artifact.
 
 **The phases were renumbered on 2026-09-20**, when harness integration moved from last to first:
 old 6 became 1, and old 1 to 5 each moved up one. Phase 0, 7 and 8 kept their numbers. Everything

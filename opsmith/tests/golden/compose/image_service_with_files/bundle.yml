@@ -1,0 +1,25 @@
+env_file:
+  POSTGRES_PASSWORD: pg-password-0001
+  HOST: postgresql
+  USER: odoo
+  PASSWORD: pg-password-0001
+secret_keys:
+- PASSWORD
+- POSTGRES_PASSWORD
+files:
+  odoo/0: |
+    [options]
+    db_host = postgresql
+    db_user = odoo
+    db_password = pg-password-0001
+file_sources:
+  odoo/1: odoo/addons.txt
+init_jobs:
+- - odoo
+  - name: init-db
+    command:
+    - odoo
+    - -i
+    - base
+    - --stop-after-init
+    when: every_release

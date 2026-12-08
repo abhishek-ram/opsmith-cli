@@ -53,6 +53,27 @@ def env_key_prefix(instance: str) -> str:
     return NOT_AN_ENV_KEY_CHARACTER.sub("_", instance).upper()
 
 
+def infra_env_key_names(dependency: InfrastructureDependency) -> Dict[str, str]:
+    """
+    Pairs each of a provider's version 1 env keys with the ``.env`` key this instance stores it
+    under.
+
+    The container still reads the version 1 name - postgres reads ``POSTGRES_PASSWORD`` however
+    the instance is named - so the compose file sets that name from this instance's own key:
+    ``POSTGRES_PASSWORD=${ODOO_DB_POSTGRES_PASSWORD}``.
+
+    :param dependency: An infrastructure instance.
+    :return: Each version 1 key, and the ``.env`` key holding its value for this instance. They
+        are the same for the default instance.
+    """
+    secret_env = provider_spec(dependency.provider).secret_env
+    if is_default_instance(dependency):
+        return {key: key for key in secret_env}
+
+    prefix = env_key_prefix(dependency.instance)
+    return {key: f"{prefix}_{key}" for key in secret_env}
+
+
 def infra_env_keys(dependency: InfrastructureDependency) -> Dict[str, str]:
     """
     Names the ``.env`` keys an instance's credentials are stored under.
@@ -66,11 +87,9 @@ def infra_env_keys(dependency: InfrastructureDependency) -> Dict[str, str]:
         A provider with no credentials has none.
     """
     secret_env = provider_spec(dependency.provider).secret_env
-    if is_default_instance(dependency):
-        return dict(secret_env)
-
-    prefix = env_key_prefix(dependency.instance)
-    return {f"{prefix}_{key}": attribute for key, attribute in secret_env.items()}
+    return {
+        env_key: secret_env[v1_key] for v1_key, env_key in infra_env_key_names(dependency).items()
+    }
 
 
 def _key_holding(keys: Dict[str, str], attribute: str) -> Optional[str]:

@@ -47,6 +47,10 @@ from opsmith.utils import slugify
 #: The notice's details carry every one of them.
 UNCOMMITTED_CHANGES_SHOWN = 5
 
+#: The tag every built image is pushed under. Each push replaces the last, and the compose file
+#: names the image by this tag, so a release needs no change to the compose file to run it.
+IMAGE_TAG = "latest"
+
 
 class DeploymentStrategyRegistry:
     """A singleton registry for deployment strategies."""
@@ -342,28 +346,27 @@ class BaseDeploymentStrategy(abc.ABC):
 
                 provider_name = environment.cloud_provider_detail.name
 
+                # Named here rather than in the playbook, by the provider whose registry holds
+                # it, so the name the build pushes and the name recorded for it are one value.
+                image_url = environment.cloud_provider_instance.image_reference(
+                    registry_url, image_name_slug, IMAGE_TAG
+                )
+
                 extra_vars = {
                     "docker_path": str(clean_context_path),
                     "dockerfile_path": str(dockerfile_path_abs),
-                    "image_name_slug": image_name_slug,
-                    "image_tag_name": "latest",
+                    "image_url": image_url,
                     "registry_url": registry_url,
                     "platform": docker_platform,
                 }
                 extra_vars.update(environment.cloud_provider_instance.provider_detail_dump)
                 ansible_runner.copy_template("docker_build_push", provider_name)
-                outputs = ansible_runner.run_playbook("main.yml", extra_vars)
+                ansible_runner.run_playbook("main.yml", extra_vars)
 
                 self.events.log(
                     STEP_BUILD, f"Successfully built and pushed image for {image_name_slug}"
                 )
-
-                if "image_url" in outputs:
-                    images[image_name_slug] = outputs["image_url"]
-                else:
-                    self.events.warning(
-                        STEP_BUILD, f"Could not determine image URL for {image_name_slug}"
-                    )
+                images[image_name_slug] = image_url
 
         return images
 

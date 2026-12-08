@@ -88,6 +88,21 @@ class AWSProvider(BaseCloudProvider[AWSAccountInfo, AWSCloudDetail]):
         """The cloud provider detail model."""
         return AWSCloudDetail
 
+    def image_reference(self, registry_url: str, name: str, tag: str) -> str:
+        """
+        Names an image in the app's ECR repository.
+
+        Opsmith creates one ECR repository per app, so the images of its services are told apart
+        by their tag rather than by their repository: ``<repository>:<slug>-<tag>``.
+
+        :param registry_url: The app's ECR repository URL.
+        :param name: The image's name, which is the service's slug.
+        :param tag: The image's tag.
+        :return: The full image reference, such as
+            ``123.dkr.ecr.us-east-1.amazonaws.com/app:api-latest``.
+        """
+        return f"{registry_url}:{name}-{tag}"
+
     @staticmethod
     def get_regions(events: EventSink) -> List[Choice]:
         """

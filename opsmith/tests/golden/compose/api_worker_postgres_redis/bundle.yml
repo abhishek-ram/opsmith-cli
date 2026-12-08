@@ -1,0 +1,15 @@
+env_file:
+  POSTGRES_PASSWORD: pg-password-0001
+  SECRET_KEY: django-secret-0001
+  DATABASE_URL: postgresql://acme:pg-password-0001@postgresql:5432/acme
+  REDIS_URL: redis://redis:6379
+  STRIPE_API_KEY: sk_test_0001
+  LOG_LEVEL: info
+secret_keys:
+- DATABASE_URL
+- POSTGRES_PASSWORD
+- SECRET_KEY
+- STRIPE_API_KEY
+files: {}
+file_sources: {}
+init_jobs: []
