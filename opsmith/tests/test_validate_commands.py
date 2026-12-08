@@ -26,6 +26,7 @@ from opsmith.service_detector import (
 )
 
 CONFIG = {
+    "schema_version": 2,
     "app_name": "Demo App",
     "app_name_slug": "demo-app",
     "services": [
@@ -33,7 +34,7 @@ CONFIG = {
             "name_slug": "api",
             "language": "python",
             "language_version": "3.12",
-            "service_type": "BACKEND_API",
+            "service_type": "WEB_SERVICE",
             "framework": "fastapi",
             "service_port": 8000,
             "env_vars": [],
@@ -42,7 +43,7 @@ CONFIG = {
             "name_slug": "worker",
             "language": "python",
             "language_version": "3.12",
-            "service_type": "BACKEND_WORKER",
+            "service_type": "WORKER",
             "framework": "celery",
             "env_vars": [],
         },
@@ -50,7 +51,7 @@ CONFIG = {
             "name_slug": "web",
             "language": "javascript",
             "language_version": "22",
-            "service_type": "FRONTEND",
+            "service_type": "STATIC_SITE",
             "framework": "react",
             "build_cmd": "npm run build",
             "build_dir": "dist",

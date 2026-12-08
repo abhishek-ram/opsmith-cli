@@ -24,7 +24,7 @@ opsmith config validate
 
 Fix whatever it names — `error.details.errors` gives a dotted path per problem — until it exits 0.
 
-Now the Dockerfiles. Write one per service whose `service_type` is not `FRONTEND`, at
+Now the Dockerfiles. Write one per service whose `service_type` is not `STATIC_SITE`, at
 `.opsmith/docker/<name_slug>/Dockerfile`. Then:
 
 ```shell
@@ -79,8 +79,8 @@ a file git does not track. Commit first. When the tree has uncommitted changes t
 runs, and `result.notices` names what it left out.
 
 Two things are read from the working tree as it stands, committed or not: each service's
-`.opsmith/docker/<service>/Dockerfile`, and a `FRONTEND` service, which is built in place on this
-machine - so the machine running this needs that toolchain installed.
+`.opsmith/docker/<service>/Dockerfile`, and a `STATIC_SITE` service, which is built in place on
+this machine - so the machine running this needs that toolchain installed.
 
 ## After changing deployments.yml
 

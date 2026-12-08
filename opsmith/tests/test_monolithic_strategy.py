@@ -55,6 +55,7 @@ from opsmith.types import (
     FrontendCDNState,
     InfrastructureDependency,
     InfrastructureProviderEnum,
+    MonolithicDeploymentState,
     ServiceInfo,
     ServiceTypeEnum,
 )
@@ -147,7 +148,7 @@ def deployment_config() -> DeploymentConfig:
             ServiceInfo(
                 name_slug=SERVICE_SLUG,
                 language="python",
-                service_type=ServiceTypeEnum.BACKEND_API,
+                service_type=ServiceTypeEnum.WEB_SERVICE,
                 service_port=8000,
                 env_vars=[
                     EnvVarConfig(
@@ -580,7 +581,7 @@ def test_release_and_update_build_for_the_machine_the_environment_has(
     release_build = provisioners.find("run_playbook", SERVICE_SLUG)
 
     provisioners.calls.clear()
-    deployment_config.services[0].service_port = 8080
+    deployment_config.services[0].command = ["gunicorn", "app:app"]
     result = strategy.update(deployment_config, environment)
     update_build = provisioners.find("run_playbook", SERVICE_SLUG)
 
@@ -947,7 +948,7 @@ def frontend_config(deployment_config: DeploymentConfig) -> DeploymentConfig:
         ServiceInfo(
             name_slug=FRONTEND_SLUG,
             language="javascript",
-            service_type=ServiceTypeEnum.FRONTEND,
+            service_type=ServiceTypeEnum.STATIC_SITE,
             build_cmd="npm run build",
             build_dir="dist",
             build_path=".",
@@ -1347,3 +1348,140 @@ def _write_state_file(ctx, with_machine: bool = True):
     path = ctx.deployments_path / "environments" / "prod" / "state.yml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.dump(state), encoding="utf-8")
+
+
+# --- an environment deployed before schema version 2 -------------------------------------------
+
+#: The API service exactly as an Opsmith before schema version 2 dumped it, into both
+#: deployments.yml and the state file's snapshot.
+V1_SERVICE = {
+    "name_slug": SERVICE_SLUG,
+    "language": "python",
+    "language_version": None,
+    "service_type": "BACKEND_API",
+    "framework": None,
+    "service_port": 8000,
+    "build_cmd": None,
+    "build_dir": None,
+    "build_path": None,
+    "env_vars": [
+        {"key": "DATABASE_URL", "is_secret": False, "default_value": "postgres://localhost/app"}
+    ],
+}
+
+#: The database as the same Opsmith dumped it: no instance name.
+V1_INFRA = {"dependency_type": "DATABASE", "provider": "postgresql", "version": "16"}
+
+
+@pytest.fixture
+def v1_deployed(ctx: OpsmithContext) -> DeploymentConfig:
+    """
+    A v1 deployments.yml and a v1 state file, as an environment deployed before this schema
+    left them, loaded the way a command loads them - which upgrades both in memory.
+    """
+    ctx.deployments_path.mkdir(parents=True, exist_ok=True)
+    (ctx.deployments_path / "deployments.yml").write_text(
+        yaml.dump(
+            {
+                "app_name": "Acme App",
+                "app_name_slug": "acme-app",
+                "services": [V1_SERVICE],
+                "infra_deps": [V1_INFRA],
+                "environments": [
+                    {
+                        "name": "prod",
+                        "cloud_provider": {"name": "FAKE", "region": "us-test-1"},
+                        "strategy": "Monolithic",
+                        "domain_email": "ops@example.test",
+                        "domains": [
+                            {"service_name_slug": SERVICE_SLUG, "domain_name": "api.example.test"}
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+
+    state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        yaml.dump(
+            {
+                "registry_url": REGISTRY_URL,
+                "deployed_services": [V1_SERVICE],
+                "deployed_infra_deps": [V1_INFRA],
+            }
+        )
+    )
+
+    config = DeploymentConfig.load(ctx.deployments_path)
+    assert config is not None
+    return config
+
+
+def _v1_state(ctx: OpsmithContext) -> MonolithicDeploymentState:
+    """
+    :return: The v1 state file, loaded the way the strategy loads it.
+    """
+    return MonolithicDeploymentState.load(
+        ctx.deployments_path / "environments" / "prod" / "state.yml"
+    )
+
+
+def test_an_environment_deployed_before_v2_reports_no_changes(
+    strategy, ctx: OpsmithContext, v1_deployed: DeploymentConfig, provisioners
+):
+    """
+    The config and the state's snapshots are both upgraded on load, the same way, so an update
+    of an unchanged v1 environment finds nothing to do rather than reporting every service and
+    every dependency as changed - and reaches no provisioner.
+    """
+    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
+
+    assert result.applied is False
+    assert result.reason == "No configuration changes detected."
+    assert all(not entries for entries in result.changes.values())
+    assert provisioners.calls == []
+
+
+def test_a_changed_field_is_named(ctx: OpsmithContext, v1_deployed: DeploymentConfig):
+    """
+    Every field is compared, not a chosen few, and the ones that differ are named; a service
+    whose command changed is modified, which the old port-type-env comparison would have missed.
+    """
+    v1_deployed.services[0].command = ["gunicorn", "app:app"]
+    v1_deployed.services[0].env_vars[0].default_value = "postgres://db/app"
+
+    has_changes, changes = MonolithicDeploymentStrategy._detect_configuration_changes(
+        v1_deployed, _v1_state(ctx)
+    )
+
+    assert has_changes
+    assert changes["services_modified"] == [SERVICE_SLUG]
+    assert changes["fields_modified"] == [
+        f"services.{SERVICE_SLUG}.command",
+        f"services.{SERVICE_SLUG}.env_vars",
+    ]
+
+
+def test_infrastructure_is_compared_by_instance(ctx: OpsmithContext, v1_deployed: DeploymentConfig):
+    """
+    A dependency is matched by its instance name, so a version bump is a modification of that
+    instance, and renaming the instance is one removed and one added.
+    """
+    v1_deployed.infra_deps[0].version = "17"
+    _, bumped = MonolithicDeploymentStrategy._detect_configuration_changes(
+        v1_deployed, _v1_state(ctx)
+    )
+
+    v1_deployed.infra_deps[0].version = "16"
+    v1_deployed.infra_deps[0].instance = "main_db"
+    v1_deployed.services[0].depends_on = ["main_db"]
+    _, renamed = MonolithicDeploymentStrategy._detect_configuration_changes(
+        v1_deployed, _v1_state(ctx)
+    )
+
+    assert bumped["infra_modified"] == ["postgresql"]
+    assert bumped["fields_modified"] == ["infra.postgresql.version"]
+    assert renamed["infra_added"] == ["main_db"]
+    assert renamed["infra_removed"] == ["postgresql"]

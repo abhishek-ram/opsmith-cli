@@ -23,7 +23,12 @@ import yaml
 from opsmith.cloud_providers import CLOUD_PROVIDER_REGISTRY
 from opsmith.cloud_providers.base import BaseCloudProvider, BaseCloudProviderDetail
 from opsmith.core.answers import DELETE_CONFIRMATION, AnswerSources
-from opsmith.core.config import ConfigIssue, parse_infra_deps, parse_service
+from opsmith.core.config import (
+    ConfigIssue,
+    confirm_config_upgrade,
+    parse_infra_deps,
+    parse_service,
+)
 from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import (
     DockerFailed,
@@ -81,11 +86,11 @@ from opsmith.utils import slugify
 #: The option offered alongside the existing environments, and the name no environment may take.
 CREATE_NEW_ENVIRONMENT = "<Create a new environment>"
 
-#: The service types that answer requests at a domain, and so need one configured.
+#: The service types that answer requests at a domain, and so need one configured. Until the
+#: compose file is rendered from routes, every web service is asked for a domain by its type.
 ROUTED_SERVICE_TYPES = (
-    ServiceTypeEnum.BACKEND_API,
-    ServiceTypeEnum.FULL_STACK,
-    ServiceTypeEnum.FRONTEND,
+    ServiceTypeEnum.WEB_SERVICE,
+    ServiceTypeEnum.STATIC_SITE,
 )
 
 
@@ -310,6 +315,7 @@ def run_setup(ctx: OpsmithContext) -> SetupResult:
             # user just declined to change, and would touch its timestamp for no reason.
             ctx.events.log(STEP_SETUP, "Exiting setup.")
             return reported(ctx, _setup_result(ctx, deployment_config, dockerfiles=[]))
+        confirm_config_upgrade(ctx, deployment_config)
     else:
         ctx.events.step(STEP_SETUP, "No existing deployment configuration found.")
         app_name = ctx.interact.ask(
@@ -798,6 +804,8 @@ def create_environment(
     :param deploy: Whether to deploy the environment, or only write it to the configuration.
     :return: What was created.
     """
+    confirm_config_upgrade(ctx, deployment_config)
+
     selected_provider = ctx.interact.select(
         "env.cloud_provider",
         "Select the cloud provider for deployment",
@@ -1094,6 +1102,7 @@ def update(
     :raises UnknownEnvironment: The configuration declares no such environment.
     """
     environment = deployment_config.get_environment(environment_name)
+    confirm_config_upgrade(ctx, deployment_config)
     bind_environment(ctx, environment_name)
 
     domain_email, domains = collect_domain_configuration(ctx, deployment_config, environment)
@@ -1140,7 +1149,7 @@ def run_command(
     runnable_services = [
         service
         for service in deployment_config.services
-        if service.service_type != ServiceTypeEnum.FRONTEND
+        if service.service_type != ServiceTypeEnum.STATIC_SITE
     ]
     if not runnable_services:
         raise UnknownService(
@@ -1196,6 +1205,7 @@ def destroy_environment(
         asked to confirm the deletion did not.
     """
     environment = deployment_config.get_environment(environment_name)
+    confirm_config_upgrade(ctx, deployment_config)
     bind_environment(ctx, environment_name)
 
     typed = ctx.interact.ask(

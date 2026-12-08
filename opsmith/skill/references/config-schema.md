@@ -7,9 +7,20 @@ Describes the deployment config for the repository, listing all services.
 |---|---|---|---|---|
 | `services` | ServiceInfo[] | no |  | A list of services identified in the repository. |
 | `infra_deps` | InfrastructureDependency[] | no |  | A list of consolidated infrastructure dependencies required by all services. |
+| `schema_version` | integer | no | `2` | The version of this file's schema. A file without one is version 1, which is upgraded in memory when it is read and rewritten as version 2 on the next save. |
 | `app_name` | string | yes |  | The name of the application. |
 | `app_name_slug` | string | yes |  | The slugified name of the application. |
 | `environments` | DeploymentEnvironment[] | no |  | A list of deployment environments. |
+
+## BuildSource
+
+An image built from the repository with a Dockerfile.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `kind` | string | no | `build` | Always 'build'. |
+| `context` | string | no | `.` | The build context, relative to the repository root. |
+| `dockerfile` | string | null | no | `None` | The Dockerfile to build with. Defaults to .opsmith/docker/<slug>/Dockerfile. |
 
 ## DependencyTypeEnum
 
@@ -45,8 +56,45 @@ Describes an environment variable configuration for a service.
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `key` | string | yes |  | The name of the environment variable. |
-| `is_secret` | boolean | yes |  | Whether the environment variable should be treated as a secret. |
-| `default_value` | string | null | no | `None` | The default value of the environment variable, if present in the code. |
+| `is_secret` | boolean | no | `False` | Whether the environment variable should be treated as a secret. |
+| `value` | string | null | no | `None` | The variable's value, a template resolved when the stack is rendered. A variable with a value is never asked for. |
+| `default_value` | string | null | no | `None` | The default value of the environment variable, if present in the code. Offered as the default when the variable has no value and is asked for. |
+
+## FileMount
+
+A file written onto the machine and mounted read-only into the container.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `path` | string | yes |  | The absolute path inside the container. |
+| `content` | string | null | no | `None` | The file's content, a template. Exclusive with source. |
+| `source` | string | null | no | `None` | A path under .opsmith/files/ or a recipe's files/ directory. Exclusive with content. |
+| `mode` | string | no | `0644` | The file mode. |
+
+## HealthCheck
+
+How to tell the container is healthy.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `http_path` | string | null | no | `None` | A path answered over HTTP. Exclusive with cmd. |
+| `cmd` | string[] | null | no | `None` | A command run in the container. Exclusive with http_path. |
+| `port` | integer | null | no | `None` | The port http_path is asked on. |
+| `interval_s` | integer | no | `10` | Seconds between checks. |
+| `timeout_s` | integer | no | `5` | Seconds a check may take. |
+| `retries` | integer | no | `5` | Failures before the container is unhealthy. |
+| `start_period_s` | integer | no | `30` | Seconds of grace after the container starts. |
+
+## ImageSource
+
+A published image, run as it is.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `kind` | string | no | `image` | Always 'image'. |
+| `image` | string | yes |  | The image name, such as 'odoo' or 'ghcr.io/org/app'. |
+| `tag` | string | no | `latest` | The image tag. |
+| `platforms` | string[] | no |  | The platforms the image is published for, used to choose an architecture. |
 
 ## InfrastructureDependency
 
@@ -54,9 +102,11 @@ Describes an infrastructure dependency for a service.
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
+| `instance` | string | no |  | The name of this instance, unique in the configuration. Defaults to the provider value, which is what services refer to it by in depends_on. |
 | `dependency_type` | DependencyTypeEnum | yes |  | The type of the infrastructure dependency. |
 | `provider` | InfrastructureProviderEnum | yes |  | The specific provider of the dependency. |
 | `version` | string | no | `latest` | The version of the infrastructure dependency, if identifiable. |
+| `settings` | object | no |  | Provider-specific settings, such as the username, the database, or extra env. |
 
 ## InfrastructureProviderEnum
 
@@ -64,25 +114,81 @@ Enum for the different types of infrastructure providers.
 
 One of: `postgresql`, `mysql`, `mongodb`, `redis`, `rabbitmq`, `kafka`, `elasticsearch`, `weaviate`, `user_choice`
 
+## InitJob
+
+A one-off command run in the service's image before it starts.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `name` | string | yes |  | The job's name. |
+| `command` | string[] | yes |  | The command to run. |
+| `when` | string | no | `every_release` | Whether it runs on the first deploy only or on every release. |
+
+## Resources
+
+What one instance of the service needs at light load. Scaled per environment by the capacity plan.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `min_ram_gb` | number | yes |  | The least RAM, in GB, the service runs in. |
+| `recommended_ram_gb` | number | null | no | `None` | The RAM, in GB, the service runs comfortably in. |
+| `min_cpu` | number | no | `0.25` | The least CPU the service runs with. |
+| `storage_gb` | number | null | no | `None` | The storage, in GB, the service's volumes need. |
+
+## Route
+
+A path on the service's domain that is sent to one of its ports.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `path_prefix` | string | no | `/` | The path prefix routed to the service. |
+| `port` | integer | yes |  | The container port the route reaches: service_port or one of ports. |
+| `strip_prefix` | boolean | no | `False` | Whether the prefix is removed before the request reaches the service. |
+| `timeout_s` | integer | null | no | `None` | The longest, in seconds, a request on this route may take: receiving the request, including an upload, and waiting for the service to respond. Unset keeps the proxy's defaults. |
+
 ## ServiceInfo
 
 Describes a single service to be deployed.
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `name_slug` | string | no | `slug` | The unique slug for the service, e.g. python_backend_api_1 |
-| `language` | string | yes |  | The primary programming language of the service. |
+| `name_slug` | string | no | `slug` | The unique slug for the service, e.g. python_web_service_1 |
+| `source` | any | no |  | Where the service's image comes from: built from the repository, or published. |
+| `service_type` | ServiceTypeEnum | yes |  | The type of the service. WEB_SERVICE: a container that listens on a port and serves requests, whether it is exposed through routes or only reached by other services - an internal API is a WEB_SERVICE, and so is an app such as Next.js or Nuxt that renders on a server. WORKER: a container that listens on no port, such as a queue consumer or a scheduler. STATIC_SITE: built into static files and served from a CDN, with no container. |
+| `language` | string | null | no | `None` | The primary programming language of the service. Required when the service is built. |
 | `language_version` | string | null | no | `None` | The specific version of the language, if identifiable. |
-| `service_type` | ServiceTypeEnum | yes |  | The type of the service. |
 | `framework` | string | null | no | `None` | The primary framework or library used, if any. |
 | `service_port` | integer | null | no | `None` | The port the service listens on, if applicable. |
-| `build_cmd` | string | null | no | `None` | The command to build the service, if applicable (e.g., 'npm run build'). This is required for FRONTEND services. |
-| `build_dir` | string | null | no | `None` | The directory where build artifacts are located, relative to the repository root (e.g., 'frontend/dist'). This is required for FRONTEND services. |
+| `ports` | integer[] | no |  | Other ports the container serves besides service_port, for routes to reach. |
+| `build_cmd` | string | null | no | `None` | The command to build the service, if applicable (e.g., 'npm run build'). This is required for STATIC_SITE services. |
+| `build_dir` | string | null | no | `None` | The directory where build artifacts are located, relative to the repository root (e.g., 'frontend/dist'). This is required for STATIC_SITE services. |
 | `build_path` | string | null | no | `None` | The path to be added to the PATH environment variable so that dependencies for the build are available (e.g., 'node_modules/.bin'). |
+| `routes` | Route[] | no |  | The paths the service is reachable at from outside. A service is exposed if and only if it has routes; a WEB_SERVICE that serves at its domain has a '/' route to service_port. |
 | `env_vars` | EnvVarConfig[] | no |  | A list of environment variable configurations required by the service. |
+| `volumes` | VolumeMount[] | no |  | The named volumes mounted into the container. |
+| `files` | FileMount[] | no |  | The files mounted into the container. |
+| `command` | string[] | null | no | `None` | The command the container runs, replacing the image's. |
+| `entrypoint` | string[] | null | no | `None` | The container's entrypoint, replacing the image's. |
+| `healthcheck` | HealthCheck | null | no | `None` | How to tell the container is healthy. |
+| `resources` | Resources | null | no | `None` | What one instance of the service needs at light load. |
+| `init_jobs` | InitJob[] | no |  | One-off commands run before the service starts. |
+| `depends_on` | string[] | no |  | The service slugs and infrastructure instances this service starts after. |
 
 ## ServiceTypeEnum
 
 Enum for the different types of services that can be deployed.
 
-One of: `BACKEND_API`, `FRONTEND`, `FULL_STACK`, `BACKEND_WORKER`
+Whether a service is reachable from outside is decided by its ``routes``, not by its type;
+the type says what kind of process it is.
+
+One of: `WEB_SERVICE`, `WORKER`, `STATIC_SITE`
+
+## VolumeMount
+
+A named volume mounted into the container.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `name` | string | yes |  | The volume name: lower-case letters, digits and underscores; unique. |
+| `path` | string | yes |  | The absolute path inside the container. |
+| `backup` | boolean | no | `False` | Whether the volume is backed up. |

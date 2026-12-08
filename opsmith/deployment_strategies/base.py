@@ -36,9 +36,9 @@ from opsmith.core.results import (
     UpdateResult,
 )
 from opsmith.types import (
+    BUILDABLE_SERVICE_TYPES,
     DeploymentConfig,
     DeploymentEnvironment,
-    ServiceTypeEnum,
     VirtualMachineState,
 )
 from opsmith.utils import slugify
@@ -301,15 +301,9 @@ class BaseDeploymentStrategy(abc.ABC):
 
         images = {}
 
-        buildable_service_types = [
-            ServiceTypeEnum.BACKEND_API,
-            ServiceTypeEnum.FULL_STACK,
-            ServiceTypeEnum.BACKEND_WORKER,
-        ]
-
         with self.git_repo.git_archive_context() as clean_context_path:
             for service in deployment_config.services:
-                if service.service_type not in buildable_service_types:
+                if service.service_type not in BUILDABLE_SERVICE_TYPES:
                     continue
 
                 # This logic is from generate_dockerfiles

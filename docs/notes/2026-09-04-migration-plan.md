@@ -196,7 +196,8 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `delete.confirm` | `destroy` | `--answer delete.confirm=DELETE` |
 | `update.confirm_infra_changes` | `update` | `--answer update.confirm_infra_changes=true` |
 | `update.confirm_compose_upgrade` | `update`, on the first render of an environment deployed before phase 2, when that render would drop something (phase 2) | `--answer update.confirm_compose_upgrade=true` |
-| `dockerfile.edit`, `compose.edit` | fix editors | exit 4 headless, with the path and the validate command || `config.upgrade` | first save after schema upgrade (phase 2) | `--answer config.upgrade=true` |
+| `dockerfile.edit`, `compose.edit` | fix editors | exit 4 headless, with the path and the validate command |
+| `config.upgrade` | `setup`, `env create`, `update`, `destroy`, before any work, when the configuration was upgraded from version 1 on load (phase 2) | `--answer config.upgrade=true` |
 | `recipe.input.<KEY>` | `recipe add` (phase 5) | `--input KEY=VALUE` |
 | `template.reset.confirm`, `template.adopt.confirm` | `template reset`, `template adopt` (phase 3) | `--answer template.reset.confirm=true`, `--answer template.adopt.confirm=true` |
 

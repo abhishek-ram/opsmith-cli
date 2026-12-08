@@ -25,6 +25,7 @@
 ```python
 class ComposeBundle(BaseModel):
     compose_yaml: str
+    traefik_yaml: str                        # the proxy's static and file-provider config
     env_file: Dict[str, str]                 # KEY -> value, secrets included
     secret_keys: List[str]                   # env_file keys holding a secret, from secret_keys(config)
     files: Dict[str, str]                    # relative path under files/ -> content
@@ -37,7 +38,10 @@ class ComposeRenderer:
 Rules:
 
 - Build a dict, not text. Load `base.yml` (traefik, logging anchor, network), add one entry per container service from a single template `services/container.yml.j2`, one per infra instance from the provider spec, then `yaml.safe_dump`.
-- Container service entry: `image` (from `images[slug]` for build sources, `image:tag` for image sources), `command`, `entrypoint`, `environment` as `KEY=${KEY}` references for every resolved env var, `volumes` for named volumes and `./files/<slug>/<n>:<path>:ro` for files, `healthcheck` translated to compose form, `depends_on`, `restart: always`, the logging anchor, and traefik labels per route: router `<slug>-r<i>` with rule ``Host(`<domain>`) && PathPrefix(`<prefix>`)``, service `<slug>-r<i>` pointing at `route.port`, plus the existing https redirect and security-headers middlewares. A service with routes but no domain in the environment is a validation error before rendering.
+- Container service entry: `image` (from `images[slug]` for build sources, `image:tag` for image sources), `command`, `entrypoint`, `environment` as `KEY=${KEY}` references for every resolved env var, `volumes` for named volumes and `./files/<slug>/<n>:<path>:ro` for files, `healthcheck` translated to compose form, `depends_on`, `restart: always`, the logging anchor, and traefik labels per route: router `<slug>-r<i>` with rule ``Host(`<domain>`) && PathPrefix(`<prefix>`)``, service `<slug>-r<i>` pointing at `route.port`, plus the existing https redirect and security-headers middlewares. A route with `timeout_s` also gets `traefik.http.services.<slug>-r<i>.loadbalancer.serversTransport=<slug>-r<i>@file`. A service with routes but no domain in the environment is a validation error before rendering.
+- Route timeouts: `traefik.yml` is rendered by the renderer, into `ComposeBundle.traefik_yaml`, because it now depends on the config. The template gets two variables, so a copy ejected in phase 3 can keep honouring them:
+  - `servers_transports`: one entry per route with `timeout_s`, named `<slug>-r<i>` and rendered under `http.serversTransports` with `forwardingTimeouts.responseHeaderTimeout: <timeout_s>s`. A serversTransport can only be defined in the file provider, which is `traefik.yml` itself, so a label cannot carry it.
+  - `entrypoint_timeout_s`: the largest `timeout_s` across all routes, when that exceeds Traefik v3's 60s `readTimeout` default, rendered as `entryPoints.websecure.transport.respondingTimeouts.readTimeout` and `writeTimeout`. Those limits are per entrypoint, so they loosen for every route; without them a long upload is cut at 60s whatever its route says.
 - Infra entry: compose key is the instance name; env from provider spec and `settings`; password from the persisted secret; named volume `<instance>-data`.
 - Top-level `volumes:` lists every named volume once.
 - `service_type` no longer affects rendering; it selects Dockerfile templates and, for `STATIC_SITE`, the CDN path only. The per-type snippets stay in place for the LLM path until 2d deletes them.
@@ -81,7 +85,7 @@ They also give the first deterministic `update` something to be previewed with. 
 
 ## Tests
 
-- `test_compose_renderer.py`: golden files for api+worker+postgres+redis, image-only service with routes and files, two routes on one service; a renderer that never generates.
+- `test_compose_renderer.py`: golden files for api+worker+postgres+redis, image-only service with routes and files, two routes on one service, a route with `timeout_s` (the transport, its label and the raised entrypoint timeouts, and none of them for a config with no timeouts); a renderer that never generates.
 - `test_compat_v1_environment.py`: golden render of an upgraded v1 config asserting legacy volume names, infra keys, secret keys and `depends_on`; `compose diff` against a captured LLM-generated file.
 - The preview commands: masking by derived secret keys, placeholders for what is not generated or answered yet, and nothing written.
 

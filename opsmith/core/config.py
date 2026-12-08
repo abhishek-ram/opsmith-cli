@@ -6,21 +6,28 @@ instead of printing them, so the editors and ``opsmith config validate`` apply e
 rules and a harness can check a repository without deploying anything.
 """
 
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 from pydantic import ValidationError
 
-from opsmith.core.errors import InvalidConfig
+from opsmith.core.errors import InteractionCancelled, InvalidConfig
 from opsmith.core.results import ConfigIssue, ValidateResult
+from opsmith.core.upgrade import needs_upgrade, upgrade_config
 from opsmith.types import (
     COMPATIBLE_PROVIDERS,
+    V1_BACKUP_FILENAME,
     DeploymentConfig,
     InfrastructureDependency,
     InfrastructureProviderEnum,
     ServiceInfo,
+    ServiceTypeEnum,
 )
+
+if TYPE_CHECKING:
+    from opsmith.core.context import OpsmithContext
 
 #: Re-exported so the editors in ``opsmith setup`` and the ``config`` commands keep importing the
 #: issue and the result from the module whose rules produce them. They live in ``core/results.py``
@@ -28,7 +35,10 @@ from opsmith.types import (
 __all__ = [
     "ConfigIssue",
     "ValidateResult",
+    "check_config_structure",
     "check_infra_deps",
+    "check_service",
+    "confirm_config_upgrade",
     "config_json_schema",
     "load_config_file",
     "parse_infra_deps",
@@ -37,9 +47,19 @@ __all__ = [
     "schema_to_markdown",
     "validate_config_data",
     "type_name",
+    "upgrade_config",
     "validate_config_file",
     "warn_incompatible_providers",
 ]
+
+#: What a volume name may be made of. It becomes part of a Docker volume name.
+VOLUME_NAME_PATTERN = re.compile(r"^[a-z0-9_]+$")
+
+#: The warning ``config validate`` gives a version 1 file, which is valid but not yet rewritten.
+V1_WARNING = (
+    "This is a version 1 configuration. It was upgraded in memory to version 2, and is rewritten"
+    f" as version 2 the next time Opsmith saves it, keeping the original as {V1_BACKUP_FILENAME}."
+)
 
 
 def _dotted_path(location: Tuple[Any, ...], prefix: str = "") -> str:
@@ -89,8 +109,10 @@ def check_infra_deps(deps: List[InfrastructureDependency], prefix: str = "") -> 
     Applies the rules that pydantic cannot express to a list of infrastructure dependencies.
 
     A provider left as ``user_choice`` is the model saying it could not decide, so it has to be
-    replaced before anything can be deployed. Two entries with the same provider would render two
-    services onto one name.
+    replaced before anything can be deployed. Two entries with the same instance name would render
+    two services onto one name. Two entries with the same provider would too, for as long as the
+    model writes the compose file from one snippet per provider; that rule goes once the compose
+    file is rendered by instance.
 
     :param deps: The dependencies to check.
     :param prefix: The path they live at in the document being validated.
@@ -98,8 +120,23 @@ def check_infra_deps(deps: List[InfrastructureDependency], prefix: str = "") -> 
     """
     issues: List[ConfigIssue] = []
     seen_providers = set()
+    seen_instances = set()
 
     for index, dep in enumerate(deps):
+        # Two entries with one provider and no instance names both default to the provider's
+        # name; the duplicate provider is the problem to report, not the name it implied.
+        if dep.instance in seen_instances and dep.provider not in seen_providers:
+            issues.append(
+                ConfigIssue(
+                    path=_dotted_path((index, "instance"), prefix),
+                    message=(
+                        f"Duplicate instance found: {dep.instance}. Each instance name can only"
+                        " be used once."
+                    ),
+                )
+            )
+        seen_instances.add(dep.instance)
+
         path = _dotted_path((index, "provider"), prefix)
 
         if dep.provider is InfrastructureProviderEnum.USER_CHOICE:
@@ -158,6 +195,153 @@ def warn_incompatible_providers(
     return warnings
 
 
+def check_service(service: ServiceInfo, prefix: str = "") -> List[ConfigIssue]:
+    """
+    Applies the rules about one service that pydantic cannot express with a precise path.
+
+    A model validator can only report the model it runs on, and a person or an agent fixing the
+    file needs the field: ``services.0.routes.1.port`` rather than ``services.0``.
+
+    :param service: The service to check.
+    :param prefix: The path it lives at in the document being validated.
+    :return: One issue per problem found.
+    """
+    issues: List[ConfigIssue] = []
+
+    if service.source.kind == "build" and not service.language:
+        issues.append(
+            ConfigIssue(
+                path=_dotted_path(("language",), prefix),
+                message="'language' is required for a service built from the repository.",
+            )
+        )
+
+    if service.service_type == ServiceTypeEnum.STATIC_SITE:
+        if service.source.kind == "image":
+            issues.append(
+                ConfigIssue(
+                    path=_dotted_path(("source",), prefix),
+                    message="A STATIC_SITE service is built into files and cannot use an image.",
+                )
+            )
+        if service.routes:
+            issues.append(
+                ConfigIssue(
+                    path=_dotted_path(("routes",), prefix),
+                    message=(
+                        "A STATIC_SITE service is served from a CDN at its domain and has no"
+                        " routes."
+                    ),
+                )
+            )
+
+    if service.service_type == ServiceTypeEnum.WORKER and service.routes:
+        issues.append(
+            ConfigIssue(
+                path=_dotted_path(("routes",), prefix),
+                message=(
+                    "A WORKER listens on no port, so it cannot have routes. Make it a WEB_SERVICE."
+                ),
+            )
+        )
+
+    served_ports: Set[int] = set(service.ports)
+    if service.service_port is not None:
+        served_ports.add(service.service_port)
+
+    seen_prefixes: Set[str] = set()
+    for index, route in enumerate(service.routes):
+        if route.port not in served_ports:
+            issues.append(
+                ConfigIssue(
+                    path=_dotted_path(("routes", index, "port"), prefix),
+                    message=(
+                        f"Port {route.port} is not one the service serves. Use 'service_port',"
+                        " or add the port to 'ports'."
+                    ),
+                )
+            )
+        if route.path_prefix in seen_prefixes:
+            issues.append(
+                ConfigIssue(
+                    path=_dotted_path(("routes", index, "path_prefix"), prefix),
+                    message=f"Duplicate route path_prefix: {route.path_prefix}.",
+                )
+            )
+        seen_prefixes.add(route.path_prefix)
+
+    seen_file_paths: Set[str] = set()
+    for index, file_mount in enumerate(service.files):
+        if file_mount.path in seen_file_paths:
+            issues.append(
+                ConfigIssue(
+                    path=_dotted_path(("files", index, "path"), prefix),
+                    message=f"Duplicate file path: {file_mount.path}.",
+                )
+            )
+        seen_file_paths.add(file_mount.path)
+
+    return issues
+
+
+def check_config_structure(config: DeploymentConfig) -> List[ConfigIssue]:
+    """
+    Applies the rules that span the whole configuration, plus each service's own.
+
+    Volume names are unique across the configuration, not per service, because the compose
+    project is one namespace. A ``depends_on`` entry has to name something that exists.
+
+    :param config: The parsed configuration.
+    :return: One issue per problem found.
+    """
+    issues: List[ConfigIssue] = []
+    service_slugs = {service.name_slug for service in config.services}
+    infra_instances = {dep.instance for dep in config.infra_deps}
+    seen_volumes: Set[str] = set()
+
+    for service_index, service in enumerate(config.services):
+        service_prefix = _dotted_path(("services", service_index))
+        issues += check_service(service, prefix=service_prefix)
+
+        for volume_index, volume in enumerate(service.volumes):
+            path = _dotted_path(("volumes", volume_index, "name"), service_prefix)
+            if not VOLUME_NAME_PATTERN.match(volume.name):
+                issues.append(
+                    ConfigIssue(
+                        path=path,
+                        message=(
+                            f"Volume name '{volume.name}' may only hold lower-case letters,"
+                            " digits and underscores."
+                        ),
+                    )
+                )
+            elif volume.name in seen_volumes:
+                issues.append(
+                    ConfigIssue(
+                        path=path,
+                        message=(
+                            f"Duplicate volume name: {volume.name}. Volume names are unique"
+                            " across the configuration."
+                        ),
+                    )
+                )
+            seen_volumes.add(volume.name)
+
+        for dependency_index, dependency in enumerate(service.depends_on):
+            if dependency not in service_slugs and dependency not in infra_instances:
+                issues.append(
+                    ConfigIssue(
+                        path=_dotted_path(("depends_on", dependency_index), service_prefix),
+                        message=(
+                            f"'{dependency}' is neither a service slug nor an infrastructure"
+                            " instance."
+                        ),
+                    )
+                )
+
+    return issues
+
+
 def parse_service(text: str) -> Tuple[Optional[ServiceInfo], List[ConfigIssue]]:
     """
     Parses one service from the YAML an editor produced.
@@ -173,9 +357,15 @@ def parse_service(text: str) -> Tuple[Optional[ServiceInfo], List[ConfigIssue]]:
         return None, [ConfigIssue(path="", message="Configuration must be a YAML mapping.")]
 
     try:
-        return ServiceInfo(**data), []
+        service = ServiceInfo(**data)
     except ValidationError as err:
         return None, _issues_from_validation_error(err)
+
+    rule_issues = check_service(service)
+    if rule_issues:
+        return None, rule_issues
+
+    return service, []
 
 
 def parse_infra_deps(
@@ -214,6 +404,9 @@ def validate_config_data(data: Any) -> ValidateResult:
     """
     Validates an already parsed deployment configuration document.
 
+    A version 1 document is upgraded first, as loading it would be, and is valid with a warning
+    saying so: a v1 project has to keep validating without edits.
+
     :param data: What the YAML parsed to.
     :return: The errors and warnings found.
     """
@@ -223,13 +416,19 @@ def validate_config_data(data: Any) -> ValidateResult:
             errors=[ConfigIssue(path="", message="Configuration must be a YAML mapping.")],
         )
 
+    warnings: List[ConfigIssue] = []
+    if needs_upgrade(data):
+        data = upgrade_config(data)
+        warnings.append(ConfigIssue(path="schema_version", message=V1_WARNING))
+
     try:
         config = DeploymentConfig(**data)
     except ValidationError as err:
         return ValidateResult(ok=False, errors=_issues_from_validation_error(err))
 
-    errors = check_infra_deps(config.infra_deps, prefix="infra_deps")
-    warnings = warn_incompatible_providers(config.infra_deps, prefix="infra_deps")
+    errors = check_config_structure(config)
+    errors += check_infra_deps(config.infra_deps, prefix="infra_deps")
+    warnings += warn_incompatible_providers(config.infra_deps, prefix="infra_deps")
     return ValidateResult(ok=not errors, errors=errors, warnings=warnings)
 
 
@@ -276,7 +475,43 @@ def load_config_file(path: Path) -> DeploymentConfig:
             details={"path": str(path), "errors": [issue.model_dump() for issue in result.errors]},
         )
 
-    return DeploymentConfig(**yaml.safe_load(path.read_text()))
+    return DeploymentConfig(**upgrade_config(yaml.safe_load(path.read_text())))
+
+
+def confirm_config_upgrade(ctx: "OpsmithContext", config: DeploymentConfig):
+    """
+    Asks whether a version 1 configuration may be rewritten as version 2, before a run that will
+    save it does anything.
+
+    It is asked up front rather than at the save because every save comes after the work: an
+    environment is saved once it is deployed, and a destroyed one once it is torn down. Declining
+    there would leave the cloud and the file disagreeing; declining here leaves both untouched.
+
+    :param ctx: The run's context, whose interaction asks.
+    :param config: The configuration the run loaded.
+    :raises InteractionCancelled: The upgrade was declined, so the run stops before it starts.
+    :raises MissingAnswerError: A headless run was not told, through ``config.upgrade``.
+    """
+    if not config.needs_upgrade_confirmation:
+        return
+
+    question = (
+        "deployments.yml is a version 1 configuration. Rewrite it as version 2, keeping the"
+        f" original as {V1_BACKUP_FILENAME}?"
+    )
+    upgrade = ctx.interact.confirm(
+        "config.upgrade",
+        question,
+        details={"backup": str(ctx.deployments_path / V1_BACKUP_FILENAME)},
+        default=True,
+    )
+    if not upgrade:
+        cancelled = InteractionCancelled("config.upgrade", question)
+        cancelled.hint = (
+            "Nothing was changed. Run again and accept the upgrade, or pass"
+            " --answer config.upgrade=true."
+        )
+        raise cancelled
 
 
 def config_json_schema() -> Dict:

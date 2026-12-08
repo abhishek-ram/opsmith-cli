@@ -204,7 +204,7 @@ def deployment_config() -> DeploymentConfig:
             ServiceInfo(
                 name_slug=API_SLUG,
                 language="python",
-                service_type=ServiceTypeEnum.BACKEND_API,
+                service_type=ServiceTypeEnum.WEB_SERVICE,
                 service_port=8000,
                 env_vars=[
                     EnvVarConfig(key="DATABASE_URL", is_secret=False),
@@ -215,14 +215,14 @@ def deployment_config() -> DeploymentConfig:
             ServiceInfo(
                 name_slug=WEB_SLUG,
                 language="javascript",
-                service_type=ServiceTypeEnum.FRONTEND,
+                service_type=ServiceTypeEnum.STATIC_SITE,
                 build_cmd="npm run build",
                 build_dir="dist",
             ),
             ServiceInfo(
                 name_slug="worker",
                 language="python",
-                service_type=ServiceTypeEnum.BACKEND_WORKER,
+                service_type=ServiceTypeEnum.WORKER,
             ),
         ],
     )

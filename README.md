@@ -403,6 +403,35 @@ When you run `opsmith`, it creates a `.opsmith` directory in the root of your pr
 Here is an overview of what you can find inside the `.opsmith` directory:
 
 -   `deployments.yml`: The main configuration file for your application. It contains the list of services, infrastructure dependencies, cloud provider details, and environment configurations.
+
+#### The configuration schema
+
+`deployments.yml` is at `schema_version: 2`. `opsmith config schema --format markdown` prints every
+field; the ones that decide how a service runs are:
+
+| Field | What it says |
+|-------|--------------|
+| `service_type` | `WEB_SERVICE` (a container that serves requests on a port, public or internal), `WORKER` (a container that listens on no port), or `STATIC_SITE` (built into files and served from a CDN) |
+| `source` | `{kind: build}` to build from `.opsmith/docker/<slug>/Dockerfile` (the default), or `{kind: image, image: odoo, tag: "17"}` for a published image |
+| `routes` | the paths that reach the service from outside, each `{path_prefix, port}`; a service with no routes is not exposed |
+| `service_port`, `ports` | the port the service listens on, and any others a route may reach |
+| `volumes`, `files` | named volumes, and files mounted into the container |
+| `command`, `entrypoint`, `healthcheck`, `init_jobs`, `resources` | how the container is started, checked, prepared and sized |
+| `depends_on` | the services (by slug) and infrastructure (by `instance`) it starts after |
+
+Each infrastructure dependency has an `instance` name, which defaults to its provider.
+`opsmith config validate` checks these rules and reports the path to each field that breaks one:
+routes only go to ports the service serves, volume names are unique, `depends_on` only names things
+that exist, and so on.
+
+These fields are accepted and validated now, and take effect as later releases render them.
+
+A `deployments.yml` with no `schema_version` was written by an older Opsmith. It still works
+without edits. Opsmith upgrades it in memory whenever it reads it: `BACKEND_API` and `FULL_STACK`
+become `WEB_SERVICE` with a `/` route to their port, `BACKEND_WORKER` becomes `WORKER`, and
+`FRONTEND` becomes `STATIC_SITE`. Service names are never changed. The first command that saves
+the file asks before it starts (`config.upgrade`), rewrites the file as version 2, and keeps the
+original as `.opsmith/deployments.v1.bak.yml`.
 -   `docker/`: Contains the generated `Dockerfile`s for each of your services, organized into subdirectories by service name.
 -   `environments/`: This directory holds the state and configuration for each of your deployment environments (e.g., `dev`, `staging`).
     -   `<environment-name>/`: A directory for each environment, containing Terraform state for provisioned infrastructure and other environment-specific files.

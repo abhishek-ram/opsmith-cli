@@ -32,6 +32,59 @@ def build_context(agent: MagicMock) -> OpsmithContext:
     )
 
 
+@patch("opsmith.service_detector.RepoMap")
+def test_a_rescan_keeps_the_slug_of_every_service_it_kept(mock_repo_map):
+    """
+    A project detected before schema version 2 has slugs built from type names that no longer
+    exist. A rescan in which the model keeps such a service keeps its slug, because the slug names
+    a compose service, a Dockerfile directory and CDN state that exist; a service that is new is
+    named from its v2 type, skipping any name already taken.
+    """
+    mock_repo_map.return_value = MagicMock(get_repo_map=lambda: "repo map", tracked_files=[])
+    existing_config = ServiceList(
+        services=[
+            ServiceInfo(
+                name_slug="python_backend_api_1",
+                language="python",
+                service_type=ServiceTypeEnum.WEB_SERVICE,
+            ),
+            ServiceInfo(
+                name_slug="python_web_service_1",
+                language="python",
+                service_type=ServiceTypeEnum.WEB_SERVICE,
+            ),
+        ]
+    )
+    agent = MagicMock()
+    agent.run_sync.return_value = MagicMock(
+        output=ServiceList(
+            services=[
+                ServiceInfo(
+                    name_slug="python_backend_api_1",
+                    language="python",
+                    service_type=ServiceTypeEnum.WEB_SERVICE,
+                ),
+                ServiceInfo(
+                    name_slug="python_web_service_1",
+                    language="python",
+                    service_type=ServiceTypeEnum.WEB_SERVICE,
+                ),
+                ServiceInfo(language="python", service_type=ServiceTypeEnum.WEB_SERVICE),
+            ]
+        )
+    )
+
+    result = ServiceDetector(ctx=build_context(agent)).detect_services(
+        existing_config=existing_config
+    )
+
+    assert [service.name_slug for service in result.services] == [
+        "python_backend_api_1",
+        "python_web_service_1",
+        "python_web_service_2",
+    ]
+
+
 class TestServiceDetector(unittest.TestCase):
     @patch("opsmith.service_detector.RepoMap")
     def test_detect_services_no_existing_config(self, mock_repo_map):
@@ -47,10 +100,10 @@ class TestServiceDetector(unittest.TestCase):
 
         mock_agent = MagicMock()
 
-        service1 = ServiceInfo(language="python", service_type=ServiceTypeEnum.BACKEND_API)
+        service1 = ServiceInfo(language="python", service_type=ServiceTypeEnum.WEB_SERVICE)
         service2 = ServiceInfo(
             language="javascript",
-            service_type=ServiceTypeEnum.FRONTEND,
+            service_type=ServiceTypeEnum.STATIC_SITE,
             build_cmd="npm run build",
             build_dir="dist",
         )
@@ -67,8 +120,8 @@ class TestServiceDetector(unittest.TestCase):
 
         # Assert
         self.assertEqual(len(result.services), 2)
-        self.assertEqual(result.services[0].name_slug, "python_backend_api_1")
-        self.assertEqual(result.services[1].name_slug, "javascript_frontend_1")
+        self.assertEqual(result.services[0].name_slug, "python_web_service_1")
+        self.assertEqual(result.services[1].name_slug, "javascript_static_site_1")
 
         mock_repo_map_instance.get_repo_map.assert_called_once()
         mock_agent.run_sync.assert_called_once()
@@ -95,11 +148,11 @@ class TestServiceDetector(unittest.TestCase):
         existing_service = ServiceInfo(
             name_slug="existing_service",
             language="go",
-            service_type=ServiceTypeEnum.BACKEND_WORKER,
+            service_type=ServiceTypeEnum.WORKER,
         )
         existing_config = ServiceList(services=[existing_service])
 
-        service1 = ServiceInfo(language="python", service_type=ServiceTypeEnum.BACKEND_API)
+        service1 = ServiceInfo(language="python", service_type=ServiceTypeEnum.WEB_SERVICE)
         service_list = ServiceList(services=[service1])
         mock_run_result = MagicMock()
         mock_run_result.output = service_list
@@ -112,7 +165,7 @@ class TestServiceDetector(unittest.TestCase):
 
         # Assert
         self.assertEqual(len(result.services), 1)
-        self.assertEqual(result.services[0].name_slug, "python_backend_api_1")
+        self.assertEqual(result.services[0].name_slug, "python_web_service_1")
 
         mock_agent.run_sync.assert_called_once()
 
@@ -135,11 +188,11 @@ class TestServiceDetector(unittest.TestCase):
 
         mock_agent = MagicMock()
 
-        service1 = ServiceInfo(language="python", service_type=ServiceTypeEnum.BACKEND_API)
-        service2 = ServiceInfo(language="python", service_type=ServiceTypeEnum.BACKEND_API)
+        service1 = ServiceInfo(language="python", service_type=ServiceTypeEnum.WEB_SERVICE)
+        service2 = ServiceInfo(language="python", service_type=ServiceTypeEnum.WEB_SERVICE)
         service3 = ServiceInfo(
             language="javascript",
-            service_type=ServiceTypeEnum.FRONTEND,
+            service_type=ServiceTypeEnum.STATIC_SITE,
             build_cmd="npm run build",
             build_dir="dist",
         )
@@ -155,9 +208,9 @@ class TestServiceDetector(unittest.TestCase):
 
         # Assert
         self.assertEqual(len(result.services), 3)
-        self.assertEqual(result.services[0].name_slug, "python_backend_api_1")
-        self.assertEqual(result.services[1].name_slug, "python_backend_api_2")
-        self.assertEqual(result.services[2].name_slug, "javascript_frontend_1")
+        self.assertEqual(result.services[0].name_slug, "python_web_service_1")
+        self.assertEqual(result.services[1].name_slug, "python_web_service_2")
+        self.assertEqual(result.services[2].name_slug, "javascript_static_site_1")
 
 
 def test_the_dockerfile_editor_is_a_fix_editor(tmp_path):
@@ -184,7 +237,7 @@ def test_the_dockerfile_editor_is_a_fix_editor(tmp_path):
             service=ServiceInfo(
                 name_slug="api",
                 language="python",
-                service_type=ServiceTypeEnum.BACKEND_API,
+                service_type=ServiceTypeEnum.WEB_SERVICE,
                 service_port=8000,
             ),
             dockerfile_path_abs=dockerfile_path,
@@ -229,7 +282,7 @@ def test_the_dockerfile_editor_stops_a_headless_run_at_the_file_it_wrote(tmp_pat
                 service=ServiceInfo(
                     name_slug="api",
                     language="python",
-                    service_type=ServiceTypeEnum.BACKEND_API,
+                    service_type=ServiceTypeEnum.WEB_SERVICE,
                     service_port=8000,
                 ),
                 dockerfile_path_abs=dockerfile_path,

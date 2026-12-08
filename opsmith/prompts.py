@@ -22,6 +22,7 @@ Your goal is to return a complete, updated configuration that reflects the curre
 - If a service in the existing configuration is no longer present, remove it.
 - If a new service has been added, include it.
 - If a service's details (language, framework, dependencies, etc.) have changed, update them.
+- Keep the `name_slug` of every service that is still present exactly as it is in the existing configuration. A slug names deployed resources and must never change.
 - The final output should be the complete list of services and infrastructure dependencies, not just the changes.
 
 Existing Configuration:
@@ -34,19 +35,25 @@ dependencies.
 For each service, determine:
 1.  `language`: The primary programming language of the service (e.g., "python", "javascript", "java").
 2.  `language_version`: The specific version of the language, if identifiable (e.g., "3.9", "17", "ES2020").
-3.  `service_type`: The type of the service. Must be one of: "backend_api", "backend_worker", "frontend", "full_stack".
+3.  `service_type`: The type of the service. Must be one of:
+    *   "WEB_SERVICE": a container that listens on a port and serves requests, whether it is public or only reached by other services. An internal API is a WEB_SERVICE, and so is an app such as Next.js or Nuxt that renders pages on a server.
+    *   "WORKER": a container that listens on no port, such as a queue consumer or a scheduler.
+    *   "STATIC_SITE": built into static files and served from a CDN, with no container at all.
 4.  `framework`: The primary framework or library used, if any (e.g., "django", "react", "spring boot", "celery").
 5.  `service_port`: The port number the service listens on, if applicable (e.g., 80, 8000, 3000).
-6.  `build_cmd`: The command to build the service, if applicable (e.g., 'npm run build'). This is required for 'frontend' service type.
-7.  `build_dir`: The directory where build artifacts are located, relative to the repository root (e.g., 'frontend/dist'). This is required for 'frontend' service type.
-8.  `build_path`: The path to be added to the PATH environment variable so that dependencies for the build are available (e.g., 'node_modules/.bin').
-9.  `env_vars`: A list of environment variable configurations required by the service. For each variable, specify:
+6.  `ports`: Any other ports the container serves besides `service_port`, if a route needs to reach one. Usually empty.
+7.  `routes`: For a WEB_SERVICE that is reached from outside, a list with one route, `{{"path_prefix": "/", "port": <service_port>}}`. Empty for a WORKER, a STATIC_SITE, or a WEB_SERVICE only other services call.
+8.  `build_cmd`: The command to build the service, if applicable (e.g., 'npm run build'). This is required for a STATIC_SITE.
+9.  `build_dir`: The directory where build artifacts are located, relative to the repository root (e.g., 'frontend/dist'). This is required for a STATIC_SITE.
+10. `build_path`: The path to be added to the PATH environment variable so that dependencies for the build are available (e.g., 'node_modules/.bin').
+11. `env_vars`: A list of environment variable configurations required by the service. For each variable, specify:
     *   `key`: The name of the environment variable.
     *   `is_secret`: A boolean indicating if the variable should be treated as a secret (e.g., contains API keys, passwords, or other sensitive information).
     *   `default_value`: The default value for the variable, if one is provided in the code.
 
 After identifying all services, create a consolidated list of all unique infrastructure
 dependencies (`infra_deps`) across all services. For each dependency, specify:
+*   `instance`: A name for the dependency, unique in the list. Use the provider value.
 *   `dependency_type`: The type of the dependency. Must be one of: "database", "cache", "message_queue", "search_engine".
 *   `provider`: The specific provider of the dependency. Must be one of: "postgresql", "mysql", "mongodb", "redis", "rabbitmq", "kafka", "elasticsearch", "weaviate", "user_choice".
 *   `version`: The version of the dependency, if identifiable.
@@ -98,7 +105,7 @@ Ensure the final Dockerfile:
 - Copies only necessary files.
 - Sets up the correct working directory.
 - Installs dependencies efficiently.
-- Exposes the correct port (if applicable for the service type, e.g., backend-api, frontend, full_stack).
+- Exposes the correct port (if applicable for the service type: a WEB_SERVICE listens on one, a WORKER does not).
 - Defines the correct entrypoint or command.
 - Follows Docker best practices (e.g., multi-stage builds if beneficial, non-root user).
 

@@ -6,7 +6,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import DefaultDict, List, Optional, Tuple
+from typing import DefaultDict, List, Optional, Set, Tuple
 
 import yaml
 from pydantic import BaseModel, Field
@@ -160,15 +160,48 @@ class ServiceDetector:
             run_result = self.agent.run_sync(prompt, output_type=ServiceList, deps=self.agent_deps)
 
         service_list = run_result.output
+        self._assign_slugs(service_list, existing_config)
+        return service_list
+
+    @staticmethod
+    def _assign_slugs(service_list: ServiceList, existing_config: Optional[ServiceList]):
+        """
+        Names each detected service, keeping the name of every service that already had one.
+
+        A slug names compose services, Dockerfile directories and CDN state that exist, so a
+        service the model says it kept keeps its slug even though the slug a new service would be
+        given has changed - as it has for every service detected before schema version 2, whose
+        slugs were built from type names that no longer exist. Every other service is named
+        ``<language>_<type>_<n>``, skipping any name already taken.
+
+        :param service_list: What the model detected, named in place.
+        :param existing_config: The configuration the model was shown, if there was one.
+        """
+        existing_slugs = (
+            {service.name_slug for service in existing_config.services}
+            if existing_config
+            else set()
+        )
+
+        taken: Set[str] = set()
+        to_name: List[ServiceInfo] = []
+        for service in service_list.services:
+            if service.name_slug in existing_slugs and service.name_slug not in taken:
+                taken.add(service.name_slug)
+            else:
+                to_name.append(service)
 
         base_slug_counts: DefaultDict[str, int] = defaultdict(int)
-        for service in service_list.services:
-            base_slug = f"{service.language}_{service.service_type.value}".replace(" ", "_").lower()
-            count = base_slug_counts[base_slug] + 1
-            base_slug_counts[base_slug] = count
-            service.name_slug = f"{base_slug}_{count}"
-
-        return service_list
+        for service in to_name:
+            base_slug = f"{service.language or 'image'}_{service.service_type.value}"
+            base_slug = base_slug.replace(" ", "_").lower()
+            while True:
+                base_slug_counts[base_slug] += 1
+                candidate = f"{base_slug}_{base_slug_counts[base_slug]}"
+                if candidate not in taken:
+                    break
+            service.name_slug = candidate
+            taken.add(candidate)
 
     def generate_dockerfile(self, service: ServiceInfo) -> Optional[Path]:
         """
@@ -190,7 +223,7 @@ class ServiceDetector:
         dockerfile_path_abs = service_dir_path / "Dockerfile"
         self.events.step(STEP_BUILD, f"Generating Dockerfile for service: {service.name_slug}...")
 
-        template_name = f"{service.language.lower()}_{service.service_type.value.lower()}"
+        template_name = f"{(service.language or '').lower()}_{service.service_type.value.lower()}"
         template_path = Path(__file__).parent / "templates" / "dockerfiles" / template_name
         dockerfile_template = None
         if template_path.exists():

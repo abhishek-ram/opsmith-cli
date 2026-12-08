@@ -6,12 +6,12 @@ import shutil
 import time
 from io import StringIO
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Type
 
 import jinja2
 import yaml
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai.messages import ModelMessage
 
 from opsmith.cloud_providers.base import BaseCloudProvider, MachineType, MachineTypeList
@@ -47,16 +47,45 @@ from opsmith.prompts import (
 )
 from opsmith.settings import settings
 from opsmith.types import (
+    BUILDABLE_SERVICE_TYPES,
     DeploymentConfig,
     DeploymentEnvironment,
     DomainInfo,
     FrontendCDNState,
+    InfrastructureDependency,
     MonolithicDeploymentState,
     ServiceInfo,
     ServiceTypeEnum,
     VirtualMachineState,
 )
 from opsmith.utils import dns_record_is_published, slugify
+
+
+def _normalised_snapshot(model: Type[BaseModel], snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Reads a deployed snapshot back through its model, so it compares field for field with a dump
+    of the current configuration.
+
+    :param model: The model the snapshot was dumped from.
+    :param snapshot: The snapshot, as the state file holds it.
+    :return: The snapshot as that model dumps it today, or as it is when it no longer validates -
+        in which case every field that differs is reported as a change, which is the truth.
+    """
+    try:
+        return model.model_validate(snapshot).model_dump(mode="json")
+    except ValidationError:
+        return dict(snapshot)
+
+
+def _changed_fields(current: Dict[str, Any], deployed: Dict[str, Any]) -> List[str]:
+    """
+    :param current: One service or instance, as the configuration now dumps it.
+    :param deployed: The same, as it was deployed.
+    :return: The name of every top-level field whose value differs, in a stable order.
+    """
+    return sorted(
+        field for field in set(current) | set(deployed) if current.get(field) != deployed.get(field)
+    )
 
 
 class DockerComposeLogValidation(BaseModel):
@@ -299,7 +328,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         variants = []
         for service in resolution.deployment_config.services:
-            if service.service_type != ServiceTypeEnum.FRONTEND:
+            if service.service_type != ServiceTypeEnum.STATIC_SITE:
                 continue
             for env_var in service.env_vars:
                 # Worded without the indentation the deploy prompts with: that indent belongs to
@@ -586,11 +615,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             services_info[service.name_slug] = service.model_dump(mode="json")
             service_type_slug = service.service_type.value.lower()
 
-            if service.service_type not in [
-                ServiceTypeEnum.BACKEND_API,
-                ServiceTypeEnum.BACKEND_WORKER,
-                ServiceTypeEnum.FULL_STACK,
-            ]:
+            if service.service_type not in BUILDABLE_SERVICE_TYPES:
                 continue
 
             template = self.docker_compose_snippets_env.get_template(
@@ -736,10 +761,19 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         deployed_state: MonolithicDeploymentState,
     ) -> Tuple[bool, Dict[str, List]]:
         """
-        Detects changes between current config and deployed state.
+        Detects changes between the current configuration and the deployed snapshots.
 
-        Returns:
-            (has_changes, change_details)
+        Services are matched by slug and infrastructure by instance, and every field of each is
+        compared, not a chosen few. Each snapshot is read back through its model first, so a field
+        added to the schema since it was written compares as its default rather than as a change;
+        a v1 snapshot has already been upgraded the same way as the configuration when the state
+        was loaded.
+
+        :param current_config: The configuration as it now stands.
+        :param deployed_state: The environment's state, holding what was last deployed.
+        :return: Whether anything changed, and the changes by kind. ``fields_modified`` names each
+            changed field as ``services.<slug>.<field>`` or ``infra.<instance>.<field>``; it
+            explains the ``*_modified`` entries rather than deciding whether there are changes.
         """
         changes: Dict[str, List] = {
             "services_added": [],
@@ -748,64 +782,69 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "infra_added": [],
             "infra_removed": [],
             "infra_modified": [],
+            "fields_modified": [],
         }
 
-        # Get deployed snapshots
-        deployed_services = deployed_state.deployed_services or []
-        deployed_infra_deps = deployed_state.deployed_infra_deps or []
+        deployed_services_map = {
+            str(snapshot["name_slug"]): _normalised_snapshot(ServiceInfo, snapshot)
+            for snapshot in deployed_state.deployed_services or []
+            if snapshot.get("name_slug")
+        }
+        deployed_infra_map = {
+            str(snapshot.get("instance") or snapshot.get("provider")): _normalised_snapshot(
+                InfrastructureDependency, snapshot
+            )
+            for snapshot in deployed_state.deployed_infra_deps or []
+        }
 
-        # Create lookup maps for deployed state
-        deployed_services_map = {s["name_slug"]: s for s in deployed_services}
-        deployed_infra_map = {i["provider"]: i for i in deployed_infra_deps}
-
-        # Create lookup maps for current config
         current_services_map = {
-            s.name_slug: s.model_dump(mode="json") for s in current_config.services
+            service.name_slug: service.model_dump(mode="json")
+            for service in current_config.services
         }
         current_infra_map = {
-            i.provider.value: i.model_dump(mode="json") for i in current_config.infra_deps
+            dep.instance: dep.model_dump(mode="json") for dep in current_config.infra_deps
         }
 
-        # Detect service changes
         for name_slug, current_service in current_services_map.items():
             if name_slug not in deployed_services_map:
                 changes["services_added"].append(name_slug)
-            else:
-                deployed_service = deployed_services_map[name_slug]
-                # Check for modifications (port, service_type, env_vars)
-                if (
-                    current_service.get("service_port") != deployed_service.get("service_port")
-                    or current_service.get("service_type") != deployed_service.get("service_type")
-                    or current_service.get("env_vars") != deployed_service.get("env_vars")
-                ):
-                    changes["services_modified"].append(name_slug)
+                continue
+            changed_fields = _changed_fields(current_service, deployed_services_map[name_slug])
+            if changed_fields:
+                changes["services_modified"].append(name_slug)
+                changes["fields_modified"] += [
+                    f"services.{name_slug}.{field}" for field in changed_fields
+                ]
 
         for name_slug in deployed_services_map:
             if name_slug not in current_services_map:
                 changes["services_removed"].append(name_slug)
 
-        # Detect infrastructure changes
-        for provider, current_infra in current_infra_map.items():
-            if provider not in deployed_infra_map:
-                changes["infra_added"].append(provider)
-            else:
-                deployed_infra = deployed_infra_map[provider]
-                # Check for version changes
-                if current_infra.get("version") != deployed_infra.get("version"):
-                    changes["infra_modified"].append(provider)
+        for instance, current_infra in current_infra_map.items():
+            if instance not in deployed_infra_map:
+                changes["infra_added"].append(instance)
+                continue
+            changed_fields = _changed_fields(current_infra, deployed_infra_map[instance])
+            if changed_fields:
+                changes["infra_modified"].append(instance)
+                changes["fields_modified"] += [
+                    f"infra.{instance}.{field}" for field in changed_fields
+                ]
 
-        for provider in deployed_infra_map:
-            if provider not in current_infra_map:
-                changes["infra_removed"].append(provider)
+        for instance in deployed_infra_map:
+            if instance not in current_infra_map:
+                changes["infra_removed"].append(instance)
 
-        # Determine if there are any changes
         has_changes = any(
-            changes["services_added"]
-            or changes["services_removed"]
-            or changes["services_modified"]
-            or changes["infra_added"]
-            or changes["infra_removed"]
-            or changes["infra_modified"]
+            changes[kind]
+            for kind in (
+                "services_added",
+                "services_removed",
+                "services_modified",
+                "infra_added",
+                "infra_removed",
+                "infra_modified",
+            )
         )
 
         return has_changes, changes
@@ -813,12 +852,16 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
     @staticmethod
     def _get_frontend_services(deployment_config: DeploymentConfig) -> List[ServiceInfo]:
         """Returns list of frontend services."""
-        return [s for s in deployment_config.services if s.service_type == ServiceTypeEnum.FRONTEND]
+        return [
+            s for s in deployment_config.services if s.service_type == ServiceTypeEnum.STATIC_SITE
+        ]
 
     @staticmethod
     def _get_backend_services(deployment_config: DeploymentConfig) -> List[ServiceInfo]:
         """Returns list of non-frontend services."""
-        return [s for s in deployment_config.services if s.service_type != ServiceTypeEnum.FRONTEND]
+        return [
+            s for s in deployment_config.services if s.service_type != ServiceTypeEnum.STATIC_SITE
+        ]
 
     @staticmethod
     def _save_deployment_state(
@@ -1743,6 +1786,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "infra_added": "Infrastructure added",
             "infra_removed": "Infrastructure removed",
             "infra_modified": "Infrastructure modified",
+            "fields_modified": "Fields modified",
         }
         for change_key, label in change_labels.items():
             if changes[change_key]:
@@ -1821,7 +1865,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         # Handle backend services
         other_services = [
-            s for s in deployment_config.services if s.service_type != ServiceTypeEnum.FRONTEND
+            s for s in deployment_config.services if s.service_type != ServiceTypeEnum.STATIC_SITE
         ]
 
         if other_services:

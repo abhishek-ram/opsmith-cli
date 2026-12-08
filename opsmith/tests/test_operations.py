@@ -34,7 +34,13 @@ from opsmith.cloud_providers.base import (
 from opsmith.core import operations
 from opsmith.core.answers import DELETE_CONFIRMATION, AnswerSources
 from opsmith.core.context import OpsmithContext
-from opsmith.core.errors import InvalidArgument, InvalidConfig, UnknownService
+from opsmith.core.errors import (
+    InteractionCancelled,
+    InvalidArgument,
+    InvalidConfig,
+    MissingAnswerError,
+    UnknownService,
+)
 from opsmith.core.interaction import HeadlessInteraction
 from opsmith.core.questions import Question
 from opsmith.core.results import (
@@ -231,13 +237,13 @@ def deployment_config() -> DeploymentConfig:
             ServiceInfo(
                 name_slug=API_SLUG,
                 language="python",
-                service_type=ServiceTypeEnum.BACKEND_API,
+                service_type=ServiceTypeEnum.WEB_SERVICE,
                 service_port=8000,
             ),
             ServiceInfo(
                 name_slug=WEB_SLUG,
                 language="javascript",
-                service_type=ServiceTypeEnum.FRONTEND,
+                service_type=ServiceTypeEnum.STATIC_SITE,
                 build_cmd="npm run build",
                 build_dir="dist",
             ),
@@ -525,7 +531,7 @@ def test_update_saves_new_domains_before_the_strategy_runs(
         ServiceInfo(
             name_slug="admin",
             language="python",
-            service_type=ServiceTypeEnum.BACKEND_API,
+            service_type=ServiceTypeEnum.WEB_SERVICE,
             service_port=9000,
         )
     )
@@ -605,6 +611,159 @@ def test_destroy_with_the_wrong_word_destroys_nothing(
 
     assert raised.value.details["key"] == "delete.confirm"
     assert RecordingStrategy.calls == []
+
+
+# --- a version 1 configuration ---------------------------------------------------------------
+
+#: A configuration as an Opsmith before schema version 2 wrote it: no schema version, the old
+#: service types, and an infrastructure dependency with no instance name.
+V1_DOCUMENT = {
+    "app_name": "Acme App",
+    "app_name_slug": "acme-app",
+    "services": [
+        {
+            "name_slug": API_SLUG,
+            "language": "python",
+            "service_type": "BACKEND_API",
+            "service_port": 8000,
+            "env_vars": [],
+        },
+    ],
+    "infra_deps": [{"dependency_type": "DATABASE", "provider": "postgresql", "version": "16"}],
+    "environments": [
+        {
+            "name": "prod",
+            "cloud_provider": {"name": "RECORDING", "region": "us-test-1"},
+            "strategy": "Recording",
+            "domain_email": "ops@example.test",
+            "domains": [{"service_name_slug": API_SLUG, "domain_name": "api.example.test"}],
+        }
+    ],
+}
+
+
+@pytest.fixture
+def v1_config(ctx: OpsmithContext) -> DeploymentConfig:
+    """
+    Writes the version 1 document, marks its environment deployed, and loads it the way every
+    command does - which is what upgrades it in memory.
+    """
+    ctx.deployments_path.mkdir(parents=True, exist_ok=True)
+    (ctx.deployments_path / "deployments.yml").write_text(yaml.dump(V1_DOCUMENT))
+
+    state = operations.state_path(ctx, "prod")
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("registry_url: registry.test/acme-app\n", encoding="utf-8")
+
+    config = operations.load_config(ctx)
+    assert config.needs_upgrade_confirmation
+    return config
+
+
+def _each_saving_operation():
+    """
+    :return: Each operation that saves the configuration, by name, as a call on a context and a
+        configuration. These are the ones that have to ask before they start.
+    """
+    return {
+        "create": lambda ctx, config: operations.create_environment(ctx, config, deploy=False),
+        "update": lambda ctx, config: operations.update(ctx, config, "prod"),
+        "destroy": lambda ctx, config: operations.destroy_environment(ctx, config, "prod"),
+    }
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "destroy"])
+def test_an_upgraded_configuration_is_confirmed_before_anything_else(
+    ctx: OpsmithContext, v1_config: DeploymentConfig, interact: FakeInteraction, operation: str
+):
+    """
+    Each operation that will save asks config.upgrade first - before the provider, before the
+    domains, before the deletion gate - because every save comes after the cloud work, and a
+    refusal there would leave the two disagreeing.
+    """
+    interact.answers.update(
+        {
+            "config.upgrade": True,
+            "delete.confirm": DELETE_CONFIRMATION,
+            "env.name": "staging",
+            "env.domain_email": "ops@example.test",
+            f"env.domain.{API_SLUG}": "api.staging.test",
+        }
+    )
+
+    _each_saving_operation()[operation](ctx, v1_config)
+
+    assert interact.asked[0]["key"] == "config.upgrade"
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "destroy"])
+def test_declining_the_upgrade_does_nothing_at_all(
+    ctx: OpsmithContext, v1_config: DeploymentConfig, interact: FakeInteraction, operation: str
+):
+    """
+    Declining stops the run before the strategy is reached, and leaves the version 1 file exactly
+    as it was, with no backup, because nothing was rewritten.
+    """
+    config_path = ctx.deployments_path / "deployments.yml"
+    original = config_path.read_text()
+    interact.answers["config.upgrade"] = False
+
+    with pytest.raises(InteractionCancelled) as raised:
+        _each_saving_operation()[operation](ctx, v1_config)
+
+    assert raised.value.details["key"] == "config.upgrade"
+    assert [entry["key"] for entry in interact.asked] == ["config.upgrade"]
+    assert RecordingStrategy.calls == []
+    assert config_path.read_text() == original
+    assert not (ctx.deployments_path / "deployments.v1.bak.yml").exists()
+
+
+def test_accepting_the_upgrade_rewrites_the_file_and_keeps_the_original(
+    ctx: OpsmithContext, v1_config: DeploymentConfig, interact: FakeInteraction
+):
+    """
+    Update saves the configuration before the strategy runs; once the upgrade is accepted, that
+    save writes a version 2 file and keeps the version 1 file byte for byte beside it.
+    """
+    config_path = ctx.deployments_path / "deployments.yml"
+    original = config_path.read_text()
+    interact.answers["config.upgrade"] = True
+
+    operations.update(ctx, v1_config, "prod")
+
+    assert RecordingStrategy.calls == [("update", "prod")]
+    assert (ctx.deployments_path / "deployments.v1.bak.yml").read_text() == original
+    rewritten = yaml.safe_load(config_path.read_text())
+    assert rewritten["schema_version"] == 2
+    assert rewritten["services"][0]["service_type"] == "WEB_SERVICE"
+    assert rewritten["services"][0]["name_slug"] == API_SLUG
+
+
+def test_a_headless_run_has_to_be_told_to_upgrade(
+    ctx: OpsmithContext, v1_config: DeploymentConfig, events
+):
+    """
+    With nobody at the keyboard and no answer, the run stops on config.upgrade (exit 3) rather
+    than rewriting a file nobody agreed to rewrite.
+    """
+    ctx.interact = HeadlessInteraction(
+        AnswerSources(), ctx.answers, events=events, resume="opsmith update --env prod"
+    )
+
+    with pytest.raises(MissingAnswerError) as raised:
+        operations.update(ctx, v1_config, "prod")
+
+    assert raised.value.details["key"] == "config.upgrade"
+    assert RecordingStrategy.calls == []
+
+
+def test_a_configuration_written_as_version_2_is_never_asked_about(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, deployed, interact: FakeInteraction
+):
+    """A configuration that needed no upgrade goes straight to the work."""
+    operations.update(ctx, deployment_config, "prod")
+
+    assert "config.upgrade" not in [entry["key"] for entry in interact.asked]
 
 
 def test_every_result_carries_what_the_run_told_the_user(

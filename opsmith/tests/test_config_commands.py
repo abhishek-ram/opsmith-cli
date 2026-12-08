@@ -18,6 +18,7 @@ from opsmith.core.llm import MODEL_ENV_VAR
 from opsmith.models import MODEL_REGISTRY
 
 VALID_CONFIG = {
+    "schema_version": 2,
     "app_name": "Demo App",
     "app_name_slug": "demo-app",
     "services": [
@@ -25,9 +26,10 @@ VALID_CONFIG = {
             "name_slug": "api",
             "language": "python",
             "language_version": "3.12",
-            "service_type": "BACKEND_API",
+            "service_type": "WEB_SERVICE",
             "framework": "fastapi",
             "service_port": 8000,
+            "routes": [{"path_prefix": "/", "port": 8000}],
             "env_vars": [{"key": "DATABASE_URL", "is_secret": True}],
         }
     ],

@@ -1,9 +1,9 @@
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Type
+from typing import Any, Dict, List, Literal, Optional, Type, Union
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from opsmith.cloud_providers import CLOUD_PROVIDER_REGISTRY
 from opsmith.cloud_providers.base import (
@@ -12,25 +12,44 @@ from opsmith.cloud_providers.base import (
     CpuArchitectureEnum,
 )
 from opsmith.core.errors import InvalidConfig, UnknownEnvironment
+from opsmith.core.upgrade import (
+    needs_upgrade,
+    upgrade_config,
+    upgrade_infra_deps,
+    upgrade_services,
+)
 from opsmith.settings import settings
+
+#: Where the first save after an upgrade keeps the version 1 file it replaced, beside it.
+V1_BACKUP_FILENAME = "deployments.v1.bak.yml"
 
 
 class ServiceTypeEnum(str, Enum):
-    """Enum for the different types of services that can be deployed."""
+    """Enum for the different types of services that can be deployed.
 
-    BACKEND_API = "BACKEND_API"
-    FRONTEND = "FRONTEND"
-    FULL_STACK = "FULL_STACK"
-    BACKEND_WORKER = "BACKEND_WORKER"
+    Whether a service is reachable from outside is decided by its ``routes``, not by its type;
+    the type says what kind of process it is.
+    """
+
+    WEB_SERVICE = "WEB_SERVICE"
+    WORKER = "WORKER"
+    STATIC_SITE = "STATIC_SITE"
 
 
-#: The service types Opsmith builds an image for. A frontend is built on the machine that runs
+#: The service types Opsmith builds an image for. A static site is built on the machine that runs
 #: ``release`` and served as static files, so it has no Dockerfile to write or to validate. Named
 #: once here because both the generator and ``dockerfile validate`` have to agree about it.
 BUILDABLE_SERVICE_TYPES = (
-    ServiceTypeEnum.BACKEND_API,
-    ServiceTypeEnum.FULL_STACK,
-    ServiceTypeEnum.BACKEND_WORKER,
+    ServiceTypeEnum.WEB_SERVICE,
+    ServiceTypeEnum.WORKER,
+)
+
+SERVICE_TYPE_DESCRIPTION = (
+    "The type of the service. WEB_SERVICE: a container that listens on a port and serves"
+    " requests, whether it is exposed through routes or only reached by other services - an"
+    " internal API is a WEB_SERVICE, and so is an app such as Next.js or Nuxt that renders on a"
+    " server. WORKER: a container that listens on no port, such as a queue consumer or a"
+    " scheduler. STATIC_SITE: built into static files and served from a CDN, with no container."
 )
 
 
@@ -79,6 +98,13 @@ COMPATIBLE_PROVIDERS = {
 class InfrastructureDependency(BaseModel):
     """Describes an infrastructure dependency for a service."""
 
+    instance: str = Field(
+        "",
+        description=(
+            "The name of this instance, unique in the configuration. Defaults to the provider"
+            " value, which is what services refer to it by in depends_on."
+        ),
+    )
     dependency_type: DependencyTypeEnum = Field(
         ..., description="The type of the infrastructure dependency."
     )
@@ -89,6 +115,141 @@ class InfrastructureDependency(BaseModel):
     version: str = Field(
         "latest", description="The version of the infrastructure dependency, if identifiable."
     )
+    settings: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Provider-specific settings, such as the username, the database, or extra env.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_instance_to_provider(cls, data: Any) -> Any:
+        """Names the instance after its provider when it is not named, which is the default."""
+        if isinstance(data, dict) and not data.get("instance") and data.get("provider"):
+            data = {**data, "instance": getattr(data["provider"], "value", data["provider"])}
+        return data
+
+
+class BuildSource(BaseModel):
+    """An image built from the repository with a Dockerfile."""
+
+    kind: Literal["build"] = Field("build", description="Always 'build'.")
+    context: str = Field(".", description="The build context, relative to the repository root.")
+    dockerfile: Optional[str] = Field(
+        None,
+        description="The Dockerfile to build with. Defaults to .opsmith/docker/<slug>/Dockerfile.",
+    )
+
+
+class ImageSource(BaseModel):
+    """A published image, run as it is."""
+
+    kind: Literal["image"] = Field("image", description="Always 'image'.")
+    image: str = Field(..., description="The image name, such as 'odoo' or 'ghcr.io/org/app'.")
+    tag: str = Field("latest", description="The image tag.")
+    platforms: List[str] = Field(
+        default_factory=lambda: ["linux/amd64"],
+        description="The platforms the image is published for, used to choose an architecture.",
+    )
+
+
+class Route(BaseModel):
+    """A path on the service's domain that is sent to one of its ports."""
+
+    path_prefix: str = Field("/", description="The path prefix routed to the service.")
+    port: int = Field(
+        ..., description="The container port the route reaches: service_port or one of ports."
+    )
+    strip_prefix: bool = Field(
+        False, description="Whether the prefix is removed before the request reaches the service."
+    )
+    timeout_s: Optional[int] = Field(
+        None,
+        gt=0,
+        description=(
+            "The longest, in seconds, a request on this route may take: receiving the request,"
+            " including an upload, and waiting for the service to respond. Unset keeps the"
+            " proxy's defaults."
+        ),
+    )
+
+
+class VolumeMount(BaseModel):
+    """A named volume mounted into the container."""
+
+    name: str = Field(
+        ..., description="The volume name: lower-case letters, digits and underscores; unique."
+    )
+    path: str = Field(..., description="The absolute path inside the container.")
+    backup: bool = Field(False, description="Whether the volume is backed up.")
+
+
+class FileMount(BaseModel):
+    """A file written onto the machine and mounted read-only into the container."""
+
+    path: str = Field(..., description="The absolute path inside the container.")
+    content: Optional[str] = Field(
+        None, description="The file's content, a template. Exclusive with source."
+    )
+    source: Optional[str] = Field(
+        None,
+        description=(
+            "A path under .opsmith/files/ or a recipe's files/ directory. Exclusive with content."
+        ),
+    )
+    mode: str = Field("0644", description="The file mode.")
+
+    @model_validator(mode="after")
+    def check_content_or_source(self) -> "FileMount":
+        """Validate that exactly one of content and source is given."""
+        if (self.content is None) == (self.source is None):
+            raise ValueError("Exactly one of 'content' and 'source' is required")
+        return self
+
+
+class HealthCheck(BaseModel):
+    """How to tell the container is healthy."""
+
+    http_path: Optional[str] = Field(
+        None, description="A path answered over HTTP. Exclusive with cmd."
+    )
+    cmd: Optional[List[str]] = Field(
+        None, description="A command run in the container. Exclusive with http_path."
+    )
+    port: Optional[int] = Field(None, description="The port http_path is asked on.")
+    interval_s: int = Field(10, description="Seconds between checks.")
+    timeout_s: int = Field(5, description="Seconds a check may take.")
+    retries: int = Field(5, description="Failures before the container is unhealthy.")
+    start_period_s: int = Field(30, description="Seconds of grace after the container starts.")
+
+    @model_validator(mode="after")
+    def check_http_path_or_cmd(self) -> "HealthCheck":
+        """Validate that at most one of http_path and cmd is given."""
+        if self.http_path is not None and self.cmd is not None:
+            raise ValueError("'http_path' and 'cmd' are exclusive")
+        return self
+
+
+class Resources(BaseModel):
+    """What one instance of the service needs at light load. Scaled per environment by the capacity plan."""
+
+    min_ram_gb: float = Field(..., description="The least RAM, in GB, the service runs in.")
+    recommended_ram_gb: Optional[float] = Field(
+        None, description="The RAM, in GB, the service runs comfortably in."
+    )
+    min_cpu: float = Field(0.25, description="The least CPU the service runs with.")
+    storage_gb: Optional[float] = Field(
+        None, description="The storage, in GB, the service's volumes need."
+    )
+
+
+class InitJob(BaseModel):
+    """A one-off command run in the service's image before it starts."""
+
+    name: str = Field(..., description="The job's name.")
+    command: List[str] = Field(..., description="The command to run.")
+    when: Literal["first_deploy", "every_release"] = Field(
+        "every_release", description="Whether it runs on the first deploy only or on every release."
+    )
 
 
 class EnvVarConfig(BaseModel):
@@ -96,11 +257,21 @@ class EnvVarConfig(BaseModel):
 
     key: str = Field(..., description="The name of the environment variable.")
     is_secret: bool = Field(
-        ..., description="Whether the environment variable should be treated as a secret."
+        False, description="Whether the environment variable should be treated as a secret."
+    )
+    value: Optional[str] = Field(
+        None,
+        description=(
+            "The variable's value, a template resolved when the stack is rendered. A variable"
+            " with a value is never asked for."
+        ),
     )
     default_value: Optional[str] = Field(
         None,
-        description="The default value of the environment variable, if present in the code.",
+        description=(
+            "The default value of the environment variable, if present in the code. Offered as"
+            " the default when the variable has no value and is asked for."
+        ),
     )
 
 
@@ -108,31 +279,45 @@ class ServiceInfo(BaseModel):
     """Describes a single service to be deployed."""
 
     name_slug: str = Field(
-        "slug", description="The unique slug for the service, e.g. python_backend_api_1"
+        "slug", description="The unique slug for the service, e.g. python_web_service_1"
     )
-    language: str = Field(..., description="The primary programming language of the service.")
+    source: Union[BuildSource, ImageSource] = Field(
+        default_factory=BuildSource,
+        discriminator="kind",
+        description="Where the service's image comes from: built from the repository, or published.",
+    )
+    service_type: ServiceTypeEnum = Field(..., description=SERVICE_TYPE_DESCRIPTION)
+    language: Optional[str] = Field(
+        None,
+        description=(
+            "The primary programming language of the service. Required when the service is built."
+        ),
+    )
     language_version: Optional[str] = Field(
         None, description="The specific version of the language, if identifiable."
     )
-    service_type: ServiceTypeEnum = Field(..., description="The type of the service.")
     framework: Optional[str] = Field(
         None, description="The primary framework or library used, if any."
     )
     service_port: Optional[int] = Field(
         None, description="The port the service listens on, if applicable."
     )
+    ports: List[int] = Field(
+        default_factory=list,
+        description="Other ports the container serves besides service_port, for routes to reach.",
+    )
     build_cmd: Optional[str] = Field(
         None,
         description=(
             "The command to build the service, if applicable (e.g., 'npm run build'). This is"
-            " required for FRONTEND services."
+            " required for STATIC_SITE services."
         ),
     )
     build_dir: Optional[str] = Field(
         None,
         description=(
             "The directory where build artifacts are located, relative to the repository root"
-            " (e.g., 'frontend/dist'). This is required for FRONTEND services."
+            " (e.g., 'frontend/dist'). This is required for STATIC_SITE services."
         ),
     )
     build_path: Optional[str] = Field(
@@ -142,19 +327,52 @@ class ServiceInfo(BaseModel):
             " build are available (e.g., 'node_modules/.bin')."
         ),
     )
+    routes: List[Route] = Field(
+        default_factory=list,
+        description=(
+            "The paths the service is reachable at from outside. A service is exposed if and only"
+            " if it has routes; a WEB_SERVICE that serves at its domain has a '/' route to"
+            " service_port."
+        ),
+    )
     env_vars: List[EnvVarConfig] = Field(
         default_factory=list,
         description="A list of environment variable configurations required by the service.",
     )
+    volumes: List[VolumeMount] = Field(
+        default_factory=list, description="The named volumes mounted into the container."
+    )
+    files: List[FileMount] = Field(
+        default_factory=list, description="The files mounted into the container."
+    )
+    command: Optional[List[str]] = Field(
+        None, description="The command the container runs, replacing the image's."
+    )
+    entrypoint: Optional[List[str]] = Field(
+        None, description="The container's entrypoint, replacing the image's."
+    )
+    healthcheck: Optional[HealthCheck] = Field(
+        None, description="How to tell the container is healthy."
+    )
+    resources: Optional[Resources] = Field(
+        None, description="What one instance of the service needs at light load."
+    )
+    init_jobs: List[InitJob] = Field(
+        default_factory=list, description="One-off commands run before the service starts."
+    )
+    depends_on: List[str] = Field(
+        default_factory=list,
+        description="The service slugs and infrastructure instances this service starts after.",
+    )
 
     @model_validator(mode="after")
-    def check_frontend_build_fields(self) -> "ServiceInfo":
-        """Validate that build_cmd and build_dir are present for FRONTEND services."""
-        if self.service_type == ServiceTypeEnum.FRONTEND:
+    def check_static_site_build_fields(self) -> "ServiceInfo":
+        """Validate that build_cmd and build_dir are present for STATIC_SITE services."""
+        if self.service_type == ServiceTypeEnum.STATIC_SITE:
             if not self.build_cmd:
-                raise ValueError("'build_cmd' is required for FRONTEND service type")
+                raise ValueError("'build_cmd' is required for STATIC_SITE service type")
             if not self.build_dir:
-                raise ValueError("'build_dir' is required for FRONTEND service type")
+                raise ValueError("'build_dir' is required for STATIC_SITE service type")
         return self
 
 
@@ -233,11 +451,30 @@ class DeploymentEnvironment(BaseModel):
 class DeploymentConfig(ServiceList):
     """Describes the deployment config for the repository, listing all services."""
 
+    schema_version: int = Field(
+        2,
+        description=(
+            "The version of this file's schema. A file without one is version 1, which is"
+            " upgraded in memory when it is read and rewritten as version 2 on the next save."
+        ),
+    )
     app_name: str = Field(..., description="The name of the application.")
     app_name_slug: str = Field(..., description="The slugified name of the application.")
     environments: List[DeploymentEnvironment] = Field(
         default_factory=list, description="A list of deployment environments."
     )
+
+    #: The text of the version 1 file this configuration was upgraded from, kept until the first
+    #: save writes it to the backup. None for a configuration that needed no upgrade.
+    _v1_text: Optional[str] = PrivateAttr(default=None)
+
+    @property
+    def needs_upgrade_confirmation(self) -> bool:
+        """
+        :return: Whether this configuration was upgraded from version 1 on load and has not been
+            saved since, so saving it rewrites a file the user has not agreed to rewrite yet.
+        """
+        return self._v1_text is not None
 
     @property
     def environment_names(self) -> List[str]:
@@ -296,16 +533,27 @@ class DeploymentConfig(ServiceList):
             return None
 
         with open(config_file_path, "r") as f:
-            config_data = yaml.safe_load(f)
+            config_text = f.read()
+        config_data = yaml.safe_load(config_text)
 
-        if config_data:
-            return cls(**config_data)
-        else:
+        if not config_data:
             return None
+
+        if needs_upgrade(config_data):
+            config = cls(**upgrade_config(config_data))
+            config._v1_text = config_text
+            return config
+
+        return cls(**config_data)
 
     def save(self, deployments_path: Path) -> Path:
         """
         Saves the deployment configuration to a YAML file.
+
+        The first save of a configuration upgraded from version 1 keeps the file it replaces as
+        ``deployments.v1.bak.yml``, exactly as it was. An existing backup is never overwritten,
+        so it always holds the version 1 file rather than a later one. Asking whether to upgrade
+        is not done here but before the run's work, by ``confirm_config_upgrade``.
 
         Saving is silent; the caller knows why it saved and reports it.
 
@@ -314,8 +562,16 @@ class DeploymentConfig(ServiceList):
         """
         config_file_path = deployments_path / settings.config_filename
         deployments_path.mkdir(parents=True, exist_ok=True)
+
+        if self._v1_text is not None:
+            backup_path = deployments_path / V1_BACKUP_FILENAME
+            if not backup_path.exists():
+                backup_path.write_text(self._v1_text)
+
         with open(config_file_path, "w") as f:
             yaml.dump(self.model_dump(mode="json"), f, indent=2)
+
+        self._v1_text = None
         return config_file_path
 
 
@@ -426,6 +682,15 @@ class MonolithicDeploymentState(BaseModel):
 
         with open(path, "r", encoding="utf-8") as f:
             config_data = yaml.safe_load(f)
+
+        # A state file written before schema version 2 holds snapshots in the version 1 shape.
+        # They are upgraded the way the configuration is, so comparing the two does not report
+        # every service as changed.
+        infra_deps = config_data.get("deployed_infra_deps") or []
+        config_data["deployed_services"] = upgrade_services(
+            config_data.get("deployed_services") or [], infra_deps
+        )
+        config_data["deployed_infra_deps"] = upgrade_infra_deps(infra_deps)
 
         return cls(**config_data)
 

@@ -74,7 +74,7 @@ and `update` - builds them from the last commit, not the working tree, so an edi
 committed is not deployed and a file git does not track is not in the image. The run still
 succeeds, and says what it left out in `result.notices`. If you changed code for this deployment,
 commit it first; if you may not commit, tell the user their change will not go out until it is.
-Each service's Dockerfile and a `FRONTEND` build are the exceptions: both are read from the
+Each service's Dockerfile and a `STATIC_SITE` build are the exceptions: both are read from the
 working tree as it stands.
 
 Then, as the work continues:
@@ -150,15 +150,21 @@ Then write the services into it. The full field list is in
 [references/config-schema.md](references/config-schema.md); this is the shape:
 
 ```yaml
+schema_version: 2
 app_name: My App
 app_name_slug: my-app
 services:
   - name_slug: api
     language: Python
     language_version: "3.12"
-    service_type: BACKEND_API
+    service_type: WEB_SERVICE
     framework: Django
     service_port: 8000
+    routes:
+      - path_prefix: /
+        port: 8000
+    depends_on:
+      - postgresql
     env_vars:
       - key: DJANGO_SETTINGS_MODULE
         is_secret: false
@@ -168,7 +174,7 @@ services:
   - name_slug: web
     language: JavaScript
     language_version: "22"
-    service_type: FRONTEND
+    service_type: STATIC_SITE
     framework: React
     build_cmd: npm run build
     build_dir: dist
@@ -179,10 +185,24 @@ infra_deps:
 environments: []
 ```
 
-- `service_type` is one of `BACKEND_API`, `FRONTEND`, `FULL_STACK`, `BACKEND_WORKER`.
-- A `FRONTEND` service needs `build_cmd` and `build_dir`, and is built on the machine running
-  `release`, not in a container. Everything else is built from
-  `.opsmith/docker/<name_slug>/Dockerfile`.
+- `service_type` is one of:
+  - `WEB_SERVICE` - a container that listens on `service_port` and serves requests. It is
+    reachable from outside only if it has `routes`; an internal API has none. An app that renders
+    on a server, such as Next.js or Nuxt, is a `WEB_SERVICE`.
+  - `WORKER` - a container that listens on no port, such as a queue consumer. No `routes`.
+  - `STATIC_SITE` - built into static files and served from a CDN. It needs `build_cmd` and
+    `build_dir`, is built on the machine running `release`, and has no container and no `routes`.
+- Every container service is built from `.opsmith/docker/<name_slug>/Dockerfile` and needs a
+  `language`. A route's `port` is `service_port` or one listed in `ports`.
+- `depends_on` names other services by `name_slug` and dependencies by `instance`, which defaults
+  to the provider (`postgresql` above).
+- A file with no `schema_version` is version 1, written by an older Opsmith, and uses the old
+  types (`BACKEND_API`, `FULL_STACK`, `BACKEND_WORKER`, `FRONTEND`). You do not need to convert
+  it: Opsmith upgrades it in memory whenever it reads it, and the next command that saves it
+  (`setup`, `env create`, `update`, `destroy`) rewrites it as version 2, keeping the original as
+  `.opsmith/deployments.v1.bak.yml`. That command first asks `config.upgrade`, so a headless run
+  needs `--answer config.upgrade=true`. Never change an existing `name_slug` while editing: it
+  names things that are already deployed.
 - `is_secret: true` means the value is never written into the repository. Opsmith asks for it, or
   generates it, and keeps it outside the tree.
 - `environments` is written by `env create`. Do not hand-write it.

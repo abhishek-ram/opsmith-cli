@@ -64,7 +64,7 @@ and is the first thing a new user does.
 | Module | Holds |
 |--------|-------|
 | `cli/` | Everything that knows about a terminal: `app.py` (Typer assembly, global options, the error handler), `output.py` (renderers), `interaction.py` (`TerminalInteraction`), `state.py` (`CliState`), `flags.py` (the flag-to-answer table), `skill_refs.py` (the skill reference generator, here because it walks the Typer app), `agent_install.py` (where the skill goes in each harness), `commands/` (one per command, plus the `@requires` and `@no_model` declarations in its `__init__.py`) |
-| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py` |
+| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `upgrade.py`, `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py` |
 | `cloud_providers/` | AWS and GCP, plus the registry third parties plug into |
 | `deployment_strategies/` | `base.py` holds the shared steps, `monolithic.py` composes them |
 | `infra_provisioners/` | Terraform and Ansible wrappers; the only code that shells out |
@@ -270,7 +270,8 @@ terminal implementation), `0e` (headless mode, the answer store, resume), `0f` (
 subcommands and typed results) and `0g` (provider questions and `env plan`) have all landed.
 **Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
-rendering) is next, and ships as 1.0.0 with phase 3.
+rendering) is under way and ships as 1.0.0 with phase 3: part `2a` (schema v2 and the v1 upgrade)
+has landed, and `2b` is next.
 
 **The phases were renumbered on 2026-09-20**, when harness integration moved from last to first:
 old 6 became 1, and old 1 to 5 each moved up one. Phase 0, 7 and 8 kept their numbers. Everything
@@ -286,6 +287,47 @@ to check before a release. The short version: two of its four references are gen
 stale, and the prose half is held to the same standard a different way - every command and flag it
 quotes has to resolve in the Typer app, and every configuration example has to validate. **Every
 phase from 2 on owns its part of the skill**, under the migration plan's definition of done.
+
+Eight deviations from the `2a` spec.
+
+**`config.upgrade` is asked before the work, not at the first save.** Every save comes after the
+work it records - `env create` saves once it has deployed, `destroy` once it has torn down - so a
+refusal there would leave the cloud and the file disagreeing. `confirm_config_upgrade` in
+`core/config.py` is called first thing by `create_environment`, `update`, `destroy_environment`
+and a `setup` rescan, and declining is `InteractionCancelled` before anything has happened.
+`DeploymentConfig.save` writes the backup itself, from the original text kept by `load`, so a
+strategy's own save needs nothing. The key is in `TRANSIENT_KEYS`.
+
+**The provider/dependency-type compatibility check is still a warning**, though the spec lists it
+among the rules: an error would reject v1 configurations that validate today, which breaks the
+phase's first acceptance criterion. **The duplicate-provider rule is kept** beside the new
+instance-uniqueness rule, because until 2d the model writes the compose file from one snippet per
+provider and two `postgresql` instances would collide; drop it when rendering is by instance.
+
+**`ServiceInfo` has `ports`**, which the spec does not: the rule "a route's port is `service_port`
+or another port the container serves" cannot be checked without a field listing the others.
+**`Route` has `timeout_s`**, also not in the spec: a per-route proxy timeout belongs in the
+configuration, where every strategy can render it, rather than in an ejected `traefik.yml`, which
+would also need a compose override naming the renderer's internal service names. It is accepted
+and validated here; the 2c spec was amended to render it, since 2c has not been built.
+
+The structural rules are `ConfigIssue` checks in `core/config.py` (`check_service`,
+`check_config_structure`), not pydantic validators in `types.py`, because a model validator reports
+the model's location and acceptance criterion 3 wants the field's. Only single-object shape rules
+(`FileMount`, `HealthCheck`) are pydantic. Two rules were added beside the spec's: a `WORKER`
+cannot have routes, and a `STATIC_SITE` cannot have an image source.
+
+The dict-level upgrade lives in `core/upgrade.py`, re-exported by `core/config.py` as
+`upgrade_config`, because `types.py` upgrades the state file's snapshots on load and could not
+import `core/config.py`, which imports it.
+
+Change detection reports changed fields under a new `fields_modified` key, as
+`services.<slug>.<field>` and `infra.<instance>.<field>`, rather than changing the shape of
+`services_modified`; the six existing keys still decide whether there is anything to do.
+
+**A rescan keeps every slug the model kept**, which the spec does not mention: detection rebuilt
+every slug from `<language>_<type>`, and after the rename that would have turned
+`python_backend_api_1` into `python_web_service_1` and orphaned what it names.
 
 Nine deviations from the phase 1 spec.
 
