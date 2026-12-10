@@ -8,7 +8,6 @@ from pydantic_ai.capabilities import Instrumentation
 
 from opsmith.models import BaseAiModel
 from opsmith.prompts import SYSTEM_PROMPT
-from opsmith.utils import generate_secret_string
 
 
 @dataclass
@@ -107,20 +106,5 @@ def build_agent(model_config: BaseAiModel, instrument: bool = False) -> Agent[Ag
                 content = f.read()
             contents.append(content)
         return contents
-
-    @agent.tool()
-    def generate_secret(ctx: RunContext[AgentDeps], length: int = 32) -> str:
-        """
-        Generates a secure random string of a specified length.
-        Useful for creating passwords, API keys, or other secrets.
-
-        Args:
-            ctx: The run context object.
-            length: The desired length of the secret string. Defaults to 32.
-
-        Returns:
-            A secure random string.
-        """
-        return generate_secret_string(length)
 
     return agent

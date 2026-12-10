@@ -7,7 +7,6 @@ or a subprocess here, so what it *would* have applied is what the tests assert o
 """
 
 import base64
-import json
 from pathlib import Path
 from typing import Any, Dict, Literal, Type
 from unittest.mock import MagicMock, patch
@@ -25,24 +24,31 @@ from opsmith.cloud_providers.base import (
     MachineType,
     MachineTypeList,
 )
-from opsmith.core.answers import AnswerSources, AnswerStore
+from opsmith.core.answers import AnswerSources, AnswerStore, read_env_file
 from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import (
     EXIT_CODES,
     AnsibleFailed,
+    DeployUnhealthy,
     MissingAnswerError,
     PendingActionError,
     UnknownEnvironment,
 )
 from opsmith.core.interaction import HeadlessInteraction
+from opsmith.deployment_strategies.base import IMAGE_TAG
+from opsmith.deployment_strategies.monolithic.compose import (
+    COMPOSE_RENDERER_VERSION,
+    ComposeRenderer,
+    container_services,
+)
 from opsmith.deployment_strategies.monolithic.strategy import (
-    DockerComposeContent,
     DockerComposeLogValidation,
     MonolithicDeploymentStrategy,
 )
 from opsmith.tests.conftest import (
     FakeGitRepo,
     FakeInteraction,
+    FakeMachine,
     FakeProvisionerFactory,
     RecordingSink,
 )
@@ -52,6 +58,7 @@ from opsmith.types import (
     DeploymentEnvironment,
     DomainInfo,
     EnvVarConfig,
+    FileMount,
     FrontendCDNState,
     InfrastructureDependency,
     InfrastructureProviderEnum,
@@ -63,8 +70,6 @@ from opsmith.types import (
 SERVICE_SLUG = "python_backend_api_1"
 REGISTRY_URL = "registry.test/acme-app"
 IMAGE_URL = f"{REGISTRY_URL}/{SERVICE_SLUG}:latest"
-COMPOSE_CONTENT = "services:\n  api:\n    image: api\n"
-ENV_FILE_CONTENT = 'DATABASE_URL="postgres://localhost/app"\n'
 
 
 class FakeCloudDetail(BaseCloudProviderDetail):
@@ -183,25 +188,19 @@ def environment(deployment_config: DeploymentConfig) -> DeploymentEnvironment:
     return env
 
 
-def _fetched_files(env_content: str, compose_content: str) -> str:
-    """
-    Encodes remote files the way the fetch playbook hands them back.
-
-    :param env_content: The contents of the remote .env file.
-    :param compose_content: The contents of the remote docker-compose.yml.
-    :return: The base64 blob the strategy decodes.
-    """
-    encoded = [
-        base64.b64encode(content.encode("utf-8")).decode("ascii")
-        for content in (env_content, compose_content)
-    ]
-    return base64.b64encode(json.dumps(encoded).encode("utf-8")).decode("ascii")
+@pytest.fixture
+def remote_machine() -> FakeMachine:
+    """The machine the environment runs on, holding whatever the last deploy put there."""
+    return FakeMachine()
 
 
 @pytest.fixture
-def provisioners() -> FakeProvisionerFactory:
-    """A provisioner factory scripted with what each step's tooling would have returned."""
-    return FakeProvisionerFactory(
+def provisioners(remote_machine: FakeMachine) -> FakeProvisionerFactory:
+    """
+    A provisioner factory scripted with what each step's tooling would have returned, whose
+    deploy and fetch playbooks act on one machine.
+    """
+    factory = FakeProvisionerFactory(
         terraform_outputs={
             "container_registry": {"registry_url": REGISTRY_URL},
             "virtual_machine": {
@@ -222,16 +221,12 @@ def provisioners() -> FakeProvisionerFactory:
         ansible_outputs={
             "docker_build_push": {"image_url": IMAGE_URL},
             "virtual_machine_setup": {},
-            "docker_compose_deploy": {
-                "docker_logs": base64.b64encode(b"api | listening on 8000").decode("ascii")
-            },
-            "fetch_remote_files": {
-                "fetched_files": _fetched_files(ENV_FILE_CONTENT, COMPOSE_CONTENT)
-            },
             "docker_compose_run": {},
             "frontend_deploy": {},
         },
     )
+    remote_machine.attach(factory)
+    return factory
 
 
 @pytest.fixture
@@ -239,14 +234,12 @@ def agent() -> MagicMock:
     """
     A model that answers each request by the shape it was asked for.
 
-    One deploy asks for a machine type, a compose file and a verdict on the container logs, so
-    dispatching on ``output_type`` is what lets a single fake serve the whole run.
+    One deploy asks for a machine type and a verdict on the container logs - the compose file is
+    rendered, not asked for - so dispatching on ``output_type`` is what lets a single fake serve
+    the whole run.
     """
     outputs = {
         MachineTypeList: MachineTypeList(machines=[SMALL_MACHINE, LARGE_MACHINE]),
-        DockerComposeContent: DockerComposeContent(
-            content=COMPOSE_CONTENT, env_file_content=ENV_FILE_CONTENT
-        ),
         DockerComposeLogValidation: DockerComposeLogValidation(is_successful=True),
     }
 
@@ -361,12 +354,13 @@ def test_deploy_applies_the_expected_terraform_variables(
 
 
 def test_deploy_passes_the_expected_ansible_extra_vars(
-    strategy, deployment_config, environment, provisioners, tmp_path
+    strategy, deployment_config, environment, provisioners, tmp_path, ctx
 ):
     """
     The three playbooks a deploy runs each get the variables their templates read: where the
     build context is and which platform to build for, how to reach the VM, and what to write into
-    the compose stack's .env.
+    the compose stack's .env - the value the user gave, and the database password the deploy
+    generated, which is the one it recorded.
     """
     strategy.deploy(deployment_config, environment)
 
@@ -402,8 +396,12 @@ def test_deploy_passes_the_expected_ansible_extra_vars(
     assert compose["extra_vars"]["dest_env_file"] == "/home/ubuntu/app/.env"
     assert compose["extra_vars"]["dest_docker_compose"] == "/home/ubuntu/app/docker-compose.yml"
     assert compose["extra_vars"]["registry_host_url"] == "registry.test"
-    assert compose["extra_vars"]["env_file_content"] == 'DATABASE_URL="postgres://localhost/app"'
+    assert compose["extra_vars"]["compose_files"] == []
     assert "ops@example.test" in compose["extra_vars"]["traefik_yml_content"]
+
+    deployed_env = read_env_file(compose["extra_vars"]["env_file_content"])
+    assert deployed_env["DATABASE_URL"] == "postgres://localhost/app"
+    assert deployed_env["POSTGRES_PASSWORD"] == ctx.answers.get("envvar.POSTGRES_PASSWORD")
 
 
 def test_deploy_asks_for_a_template_per_step(
@@ -483,8 +481,8 @@ def test_a_failed_build_stops_the_deploy_before_any_machine_exists(
 ):
     """
     Choosing the machine first must not mean creating it first. A build that fails stops the
-    deploy after the instance type was asked and before any machine was created, just as it did
-    when the build came before the choice.
+    deploy after the env values and the instance type were asked and before any machine was
+    created, just as it did when the build came before the choice.
     """
     provisioners.ansible_failures[SERVICE_SLUG] = AnsibleFailed(
         "Ansible command failed with exit code 2.",
@@ -494,7 +492,10 @@ def test_a_failed_build_stops_the_deploy_before_any_machine_exists(
     with pytest.raises(AnsibleFailed):
         strategy.deploy(deployment_config, environment)
 
-    assert [entry["key"] for entry in interact.asked] == ["env.instance_type"]
+    assert [entry["key"] for entry in interact.asked] == [
+        "envvar.DATABASE_URL",
+        "env.instance_type",
+    ]
     assert f"ansible:run_playbook:{SERVICE_SLUG}" in provisioners.actions()
     assert "terraform:apply:virtual_machine" not in provisioners.actions()
 
@@ -654,87 +655,86 @@ def test_a_failed_playbook_raises_an_error_the_cli_can_map(
     assert raised.value.details["output_tail"] == "fatal: unreachable"
 
 
-def test_a_failed_compose_deploy_is_fed_back_to_the_model(
-    strategy, deployment_config, environment, provisioners
+def test_a_compose_deploy_that_fails_outright_stops_without_asking_the_model(
+    strategy, deployment_config, environment, provisioners, agent, interact, ctx
 ):
     """
-    The compose loop repairs itself. When the deploy playbook fails, the strategy must catch it
-    and hand the output to the model as the container logs, so it can correct the compose file,
-    rather than ending the run. That catch is the only place an AnsibleFailed is swallowed.
+    A deploy playbook that fails has no container logs for the model to judge, so its output is
+    the reason and the model is not asked. The run stops as DEPLOY_UNHEALTHY, carrying that
+    reason, and the environment is not recorded as deployed.
     """
-    environment_state = MagicMock(
-        virtual_machine=MagicMock(user="ubuntu"), registry_url=REGISTRY_URL
-    )
-
-    logs = strategy._deploy_docker_compose(
-        deployment_config, environment, environment_state, ENV_FILE_CONTENT
-    )
-    assert "listening on 8000" in logs
-
     provisioners.ansible_failures["docker_compose_deploy"] = AnsibleFailed(
         "Ansible command failed with exit code 2.",
         details={"output_tail": "ERROR: no such image"},
     )
 
-    logs = strategy._deploy_docker_compose(
-        deployment_config, environment, environment_state, ENV_FILE_CONTENT
-    )
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.deploy(deployment_config, environment)
 
-    assert "Ansible playbook execution failed." in logs
-    assert "ERROR: no such image" in logs
+    assert "ERROR: no such image" in raised.value.details["reason"]
+    assert EXIT_CODES[raised.value.code] == 4
+    asked_for = [call.kwargs.get("output_type") for call in agent.run_sync.call_args_list]
+    assert DockerComposeLogValidation not in asked_for
+    assert all(entry["primitive"] != "edit" for entry in interact.asked)
+    assert not (ctx.deployments_path / "environments" / "prod" / "state.yml").exists()
 
 
-def test_a_generated_compose_file_that_fails_is_regenerated(
-    strategy, deployment_config, environment, provisioners, agent
-):
+def _judge(agent: MagicMock, verdicts):
     """
-    The full loop around that catch: a first attempt whose containers do not come up sends the
-    model back for another compose file, and the second attempt is deployed too.
+    Has the model give these verdicts on the container logs, in order, answering everything else
+    as the fixture does.
+
+    :param agent: The fake model from the ``agent`` fixture.
+    :param verdicts: The verdicts, one per deploy.
     """
-    verdicts = [
-        DockerComposeLogValidation(is_successful=False, reason="the api container exited"),
-        DockerComposeLogValidation(is_successful=True),
-    ]
+    answer_by_shape = agent.run_sync.side_effect
 
     def run_sync(prompt, output_type=None, **kwargs):
+        if output_type is not DockerComposeLogValidation:
+            return answer_by_shape(prompt, output_type=output_type, **kwargs)
         response = MagicMock()
-        if output_type is DockerComposeLogValidation:
-            response.output = verdicts.pop(0)
-        elif output_type is DockerComposeContent:
-            response.output = DockerComposeContent(
-                content=COMPOSE_CONTENT, env_file_content=ENV_FILE_CONTENT
-            )
-        else:
-            response.output = MachineTypeList(machines=[SMALL_MACHINE, LARGE_MACHINE])
+        response.output = verdicts.pop(0)
         response.new_messages.return_value = []
         return response
 
     agent.run_sync.side_effect = run_sync
 
-    strategy._generate_docker_compose(
-        deployment_config,
-        environment,
-        {SERVICE_SLUG: IMAGE_URL},
-        MagicMock(
-            virtual_machine=MagicMock(user="ubuntu", architecture=CpuArchitectureEnum.ARM64),
-            registry_url=REGISTRY_URL,
-        ),
-    )
 
-    deploys = [
-        action for action in provisioners.actions() if action.endswith("docker_compose_deploy")
-    ]
-    assert deploys.count("ansible:run_playbook:docker_compose_deploy") == 2
-    assert not verdicts
+def test_a_deploy_that_does_not_come_up_at_a_terminal_is_not_offered_for_editing(
+    strategy, deployment_config, environment, agent, interact, remote_machine, ctx
+):
+    """
+    Nothing regenerates a compose file that did not come up, and nobody is handed it to edit:
+    the next update would render over the edit. An edit is scripted here, so offering it would
+    redeploy and pass; instead the run stops as DEPLOY_UNHEALTHY after the one deploy, and the
+    environment is not recorded as deployed.
+    """
+    _judge(
+        agent,
+        [
+            DockerComposeLogValidation(is_successful=False, reason="the api container exited"),
+            DockerComposeLogValidation(is_successful=True),
+        ],
+    )
+    interact.answers["compose.edit"] = "services: {}\n"
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    assert raised.value.details["reason"] == "the api container exited"
+    assert len(remote_machine.deploys) == 1
+    assert all(entry["primitive"] != "edit" for entry in interact.asked)
+    assert not (ctx.deployments_path / "environments" / "prod" / "state.yml").exists()
 
 
 def test_deploy_asks_the_user_through_the_interaction_api(
     strategy, deployment_config, environment, interact
 ):
     """
-    A deploy asks three things: which machine to run on, that the DNS record now exists, and what
-    each configured environment variable should hold. Each one carries the key a headless run
-    answers it by, and the default the code offered.
+    A deploy asks three things: what each environment variable with no value should hold, which
+    machine to run on, and that the DNS record now exists. The values come first, so a run with
+    nobody to answer them stops before anything is created. Each one carries the key a headless
+    run answers it by, and the default the code offered.
 
     The DNS step is a wait rather than a question, and it is keyed on the record rather than on
     the service, because one service can need two records that have nothing to do with each other.
@@ -742,12 +742,12 @@ def test_deploy_asks_the_user_through_the_interaction_api(
     strategy.deploy(deployment_config, environment)
 
     assert [(entry["primitive"], entry["key"]) for entry in interact.asked] == [
+        ("ask", "envvar.DATABASE_URL"),
         ("select", "env.instance_type"),
         ("wait_for", "dns.api-example-test"),
-        ("ask", "envvar.DATABASE_URL"),
     ]
 
-    machine, dns_wait, env_var = interact.asked
+    env_var, machine, dns_wait = interact.asked
     assert [choice.value for choice in machine["choices"]] == [SMALL_MACHINE, LARGE_MACHINE]
     assert dns_wait["details"] == {
         "records": [{"type": "A", "name": "api.example.test", "value": "203.0.113.10"}]
@@ -836,8 +836,8 @@ def test_a_supplied_environment_value_is_what_gets_deployed(
     headless_ctx, deployment_config, environment, provisioners
 ):
     """
-    The value the run was told beats the one the model invented, which matters most for the
-    secrets among them: the model regenerates the file on every attempt.
+    A value the run was told is the one written into the env file the stack reads, without a
+    question.
     """
     context = headless_ctx(
         inline={"env.instance_type": "t4g.medium"},
@@ -847,7 +847,8 @@ def test_a_supplied_environment_value_is_what_gets_deployed(
     _headless_strategy(context).deploy(deployment_config, environment)
 
     compose = provisioners.find("run_playbook", "docker_compose_deploy")
-    assert compose["extra_vars"]["env_file_content"] == 'DATABASE_URL="postgres://supplied/db"'
+    deployed_env = read_env_file(compose["extra_vars"]["env_file_content"])
+    assert deployed_env["DATABASE_URL"] == "postgres://supplied/db"
 
 
 def test_a_deploy_missing_one_answer_says_which_one(headless_ctx, deployment_config, environment):
@@ -1427,20 +1428,41 @@ def _v1_state(ctx: OpsmithContext) -> MonolithicDeploymentState:
     )
 
 
-def test_an_environment_deployed_before_v2_reports_no_changes(
-    strategy, ctx: OpsmithContext, v1_deployed: DeploymentConfig, provisioners
+def test_an_environment_deployed_before_v2_reports_only_its_compose_file(
+    ctx: OpsmithContext, v1_deployed: DeploymentConfig
 ):
     """
-    The config and the state's snapshots are both upgraded on load, the same way, so an update
-    of an unchanged v1 environment finds nothing to do rather than reporting every service and
-    every dependency as changed - and reaches no provisioner.
+    The config and the state's snapshots are both upgraded on load, the same way, so an
+    unchanged v1 environment does not report every service and every dependency as changed.
+    What it does report is its compose file: the model wrote it, and no renderer has, so its
+    first update renders it.
     """
-    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
+    has_changes, changes = MonolithicDeploymentStrategy._detect_configuration_changes(
+        v1_deployed, _v1_state(ctx)
+    )
 
-    assert result.applied is False
-    assert result.reason == "No configuration changes detected."
-    assert all(not entries for entries in result.changes.values())
-    assert provisioners.calls == []
+    assert has_changes
+    assert changes["compose_modified"] == ["docker-compose.yml"]
+    assert all(not entries for kind, entries in changes.items() if kind != "compose_modified")
+
+
+def test_a_stack_rendered_by_an_older_renderer_is_rendered_again(
+    ctx: OpsmithContext, v1_deployed: DeploymentConfig
+):
+    """
+    A renderer whose output changed reaches an environment the same way: the version recorded
+    with the deployed stack is older than this one, so the compose file counts as changed. The
+    current version counts as nothing to do.
+    """
+    state = _v1_state(ctx)
+
+    state.compose_renderer_version = COMPOSE_RENDERER_VERSION - 1
+    older, _ = MonolithicDeploymentStrategy._detect_configuration_changes(v1_deployed, state)
+    state.compose_renderer_version = COMPOSE_RENDERER_VERSION
+    current, _ = MonolithicDeploymentStrategy._detect_configuration_changes(v1_deployed, state)
+
+    assert older is True
+    assert current is False
 
 
 def test_a_changed_field_is_named(ctx: OpsmithContext, v1_deployed: DeploymentConfig):
@@ -1484,3 +1506,388 @@ def test_infrastructure_is_compared_by_instance(ctx: OpsmithContext, v1_deployed
     assert bumped["fields_modified"] == ["infra.postgresql.version"]
     assert renamed["infra_added"] == ["main_db"]
     assert renamed["infra_removed"] == ["postgresql"]
+
+
+# --- values: generated once, asked only when empty or new ------------------------------------
+
+
+def _deployed_env(remote_machine: FakeMachine) -> Dict[str, Any]:
+    """
+    :param remote_machine: The machine the environment runs on.
+    :return: The env file the last deploy wrote there, read the way the machine reads it.
+    """
+    return read_env_file(remote_machine.last_deploy["env_file"])
+
+
+def _asked_keys(interact: FakeInteraction) -> list:
+    """
+    :param interact: The fake interaction a run asked through.
+    :return: The key of every question, in the order it was asked.
+    """
+    return [entry["key"] for entry in interact.asked]
+
+
+def test_an_update_asks_only_for_a_value_that_is_new(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    A value the machine already holds is kept without a question; one the configuration
+    declares for the first time is asked for, once. Changing a value that is set is done on
+    purpose, not by an update going round every key again.
+    """
+    strategy.deploy(deployment_config, environment)
+    interact.asked.clear()
+    deployment_config.services[0].env_vars.append(EnvVarConfig(key="SENTRY_DSN"))
+    interact.answers["envvar.SENTRY_DSN"] = "https://sentry.test/1"
+
+    result = strategy.update(deployment_config, environment)
+
+    assert result.applied is True
+    assert _asked_keys(interact) == ["envvar.SENTRY_DSN"]
+    deployed = _deployed_env(remote_machine)
+    assert deployed["DATABASE_URL"] == "postgres://localhost/app"
+    assert deployed["SENTRY_DSN"] == "https://sentry.test/1"
+
+
+def test_an_update_asks_again_for_a_value_left_empty(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    A value given as empty is not settled: the next update asks for it again, offering the
+    default the configuration has rather than the empty answer.
+    """
+    interact.answers["envvar.DATABASE_URL"] = ""
+    strategy.deploy(deployment_config, environment)
+    assert _deployed_env(remote_machine)["DATABASE_URL"] == ""
+
+    interact.asked.clear()
+    interact.answers["envvar.DATABASE_URL"] = "postgres://db/app"
+    deployment_config.services[0].command = ["gunicorn", "app:app"]
+    strategy.update(deployment_config, environment)
+
+    asked = [entry for entry in interact.asked if entry["key"] == "envvar.DATABASE_URL"]
+    assert len(asked) == 1
+    assert asked[0]["default"] == "postgres://localhost/app"
+    assert _deployed_env(remote_machine)["DATABASE_URL"] == "postgres://db/app"
+
+
+def test_a_value_given_on_purpose_replaces_the_machines_at_a_terminal(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    --env-var is how a set value is changed, and it is applied without a question - at a
+    terminal too, where a question would otherwise offer the machine's value back.
+    """
+    strategy.deploy(deployment_config, environment)
+    interact.asked.clear()
+    interact.supplied_answers["envvar.DATABASE_URL"] = "postgres://replaced/db"
+    deployment_config.services[0].command = ["gunicorn", "app:app"]
+
+    strategy.update(deployment_config, environment)
+
+    assert "envvar.DATABASE_URL" not in _asked_keys(interact)
+    assert _deployed_env(remote_machine)["DATABASE_URL"] == "postgres://replaced/db"
+
+
+def test_a_value_given_on_purpose_replaces_the_machines_headless(
+    headless_ctx, deployment_config, environment, remote_machine
+):
+    """The same with nobody at the keyboard: the supplied value wins over the machine's."""
+    told = dict(
+        inline={"env.instance_type": "t4g.medium"},
+        env_file={"envvar.DATABASE_URL": "postgres://first/db"},
+    )
+    _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
+
+    deployment_config.services[0].command = ["gunicorn", "app:app"]
+    context = headless_ctx(inline={"envvar.DATABASE_URL": "postgres://second/db"})
+    _headless_strategy(context).update(deployment_config, environment)
+
+    assert _deployed_env(remote_machine)["DATABASE_URL"] == "postgres://second/db"
+
+
+def test_a_third_party_secret_is_asked_for_and_never_generated(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    A key someone else issues has no value: it is asked for, as a secret, and what was answered
+    is what is deployed. The database password is the deploy's own, generated and never asked.
+    """
+    deployment_config.services[0].env_vars.append(EnvVarConfig(key="STRIPE_KEY", is_secret=True))
+    interact.answers["envvar.STRIPE_KEY"] = "sk_test_issued"
+
+    strategy.deploy(deployment_config, environment)
+
+    stripe = [entry for entry in interact.asked if entry["key"] == "envvar.STRIPE_KEY"]
+    assert len(stripe) == 1
+    assert stripe[0]["secret"] is True
+    assert "envvar.POSTGRES_PASSWORD" not in _asked_keys(interact)
+
+    deployed = _deployed_env(remote_machine)
+    assert deployed["STRIPE_KEY"] == "sk_test_issued"
+    assert len(deployed["POSTGRES_PASSWORD"]) == 32
+
+
+def test_every_secret_format_is_generated_once_and_kept(
+    strategy, deployment_config, environment, interact, remote_machine, ctx
+):
+    """
+    Each format of secret() has the shape its framework reads, is generated by the first deploy
+    without a question, is recorded before anything is deployed, and is what every later update
+    deploys again (phase 2 acceptance criterion 4).
+    """
+    deployment_config.services[0].env_vars += [
+        EnvVarConfig(key="SECRET_KEY", value="{{ secret(50) }}"),
+        EnvVarConfig(key="SECRET_KEY_BASE", value="{{ secret(64, format='hex') }}"),
+        EnvVarConfig(key="APP_KEY", value="base64:{{ secret(32, format='base64') }}"),
+        EnvVarConfig(key="FERNET_KEY", value="{{ secret(32, format='urlsafe') }}"),
+    ]
+
+    strategy.deploy(deployment_config, environment)
+    first = _deployed_env(remote_machine)
+
+    assert len(first["SECRET_KEY"]) == 50 and first["SECRET_KEY"].isalnum()
+    assert len(bytes.fromhex(first["SECRET_KEY_BASE"])) == 64
+    assert first["APP_KEY"].startswith("base64:")
+    assert len(base64.b64decode(first["APP_KEY"][len("base64:") :])) == 32
+    assert len(base64.urlsafe_b64decode(first["FERNET_KEY"])) == 32
+    for key in ("SECRET_KEY", "SECRET_KEY_BASE", "APP_KEY", "FERNET_KEY"):
+        assert f"envvar.{key}" not in _asked_keys(interact)
+        assert ctx.answers.get(f"envvar.{key}") == first[key]
+
+    deployment_config.services[0].command = ["gunicorn", "app:app"]
+    strategy.update(deployment_config, environment)
+    second = _deployed_env(remote_machine)
+
+    for key in ("SECRET_KEY", "SECRET_KEY_BASE", "APP_KEY", "FERNET_KEY", "POSTGRES_PASSWORD"):
+        assert second[key] == first[key]
+
+
+def test_a_deploy_that_does_not_come_up_headless_keeps_the_secrets_it_deployed(
+    headless_ctx, deployment_config, environment, agent, remote_machine, ctx
+):
+    """
+    A deploy that does not come up stops as DEPLOY_UNHEALTHY, naming the reason. The password it
+    generated was recorded before it was deployed, so running the command again deploys the same
+    one - the database the first run created is still readable.
+    """
+    _judge(
+        agent,
+        [
+            DockerComposeLogValidation(is_successful=False, reason="the api container exited"),
+            DockerComposeLogValidation(is_successful=True),
+        ],
+    )
+    told = dict(
+        inline={"env.instance_type": "t4g.medium"},
+        env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
+    )
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
+
+    assert EXIT_CODES[raised.value.code] == 4
+    assert raised.value.details["reason"] == "the api container exited"
+    first_password = _deployed_env(remote_machine)["POSTGRES_PASSWORD"]
+    secrets = yaml.safe_load(ctx.answers.secrets_path.read_text())
+    assert secrets["envvar.POSTGRES_PASSWORD"] == first_password
+
+    _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
+
+    assert _deployed_env(remote_machine)["POSTGRES_PASSWORD"] == first_password
+
+
+def test_the_files_a_service_mounts_are_rendered_outside_the_repository(
+    strategy, deployment_config, environment, remote_machine, ctx
+):
+    """
+    A mounted file's content may resolve a password, so it is rendered beside the environment's
+    answers rather than under .opsmith/, readable only by its owner, and copied onto the machine
+    next to the compose file that mounts it. A file copied from .opsmith/files/ goes the same way.
+    """
+    (ctx.deployments_path / "files").mkdir(parents=True)
+    (ctx.deployments_path / "files" / "logging.conf").write_text("level=info\n")
+    deployment_config.services[0].files = [
+        FileMount(path="/etc/app/db.ini", content="host={{ infra.postgresql.host }}\n"),
+        FileMount(path="/etc/app/logging.conf", source="logging.conf", mode="0600"),
+    ]
+
+    strategy.deploy(deployment_config, environment)
+
+    assert remote_machine.last_deploy["files"] == {
+        f"files/{SERVICE_SLUG}/0": "host=postgresql\n",
+        f"files/{SERVICE_SLUG}/1": "level=info\n",
+    }
+    environment_dir = ctx.answers.environment_dir
+    assert environment_dir is not None
+    rendered = environment_dir / "files" / SERVICE_SLUG / "0"
+    assert rendered.read_text() == "host=postgresql\n"
+    assert rendered.stat().st_mode & 0o077 == 0
+    working_dir = ctx.deployments_path / "environments" / "prod"
+    assert not any(path.name in ("0", "1") for path in working_dir.rglob("*"))
+
+
+# --- the first render of an environment the model wrote --------------------------------------
+
+V1_MACHINE_ENV = (
+    'POSTGRES_PASSWORD="pw-from-v1"\n'
+    'DATABASE_URL="postgresql://acme-app:pw-from-v1@postgresql:5432/acme-app"\n'
+    'LEGACY_FLAG="on"\n'
+)
+
+
+def _running_v1(
+    ctx: OpsmithContext,
+    config: DeploymentConfig,
+    remote_machine: FakeMachine,
+    invented: Dict[str, Any],
+):
+    """
+    Turns the v1 environment into one running on a machine, as an Opsmith before 2d left it.
+
+    The compose file on the machine is the render of the configuration, plus whatever the test
+    says the model added to the api service beyond it - so the render drops exactly that.
+
+    :param ctx: The run's context.
+    :param config: The v1 configuration, loaded.
+    :param remote_machine: The machine to put the files on.
+    :param invented: Fields to add to the api service's compose entry, merged into what the
+        render has.
+    """
+    _write_state_file(ctx)
+    state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
+    state = yaml.safe_load(state_path.read_text())
+    state["deployed_services"] = [V1_SERVICE]
+    state["deployed_infra_deps"] = [V1_INFRA]
+    state_path.write_text(yaml.dump(state))
+
+    environment = config.get_environment("prod")
+    env_state = MonolithicDeploymentState.load(state_path)
+    images = {
+        service.name_slug: environment.cloud_provider_instance.image_reference(
+            REGISTRY_URL, service.name_slug, IMAGE_TAG
+        )
+        for service in container_services(config)
+    }
+    machine_env = {k: v for k, v in read_env_file(V1_MACHINE_ENV).items() if v is not None}
+    bundle = ComposeRenderer().render(config, environment, env_state, images, machine_env)
+
+    compose = yaml.safe_load(bundle.compose_yaml)
+    api = compose["services"][SERVICE_SLUG]
+    for field, value in invented.items():
+        if isinstance(value, list) and field in api:
+            api[field] = api[field] + value
+        else:
+            api[field] = value
+
+    remote_machine.files["/home/ubuntu/app/.env"] = V1_MACHINE_ENV
+    remote_machine.files["/home/ubuntu/app/docker-compose.yml"] = yaml.safe_dump(compose)
+
+
+def test_the_first_update_of_a_v1_environment_renders_and_records_it(
+    strategy, ctx, v1_deployed, remote_machine, interact
+):
+    """
+    An unchanged v1 environment's first update reports only its compose file, finds nothing the
+    render would drop, and deploys it without a question - keeping the password the machine
+    holds. It records the renderer's version, so the update after it has nothing to do.
+    """
+    _running_v1(ctx, v1_deployed, remote_machine, invented={})
+    environment = v1_deployed.get_environment("prod")
+
+    first = strategy.update(v1_deployed, environment)
+
+    assert first.applied is True
+    assert first.changes["compose_modified"] == ["docker-compose.yml"]
+    assert interact.asked == []
+    assert _deployed_env(remote_machine)["POSTGRES_PASSWORD"] == "pw-from-v1"
+    assert _v1_state(ctx).compose_renderer_version == COMPOSE_RENDERER_VERSION
+
+    second = strategy.update(v1_deployed, environment)
+
+    assert second.applied is False
+    assert second.reason == "No configuration changes detected."
+
+
+#: What the model added to the api service beyond the configuration: an env var nobody
+#: declared, a volume, and a command.
+INVENTED = {
+    "environment": ["LEGACY_FLAG=${LEGACY_FLAG}"],
+    "volumes": ["./uploads:/app/uploads"],
+    "command": ["gunicorn", "app:app"],
+}
+
+
+def test_a_first_render_that_drops_something_lists_it_and_declining_changes_nothing(
+    strategy, ctx, v1_deployed, remote_machine, interact, provisioners
+):
+    """
+    The render would drop what the model added, so the update lists it and asks. Declining is
+    an update that did nothing: no image was built and nothing reached the machine.
+    """
+    _running_v1(ctx, v1_deployed, remote_machine, invented=INVENTED)
+
+    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
+
+    assert result.applied is False
+    confirm = [e for e in interact.asked if e["key"] == "update.confirm_compose_upgrade"]
+    assert len(confirm) == 1
+    assert confirm[0]["default"] is False
+    assert confirm[0]["details"]["compose_drops"] == {
+        SERVICE_SLUG: {
+            "env": ["LEGACY_FLAG"],
+            "volumes": ["./uploads:/app/uploads"],
+            "command": ["gunicorn app:app"],
+        }
+    }
+    assert f"ansible:run_playbook:{SERVICE_SLUG}" not in provisioners.actions()
+    assert remote_machine.deploys == []
+    assert _v1_state(ctx).compose_renderer_version is None
+
+
+def test_confirming_a_first_render_deploys_it(strategy, ctx, v1_deployed, remote_machine, interact):
+    """Confirmed, the rendered file is deployed and the renderer's version is recorded."""
+    _running_v1(ctx, v1_deployed, remote_machine, invented=INVENTED)
+    interact.answers["update.confirm_compose_upgrade"] = True
+
+    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
+
+    assert result.applied is True
+    assert "LEGACY_FLAG" not in remote_machine.last_deploy["compose"]
+    assert _v1_state(ctx).compose_renderer_version == COMPOSE_RENDERER_VERSION
+
+
+def test_a_first_render_that_drops_something_stops_a_headless_run(
+    headless_ctx, ctx, v1_deployed, remote_machine
+):
+    """
+    With nobody to confirm, the run stops on the question's key with the list in its details,
+    which is what a driver shows its user before answering it.
+    """
+    _running_v1(ctx, v1_deployed, remote_machine, invented=INVENTED)
+    context = headless_ctx()
+
+    with pytest.raises(MissingAnswerError) as raised:
+        _headless_strategy(context).update(v1_deployed, v1_deployed.get_environment("prod"))
+
+    assert EXIT_CODES[raised.value.code] == 3
+    assert raised.value.details["key"] == "update.confirm_compose_upgrade"
+    assert raised.value.details["compose_drops"][SERVICE_SLUG]["env"] == ["LEGACY_FLAG"]
+    assert remote_machine.deploys == []
+
+
+def test_declaring_a_listed_key_keeps_it_and_its_value(
+    strategy, ctx, v1_deployed, remote_machine, interact
+):
+    """
+    The way to keep an env var the model invented is to declare it. The render then keeps it,
+    so the check passes, and its value is the one the machine holds, kept without a question.
+    """
+    _running_v1(ctx, v1_deployed, remote_machine, invented={"environment": INVENTED["environment"]})
+    v1_deployed.services[0].env_vars.append(EnvVarConfig(key="LEGACY_FLAG"))
+
+    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
+
+    assert result.applied is True
+    assert interact.asked == []
+    assert _deployed_env(remote_machine)["LEGACY_FLAG"] == "on"

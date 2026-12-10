@@ -80,9 +80,23 @@ working tree as it stands.
 Then, as the work continues:
 
 - `opsmith --output json update --env dev` — reconcile a deployed environment with a changed
-  configuration, after editing `deployments.yml`.
+  configuration, after editing `deployments.yml`. It asks only for env values that are new or
+  empty; one that is set is kept, and changed with `--env-var KEY=VALUE`.
 - `opsmith --output json run --env dev --service api -- python manage.py migrate` — run a one-off
   command on a deployed service. Read [the exception](#the-one-exception-opsmith-run) first.
+
+**The first `update` of an environment deployed by an Opsmith before 1.0** - every one of which is
+`Monolithic`, the only strategy there was - renders its compose file from the configuration for
+the first time, even if the configuration did not change. Until then the model wrote that file,
+and it may set things the configuration never declared. The
+update can stop twice, and each stop is an ordinary exit 3:
+
+1. On `envvar.<KEY>`, for an env var the configuration declares that the machine has no value for.
+2. On `update.confirm_compose_upgrade`, when the render would drop something the deployed file
+   sets: an env var, a volume, a command. `error.details.compose_drops` lists each one by service.
+   To keep an env var, declare its key in `deployments.yml` with no `value` and run `update`
+   again: the value the machine holds is kept, without a question. Show the user the rest before
+   answering `--answer update.confirm_compose_upgrade=true`.
 
 ### Every envelope looks like this
 
@@ -133,8 +147,8 @@ back with `--answers`. Anything still to be answered is written commented out, s
 cannot silently count as an empty answer.
 
 **There is no flag that says yes to everything, by design.** Anything irreversible is approved by
-naming it: `--answer delete.confirm=DELETE`, `--answer update.confirm_infra_changes=true`.
-`--accept-defaults` refuses those keys outright.
+naming it: `--answer delete.confirm=DELETE`, `--answer update.confirm_infra_changes=true`,
+`--answer update.confirm_compose_upgrade=true`. `--accept-defaults` refuses those keys outright.
 
 ## Writing deployments.yml yourself
 
@@ -166,11 +180,22 @@ services:
     depends_on:
       - postgresql
     env_vars:
-      - key: DJANGO_SETTINGS_MODULE
-        is_secret: false
-        default_value: myapp.settings.production
+      - key: DATABASE_URL
+        value: "{{ infra.postgresql.url }}"
       - key: SECRET_KEY
+        value: "{{ secret(50) }}"
+      - key: STRIPE_API_KEY
         is_secret: true
+      - key: DJANGO_SETTINGS_MODULE
+        default_value: myapp.settings.production
+    volumes:
+      - name: media
+        path: /app/media
+    files:
+      - path: /app/config/db.ini
+        content: |
+          [database]
+          host = {{ infra.postgresql.host }}
   - name_slug: web
     language: JavaScript
     language_version: "22"
@@ -195,7 +220,24 @@ environments: []
 - Every container service is built from `.opsmith/docker/<name_slug>/Dockerfile` and needs a
   `language`. A route's `port` is `service_port` or one listed in `ports`.
 - `depends_on` names other services by `name_slug` and dependencies by `instance`, which defaults
-  to the provider (`postgresql` above).
+  to the provider (`postgresql` above). Two instances of one provider are fine: give the second
+  its own `instance`.
+- `routes` is what makes a service reachable from outside, and what a domain is asked for. Fill
+  it for a `WEB_SERVICE` its users reach; leave it out for one only other services call.
+- `volumes` are named volumes for data that has to outlive the container, such as uploads.
+  `files` are mounted into the container read-only, from `content` or from a `source` under
+  `.opsmith/files/`.
+- An env var's `value` is resolved when Opsmith deploys, and can refer to what it deploys:
+  `{{ infra.postgresql.url }}`, `{{ services.api.host }}`, `{{ domains.api }}`. Use a reference
+  for anything that comes from infrastructure, never a literal password or connection string. An
+  env var with no `value` is asked for as `envvar.<KEY>`, offering `default_value`. The grammar
+  and which reference to write are in [references/references.md](references/references.md).
+- A secret is sorted by how the code uses it, not by its name. A value the app creates and
+  checks itself - a framework's secret key, a signing key, an `API_KEY` it checks incoming
+  requests against - gets `secret()`, with a `format` when the framework needs one, and is
+  generated once per environment. A key someone else issued gets no `value` and
+  `is_secret: true`, and is asked for. When you are not sure, give it no `value`: asking costs
+  one question, while a generated key someone else had to issue breaks the app.
 - A file with no `schema_version` is version 1, written by an older Opsmith, and uses the old
   types (`BACKEND_API`, `FULL_STACK`, `BACKEND_WORKER`, `FRONTEND`). You do not need to convert
   it: Opsmith upgrades it in memory whenever it reads it, and the next command that saves it
@@ -203,8 +245,9 @@ environments: []
   `.opsmith/deployments.v1.bak.yml`. That command first asks `config.upgrade`, so a headless run
   needs `--answer config.upgrade=true`. Never change an existing `name_slug` while editing: it
   names things that are already deployed.
-- `is_secret: true` means the value is never written into the repository. Opsmith asks for it, or
-  generates it, and keeps it outside the tree.
+- `is_secret: true` marks a value that is asked for as a secret: it is never written into the
+  repository, but kept outside the tree and in the deployed environment. A value that reads an infrastructure
+  password or calls `secret()` is treated as a secret without it.
 - `environments` is written by `env create`. Do not hand-write it.
 
 Validate, then write the Dockerfiles, then validate those:
@@ -297,7 +340,9 @@ Do not reach for these; they do not exist yet, and a command that does not exist
   and result shape. Generated from the code, so it is never out of date.
 - [references/config-schema.md](references/config-schema.md) — every field of
   `deployments.yml`. Also generated.
+- [references/references.md](references/references.md) — what an env value can refer to, when a
+  secret gets `secret()`, and what validation refuses.
 - [references/workflows.md](references/workflows.md) — worked examples: a new project, a release,
-  a configuration change, a failure.
+  a configuration change, the first update after upgrading, a failure.
 - [references/ownership.md](references/ownership.md) — what is yours, what is Opsmith's, and what
   never enters the repository.

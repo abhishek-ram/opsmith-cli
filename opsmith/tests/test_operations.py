@@ -66,6 +66,7 @@ from opsmith.types import (
     DeploymentConfig,
     DeploymentEnvironment,
     DomainInfo,
+    Route,
     ServiceInfo,
     ServiceList,
     ServiceTypeEnum,
@@ -239,6 +240,7 @@ def deployment_config() -> DeploymentConfig:
                 language="python",
                 service_type=ServiceTypeEnum.WEB_SERVICE,
                 service_port=8000,
+                routes=[Route(port=8000)],
             ),
             ServiceInfo(
                 name_slug=WEB_SLUG,
@@ -398,6 +400,40 @@ def test_create_environment_deploys_it_and_saves_the_config(
     }
 
 
+def test_a_web_service_with_no_routes_is_not_asked_for_a_domain(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, interact: FakeInteraction
+):
+    """
+    A domain is asked for by routes, not by type: an API that only other services call has none,
+    so it is not reached at a domain and nothing asks for one.
+    """
+    deployment_config.services.append(
+        ServiceInfo(
+            name_slug="internal",
+            language="python",
+            service_type=ServiceTypeEnum.WEB_SERVICE,
+            service_port=9000,
+        )
+    )
+    interact.answers.update(
+        {
+            "env.cloud_provider": "RECORDING",
+            "env.name": "prod",
+            "env.strategy": "Recording",
+            "env.domain_email": "ops@example.test",
+            f"env.domain.{API_SLUG}": "api.example.test",
+            f"env.domain.{WEB_SLUG}": "www.example.test",
+        }
+    )
+
+    operations.create_environment(ctx, deployment_config)
+
+    asked = [entry["key"] for entry in interact.asked]
+    assert f"env.domain.{API_SLUG}" in asked
+    assert f"env.domain.{WEB_SLUG}" in asked
+    assert "env.domain.internal" not in asked
+
+
 def test_create_environment_with_no_deploy_writes_the_config_and_stops(
     ctx: OpsmithContext, deployment_config: DeploymentConfig, interact: FakeInteraction
 ):
@@ -533,6 +569,7 @@ def test_update_saves_new_domains_before_the_strategy_runs(
             language="python",
             service_type=ServiceTypeEnum.WEB_SERVICE,
             service_port=9000,
+            routes=[Route(port=9000)],
         )
     )
     interact.answers["env.domain.admin"] = "admin.example.test"

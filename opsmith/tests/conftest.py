@@ -6,9 +6,11 @@ of them replaced a deployment strategy runs end to end in a test and every varia
 applied can be asserted.
 """
 
+import base64
+import json
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 from unittest.mock import MagicMock
 
 import git
@@ -17,7 +19,7 @@ import rich
 from typer.testing import CliRunner
 
 from opsmith.core.context import OpsmithContext
-from opsmith.core.errors import InteractionCancelled, OpsmithError
+from opsmith.core.errors import AnsibleFailed, InteractionCancelled, OpsmithError
 from opsmith.core.events import Event, EventSink
 from opsmith.core.interaction import Notice, next_steps_of
 from opsmith.settings import settings
@@ -176,11 +178,19 @@ class FakeInteraction:
     more permissive than the terminal hides the bug it was meant to catch.
     """
 
-    def __init__(self, answers: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        answers: Optional[Dict[str, Any]] = None,
+        supplied: Optional[Dict[str, Any]] = None,
+    ):
         """
         :param answers: What to answer, by interaction key.
+        :param supplied: What the run was told up front, by interaction key - what ``--answer``
+            or ``--env-var`` would carry. Kept apart from ``answers``, because a question the code
+            only asks when nothing was supplied must not take a scripted answer for a supplied one.
         """
         self.answers: Dict[str, Any] = dict(answers or {})
+        self.supplied_answers: Dict[str, Any] = dict(supplied or {})
         self.asked: List[Dict[str, Any]] = []
 
         # The same two lists both real implementations keep, because a command copies them into
@@ -260,6 +270,12 @@ class FakeInteraction:
         """Keeps what the run told the user, the way the real implementations keep it."""
         self.notices.append(Notice(message=message, details=details))
         self.next_steps.extend(next_steps_of(details))
+
+    def supplied(self, key):
+        """Reports what the test said the run was told up front, asking nothing."""
+        if key in self.supplied_answers:
+            return True, self.supplied_answers[key]
+        return False, None
 
 
 def hint_of(error: OpsmithError) -> str:
@@ -381,6 +397,12 @@ class FakeTerraformProvisioner(FakeProvisioner):
         return dict(self.outputs)
 
 
+#: What a playbook is scripted to return: its outputs, or a function of the extra vars it was
+#: run with that returns them - which is what lets a fake machine keep what one playbook wrote
+#: for the next one to read.
+PlaybookOutputs = Union[Dict[str, str], Callable[[Dict[str, Any]], Dict[str, str]]]
+
+
 class FakeAnsibleProvisioner(FakeProvisioner):
     """Records playbook runs and returns scripted outputs, or the scripted failure."""
 
@@ -391,7 +413,7 @@ class FakeAnsibleProvisioner(FakeProvisioner):
         working_dir: Path,
         step: str,
         call_log: List[Dict[str, Any]],
-        outputs: Dict[str, str],
+        outputs: PlaybookOutputs,
         failure: Optional[Exception] = None,
     ):
         super().__init__(working_dir, step, call_log)
@@ -420,6 +442,8 @@ class FakeAnsibleProvisioner(FakeProvisioner):
         )
         if self.failure is not None:
             raise self.failure
+        if callable(self.outputs):
+            return dict(self.outputs(dict(extra_vars)))
         return dict(self.outputs)
 
 
@@ -433,16 +457,17 @@ class FakeProvisionerFactory:
     def __init__(
         self,
         terraform_outputs: Optional[Dict[str, Dict[str, Any]]] = None,
-        ansible_outputs: Optional[Dict[str, Dict[str, str]]] = None,
+        ansible_outputs: Optional[Dict[str, PlaybookOutputs]] = None,
         ansible_failures: Optional[Dict[str, Exception]] = None,
     ):
         """
         :param terraform_outputs: Outputs keyed by the last path segment of the working directory.
-        :param ansible_outputs: Playbook outputs keyed the same way.
+        :param ansible_outputs: Playbook outputs keyed the same way, or a function of the extra
+            vars that returns them.
         :param ansible_failures: Errors to raise from ``run_playbook``, keyed the same way.
         """
         self.terraform_outputs = terraform_outputs or {}
-        self.ansible_outputs = ansible_outputs or {}
+        self.ansible_outputs: Dict[str, PlaybookOutputs] = ansible_outputs or {}
         self.ansible_failures: Dict[str, Exception] = ansible_failures or {}
         self.calls: List[Dict[str, Any]] = []
 
@@ -514,6 +539,97 @@ class FakeProvisionerFactory:
             f" {[c['working_dir'].name for c in self.calls if c['action'] == action]}"
         )
         return matches[0]
+
+
+class FakeMachine:
+    """The app directory on a deployed machine, as the deploy and fetch playbooks see it.
+
+    The deploy playbook copies the compose file, the env file, the proxy's config and the
+    mounted files onto the machine; the fetch playbook reads files back off it, and fails on one
+    that is not there, as ``slurp`` does. Wiring both to one machine is what lets a test run a
+    deploy, then an update or a release that reads back exactly what the deploy left - rather
+    than a scripted answer that agrees with nothing the run actually did.
+
+    Each deploy is also judged by the containers' logs it returns, which a test can script.
+    """
+
+    def __init__(self, files: Optional[Dict[str, str]] = None, logs: str = "api | listening"):
+        """
+        :param files: What is on the machine already, by absolute path.
+        :param logs: The container logs every deploy returns.
+        """
+        self.files: Dict[str, str] = dict(files or {})
+        self.logs = logs
+        self.deploys: List[Dict[str, Any]] = []
+
+    def attach(self, provisioners: "FakeProvisionerFactory") -> "FakeMachine":
+        """
+        Serves the deploy and fetch playbooks of a provisioner factory from this machine.
+
+        :param provisioners: The factory a run gets its provisioners from.
+        :return: This machine, for chaining.
+        """
+        provisioners.ansible_outputs["docker_compose_deploy"] = self.deploy
+        provisioners.ansible_outputs["fetch_remote_files"] = self.fetch
+        return self
+
+    def deploy(self, extra_vars: Dict[str, Any]) -> Dict[str, str]:
+        """
+        Does what the deploy playbook does to the machine, and records it.
+
+        :param extra_vars: What the playbook was run with.
+        :return: The playbook's outputs: the containers' logs, base64 encoded.
+        """
+        app_dir = str(Path(extra_vars["dest_docker_compose"]).parent)
+        compose = Path(extra_vars["src_docker_compose"]).read_text(encoding="utf-8")
+        self.files[extra_vars["dest_docker_compose"]] = compose
+        self.files[extra_vars["dest_env_file"]] = extra_vars["env_file_content"]
+        if "traefik_yml_content" in extra_vars:
+            self.files[f"{app_dir}/traefik.yml"] = extra_vars["traefik_yml_content"]
+
+        mounted = {}
+        for compose_file in extra_vars.get("compose_files") or []:
+            content = Path(compose_file["src"]).read_text(encoding="utf-8")
+            self.files[f"{app_dir}/{compose_file['dest']}"] = content
+            mounted[compose_file["dest"]] = content
+
+        self.deploys.append(
+            {
+                "compose": compose,
+                "env_file": extra_vars["env_file_content"],
+                "traefik": extra_vars.get("traefik_yml_content"),
+                "files": mounted,
+            }
+        )
+        return {"docker_logs": base64.b64encode(self.logs.encode("utf-8")).decode("ascii")}
+
+    def fetch(self, extra_vars: Dict[str, Any]) -> Dict[str, str]:
+        """
+        Reads files back off the machine, the way the fetch playbook encodes them.
+
+        :param extra_vars: What the playbook was run with, naming the files.
+        :return: The playbook's outputs.
+        :raises AnsibleFailed: A file is not on the machine.
+        """
+        missing = [path for path in extra_vars["remote_files"] if path not in self.files]
+        if missing:
+            raise AnsibleFailed(
+                "Ansible command failed with exit code 2.",
+                details={"output_tail": f"file not found: {missing[0]}"},
+            )
+
+        encoded = [
+            base64.b64encode(self.files[path].encode("utf-8")).decode("ascii")
+            for path in extra_vars["remote_files"]
+        ]
+        blob = base64.b64encode(json.dumps(encoded).encode("utf-8")).decode("ascii")
+        return {"fetched_files": blob}
+
+    @property
+    def last_deploy(self) -> Dict[str, Any]:
+        """The last deploy the machine received."""
+        assert self.deploys, "nothing was deployed to the machine"
+        return self.deploys[-1]
 
 
 @pytest.fixture

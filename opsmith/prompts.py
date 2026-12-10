@@ -1,7 +1,7 @@
 SYSTEM_PROMPT = """
 You are an expert DevOps engineer and AI assistant integrated into the 'opsmith' command-line tool.
-Your purpose is to help users analyze their software repositories, generate deployment configurations (like Dockerfiles and docker-compose files), and manage cloud infrastructure.
-You must use the provided tools to interact with the user's file system and generate necessary artifacts.
+Your purpose is to help users analyze their software repositories, describe the services they deploy, write Dockerfiles, size machines, and judge whether a deployment came up.
+Use the provided tool to read files from the user's repository.
 Always think step-by-step and explain your reasoning when asked.
 Your responses should be accurate, secure, and follow DevOps best practices.
 """
@@ -29,43 +29,41 @@ Existing Configuration:
 {existing_config_yaml}
 
 Based on this map and the content of relevant files (which you can request using the
-'read_file_content' tool), identify the services and a consolidated list of infrastructure
+'read_repo_files' tool), identify the services and a consolidated list of infrastructure
 dependencies.
 
-For each service, determine:
-1.  `language`: The primary programming language of the service (e.g., "python", "javascript", "java").
-2.  `language_version`: The specific version of the language, if identifiable (e.g., "3.9", "17", "ES2020").
-3.  `service_type`: The type of the service. Must be one of:
-    *   "WEB_SERVICE": a container that listens on a port and serves requests, whether it is public or only reached by other services. An internal API is a WEB_SERVICE, and so is an app such as Next.js or Nuxt that renders pages on a server.
-    *   "WORKER": a container that listens on no port, such as a queue consumer or a scheduler.
-    *   "STATIC_SITE": built into static files and served from a CDN, with no container at all.
-4.  `framework`: The primary framework or library used, if any (e.g., "django", "react", "spring boot", "celery").
-5.  `service_port`: The port number the service listens on, if applicable (e.g., 80, 8000, 3000).
-6.  `ports`: Any other ports the container serves besides `service_port`, if a route needs to reach one. Usually empty.
-7.  `routes`: For a WEB_SERVICE that is reached from outside, a list with one route, `{{"path_prefix": "/", "port": <service_port>}}`. Empty for a WORKER, a STATIC_SITE, or a WEB_SERVICE only other services call.
-8.  `build_cmd`: The command to build the service, if applicable (e.g., 'npm run build'). This is required for a STATIC_SITE.
-9.  `build_dir`: The directory where build artifacts are located, relative to the repository root (e.g., 'frontend/dist'). This is required for a STATIC_SITE.
-10. `build_path`: The path to be added to the PATH environment variable so that dependencies for the build are available (e.g., 'node_modules/.bin').
-11. `env_vars`: A list of environment variable configurations required by the service. For each variable, specify:
-    *   `key`: The name of the environment variable.
-    *   `is_secret`: A boolean indicating if the variable should be treated as a secret (e.g., contains API keys, passwords, or other sensitive information).
-    *   `default_value`: The default value for the variable, if one is provided in the code.
+Return a JSON object with the fields below. This reference is generated from the schema the
+answer is validated against, so it is exact: every field, its type, and its default.
 
-After identifying all services, create a consolidated list of all unique infrastructure
-dependencies (`infra_deps`) across all services. For each dependency, specify:
-*   `instance`: A name for the dependency, unique in the list. Use the provider value.
-*   `dependency_type`: The type of the dependency. Must be one of: "database", "cache", "message_queue", "search_engine".
-*   `provider`: The specific provider of the dependency. Must be one of: "postgresql", "mysql", "mongodb", "redis", "rabbitmq", "kafka", "elasticsearch", "weaviate", "user_choice".
-*   `version`: The version of the dependency, if identifiable.
+{field_reference}
 
-Return the information as a JSON object containing a list of services and a list of
-infrastructure dependencies.
+How to fill the fields:
+* `service_type`: WEB_SERVICE for a container that listens on a port, whether it is public or only reached by other services; WORKER for one that listens on no port, such as a queue consumer or a scheduler; STATIC_SITE for one built into static files and served from a CDN, with no container. An app such as Next.js or Nuxt that renders pages on a server is a WEB_SERVICE.
+* `routes`: for a WEB_SERVICE that is reached from outside, one route, `{{"path_prefix": "/", "port": <service_port>}}`. Leave it empty for a WORKER, a STATIC_SITE, and a WEB_SERVICE that only other services call.
+* `depends_on`: the infrastructure instances, and the slugs of other services, that the service connects to when it starts.
+* `infra_deps`: one entry per infrastructure instance the services use, with `instance` set to the provider value. `dependency_type` and `provider` take the enum values listed in the reference.
+* Unless the existing configuration sets them, leave `source`, `healthcheck`, `resources` and `init_jobs` at their defaults, and `files`, `command` and `entrypoint` empty: the Dockerfile written for each service decides how it runs. Add a `volumes` entry only where the service writes data to its own disk that has to outlive the container, such as uploaded files or a SQLite database.
+* `build_cmd` and `build_dir` are required for a STATIC_SITE.
+
+How to fill each env var's `value`:
+* A value that comes from infrastructure is a reference, never a literal: Opsmith resolves it when it deploys, from the credentials it generated for that instance.
+  - When the code reads one connection URL in the provider's usual form, use `{{{{ infra.<instance>.url }}}}`, such as `DATABASE_URL: "{{{{ infra.postgresql.url }}}}"`.
+  - When it needs a URL in another form, such as the `postgresql+psycopg://` scheme SQLAlchemy uses with psycopg 3, compose it from the parts: `"postgresql+psycopg://{{{{ infra.postgresql.username }}}}:{{{{ infra.postgresql.password }}}}@{{{{ infra.postgresql.host }}}}:{{{{ infra.postgresql.port }}}}/{{{{ infra.postgresql.database }}}}"`.
+  - When it reads the parts separately, such as `DB_HOST` and `DB_PASSWORD`, give each its own reference: `{{{{ infra.<instance>.host }}}}`, `port`, `username`, `password` or `database`.
+* Another service is reached at `{{{{ services.<name_slug>.host }}}}` and `{{{{ services.<name_slug>.port }}}}`, and a routed service's public domain is `{{{{ domains.<name_slug> }}}}`.
+* Sort every secret by how the code uses it, not by its name:
+  - A value the app creates and checks itself - Django's `SECRET_KEY`, a JWT signing key, a session or encryption key, an `API_KEY` the app checks incoming requests against - gets `{{{{ secret() }}}}` as its `value`, which Opsmith generates once per environment. Give a length or a `format` when the framework needs one: `{{{{ secret(50) }}}}` for Django, `{{{{ secret(64, format='hex') }}}}` for Rails' `SECRET_KEY_BASE`, `"base64:{{{{ secret(32, format='base64') }}}}"` for Laravel's `APP_KEY`, `{{{{ secret(32, format='urlsafe') }}}}` for a Fernet key.
+  - A key someone else issues - a payment provider's key, an `API_KEY` the app sends in outgoing calls - gets no `value` and `is_secret: true`: the user is asked for it.
+  - A secret you are unsure about gets no `value` either. Asking for a value that could have been generated costs the user one question; generating one that someone else had to issue breaks the app.
+* Any other variable whose value the code does not fix gets no `value`, with `default_value` set when the code has a default.
+* Never write a credential, a key or any other secret as a literal value.
+
 * Read the dependencies list from files like `requirements.txt`, `package.json`, `pom.xml`, `build.gradle`, etc., to get an idea of potential frameworks and infrastructure dependencies.
 * Do not rely on the repository map and dependency information alone; read relevant files such as entry points to figure out the services.
 * Look for configuration files or code that initializes connections to databases, caches, message queues, or search engines to identify infrastructure dependencies. Consolidate them into a single list.
 * If a dependency type is identified (e.g., a database via an ORM like SQLAlchemy or Spring Boot) but the specific provider is configurable or not explicitly set in the code, set the `provider` to `"user_choice"`.
-* Look for code that starts a web server to determine the `port` for services that are web-facing.
-* Scan the code for environment variable usage (e.g., `os.environ.get` in Python, `process.env` in Node.js or settings files) to identify required configurations. Keywords like 'SECRET', 'KEY', 'TOKEN', 'PASSWORD' in the variable name often indicate a secret.
+* Look for code that starts a web server to determine the `service_port` of a WEB_SERVICE.
+* Scan the code for environment variable usage (e.g., `os.environ.get` in Python, `process.env` in Node.js or settings files) to identify required configurations.
 * For `build_path`, examine build scripts (like in `package.json`). If commands use tools from dependencies (e.g., `tsc`, `vite`, `react-scripts`), the path to their executables might be needed. For Node.js projects, this is typically `node_modules/.bin`. For other ecosystems, it might be different. Set this field if you find evidence that a special path is required for build commands to work.
 * Read as many files as needed until you are sure about the service and infrastructure dependency details.
 """
@@ -109,7 +107,7 @@ Ensure the final Dockerfile:
 - Defines the correct entrypoint or command.
 - Follows Docker best practices (e.g., multi-stage builds if beneficial, non-root user).
 
-If more information is required, use the `read_file_content` tool.
+If more information is required, use the `read_repo_files` tool.
 Return a `DockerfileContent` object containing the Dockerfile content.
 If you are unable to fix the Dockerfile based on the provided feedback because you cannot determine a solution,
 set `give_up` to `True` in your response.
@@ -177,56 +175,4 @@ Deployment Output:
 
 Based on the logs, was the deployment successful?
 Return a `DockerComposeLogValidation` object with `is_successful` set to true or false, and a `reason` if it failed.
-"""
-
-DOCKER_COMPOSE_GENERATION_PROMPT_TEMPLATE = """
-You are an expert DevOps engineer. Your task is to generate a complete docker-compose.yml file and its associated environment variables.
-You will be provided with a base docker-compose file, snippets for services and infrastructure, and detailed service information.
-Your job is to combine these into a single valid docker-compose.yml file and provide all environment variables.
-
-**docker-compose.yml instructions:**
-- The `service:` key in service snippets should be replaced by the `service_name_slug`.
-- The service snippets are already filled with the correct image names.
-- Place all services and infra dependencies under the `services:` key in the final yaml.
-- The base file defines a network. All services should be part of this network.
-- Each application service should have a `depends_on` section listing all infrastructure dependency services. The service names for infra dependencies are the keys from `infra_snippets`.
-- For each application service, add an `environment` section to its definition in `docker-compose.yml`. Use environment variable references, e.g. `VAR_NAME=${{VAR_NAME}}`.
-
-**Environment and Secrets instructions:**
-- For infrastructure service snippets that use placeholders like `${{VAR}}`, you must generate a secure value for `VAR`. Use the `generate_secret` tool to create secure passwords or other secret values.
-- For each application service, you must determine its environment variables. Use the `env_vars` from `Service Info` as a base. Do not change the variable names (`key`).
-- If `previously_confirmed_env_vars` is not 'N/A', you must use these values for the `.env` file content. You should only change them if you believe they are the cause of a deployment failure.
-- You must deduce values for variables where possible. For example, if a service needs a database URL and there is a `postgresql` infrastructure dependency, construct the correct connection string (e.g., `postgresql://user:password@postgresql:5432/dbname`). The service name in the docker network will be the key from `infra_snippets` (e.g., `postgresql`).
-- Return the complete content for a `.env` file in the `env_file_content` field. The content should be a string with each variable on a new line, in `KEY="VALUE"` format.
-
-If validation of the docker compose file has failed, the conversation history contains an analysis of the failure.
-The feedback contains the output from the deployment attempt and an analysis from an LLM indicating why it failed.
-Use this feedback to correct the `docker-compose.yml` and/or `.env` file content.
-When correcting the file, explain the root cause of the failure in the `reason` field.
-If you are unable to fix the docker-compose.yml based on the provided feedback because you cannot determine a solution, set `give_up` to `True` in your response.
-
-PREVIOUSLY_CONFIRMED_ENV_VARS:
-```
-{previously_confirmed_env_vars}
-```
-
-Base docker-compose:
-```
-{base_compose}
-```
-
-Service Info (service_name_slug: service_details):
-```
-{services_info_yaml}
-```
-
-Service snippets (one per service, with a header comment):
-```
-{service_snippets}
-```
-
-Infrastructure dependency snippets (one per provider, with a header comment):
-```
-{infra_snippets}
-```
 """

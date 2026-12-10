@@ -113,54 +113,38 @@ def check_infra_deps(deps: List[InfrastructureDependency], prefix: str = "") -> 
 
     A provider left as ``user_choice`` is the model saying it could not decide, so it has to be
     replaced before anything can be deployed. Two entries with the same instance name would render
-    two services onto one name. Two entries with the same provider would too, for as long as the
-    model writes the compose file from one snippet per provider; that rule goes once the compose
-    file is rendered by instance. A setting the provider does not accept would be silently
-    ignored, so it is refused instead.
+    two services onto one name - which two entries of one provider do when neither is named, since
+    an instance defaults to its provider's name. Two instances of one provider are otherwise fine:
+    each renders as its own service, with its own volume and credentials. A setting the provider
+    does not accept would be silently ignored, so it is refused instead.
 
     :param deps: The dependencies to check.
     :param prefix: The path they live at in the document being validated.
     :return: One issue per problem found.
     """
     issues: List[ConfigIssue] = []
-    seen_providers = set()
     seen_instances = set()
 
     for index, dep in enumerate(deps):
-        # Two entries with one provider and no instance names both default to the provider's
-        # name; the duplicate provider is the problem to report, not the name it implied.
-        if dep.instance in seen_instances and dep.provider not in seen_providers:
+        if dep.instance in seen_instances:
             issues.append(
                 ConfigIssue(
                     path=_dotted_path((index, "instance"), prefix),
                     message=(
                         f"Duplicate instance found: {dep.instance}. Each instance name can only"
-                        " be used once."
+                        " be used once; name a second instance of a provider with `instance`."
                     ),
                 )
             )
         seen_instances.add(dep.instance)
 
-        path = _dotted_path((index, "provider"), prefix)
-
         if dep.provider is InfrastructureProviderEnum.USER_CHOICE:
             issues.append(
                 ConfigIssue(
-                    path=path,
+                    path=_dotted_path((index, "provider"), prefix),
                     message="Provider is 'user_choice'. Please replace it with a valid provider.",
                 )
             )
-        elif dep.provider in seen_providers:
-            issues.append(
-                ConfigIssue(
-                    path=path,
-                    message=(
-                        f"Duplicate provider found: {dep.provider.value}. Each provider can"
-                        " only be listed once."
-                    ),
-                )
-            )
-        seen_providers.add(dep.provider)
 
         if dep.provider is not InfrastructureProviderEnum.USER_CHOICE:
             issues += _check_settings(dep, _dotted_path((index, "settings"), prefix))

@@ -114,12 +114,15 @@ def test_secret_env_names_the_keys_the_v1_snippet_used(provider):
 
 
 @pytest.mark.parametrize("provider", PROVIDERS, ids=lambda provider: provider.value)
-def test_default_port_is_the_port_the_snippet_listens_on(provider):
-    """The default port is the container side of the snippet's first port mapping."""
+def test_no_snippet_publishes_a_port_on_the_host(provider):
+    """
+    An infrastructure instance is reached over the network the stack shares, at its instance name
+    and the provider's default port, so nothing publishes it on the machine: two instances of one
+    provider would otherwise both claim the same host port.
+    """
     snippet = _rendered_snippet(provider, CpuArchitectureEnum.X86_64)
-    container_port = int(str(snippet["ports"][0]).split(":")[-1])
 
-    assert provider_spec(provider).default_port == container_port
+    assert "ports" not in snippet
 
 
 @pytest.mark.parametrize("arch", list(CpuArchitectureEnum), ids=lambda arch: arch.value)

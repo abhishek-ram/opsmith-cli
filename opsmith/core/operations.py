@@ -86,13 +86,6 @@ from opsmith.utils import slugify
 #: The option offered alongside the existing environments, and the name no environment may take.
 CREATE_NEW_ENVIRONMENT = "<Create a new environment>"
 
-#: The service types that answer requests at a domain, and so need one configured. Until the
-#: compose file is rendered from routes, every web service is asked for a domain by its type.
-ROUTED_SERVICE_TYPES = (
-    ServiceTypeEnum.WEB_SERVICE,
-    ServiceTypeEnum.STATIC_SITE,
-)
-
 
 # --- the small rules a question applies to what it is told ----------------------------------
 
@@ -617,6 +610,10 @@ def services_needing_domains(
     """
     Finds the services that answer requests at a domain and do not have one yet.
 
+    A service is reached at a domain when it has routes, or when it is a static site, which is
+    served from a CDN at its own domain. A web service with no routes is only reached by other
+    services, over the network they share, and needs none.
+
     :param deployment_config: What the repository deploys.
     :param environment: The environment being created or updated, when one already exists.
     :return: The services still to be given a domain, in configuration order.
@@ -627,7 +624,8 @@ def services_needing_domains(
     return [
         service
         for service in deployment_config.services
-        if service.service_type in ROUTED_SERVICE_TYPES and service.name_slug not in configured
+        if (service.routes or service.service_type == ServiceTypeEnum.STATIC_SITE)
+        and service.name_slug not in configured
     ]
 
 
@@ -1235,7 +1233,6 @@ def destroy_environment(
 #: stands out in review.
 __all__ = [
     "CREATE_NEW_ENVIRONMENT",
-    "ROUTED_SERVICE_TYPES",
     "bind_environment",
     "collect_domain_configuration",
     "create_environment",

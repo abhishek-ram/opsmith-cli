@@ -47,9 +47,9 @@ http:
   middlewares:
 {#-
   Nothing Opsmith renders names redirect-to-https: the web entrypoint redirects. It stays defined
-  because compose files the model wrote name it - the per-type snippets until 2d, and the files
-  already on machines until their first update renders them again - and a router naming a
-  middleware that does not exist is reported as broken.
+  because the compose files the model wrote name it, and such a file stays on a machine - and is
+  redeployed by every release - until that environment's first update renders it again. A router
+  naming a middleware that does not exist is reported as broken.
 #}
     redirect-to-https:
       redirectScheme:

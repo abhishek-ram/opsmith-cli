@@ -6,7 +6,7 @@ question that Opsmith has always used, so the flow a user sees is unchanged.
 """
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import inquirer
 from inquirer import errors as inquirer_errors
@@ -303,3 +303,17 @@ class TerminalInteraction:
         self.renderer.log(STEP_INTERACT, message, **event_data(details))
         self.notices.append(Notice(message=message, details=details))
         self.next_steps.extend(next_steps_of(details))
+
+    def supplied(self, key: str) -> Tuple[bool, Any]:
+        """
+        Reports whether the run was told the answer to a key up front.
+
+        A terminal still puts every question it asks to the person, so this is only read by a
+        caller that would otherwise not ask at all - and wants a value given on purpose, such as
+        ``--env-var``, to be applied rather than silently ignored.
+
+        :param key: The interaction key.
+        :return: Whether an answer was supplied, and the answer.
+        """
+        found, answer, _ = self.sources.supplied(key)
+        return found, answer

@@ -17,7 +17,12 @@ from opsmith.cloud_providers.base import (
     MachineType,
 )
 from opsmith.core.context import OpsmithContext
-from opsmith.core.errors import AnsibleFailed, InvalidArgument, TerraformFailed
+from opsmith.core.errors import (
+    AnsibleFailed,
+    InvalidArgument,
+    InvalidConfig,
+    TerraformFailed,
+)
 from opsmith.core.events import (
     STEP_BUILD,
     STEP_DESTROY,
@@ -39,6 +44,7 @@ from opsmith.types import (
     BUILDABLE_SERVICE_TYPES,
     DeploymentConfig,
     DeploymentEnvironment,
+    ServiceTypeEnum,
     VirtualMachineState,
 )
 from opsmith.utils import slugify
@@ -277,6 +283,54 @@ class BaseDeploymentStrategy(abc.ABC):
             },
         )
 
+    def _image_references(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        registry_url: str,
+    ) -> Dict[str, str]:
+        """
+        Names the image of every container service built from the repository, without building.
+
+        The names are the ones :meth:`_build_and_push_images` pushes, made by the same call, so a
+        deploy can render the stack that will run them - and stop on what the render shows -
+        before spending a build on it.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment the images are for, whose provider names them.
+        :param registry_url: The registry the images are pushed to.
+        :return: Each image, by service slug.
+        :raises InvalidConfig: A service built from the repository has no Dockerfile, so nothing
+            would be built and the stack would run an image that was never pushed.
+        """
+        images: Dict[str, str] = {}
+        missing: List[str] = []
+        for service in deployment_config.services:
+            if service.service_type == ServiceTypeEnum.STATIC_SITE:
+                continue
+            if service.source.kind != "build":
+                continue
+
+            dockerfile = self.deployments_path / "docker" / service.name_slug / "Dockerfile"
+            if not dockerfile.exists():
+                missing.append(service.name_slug)
+                continue
+
+            images[service.name_slug] = environment.cloud_provider_instance.image_reference(
+                registry_url, service.name_slug, IMAGE_TAG
+            )
+
+        if missing:
+            raise InvalidConfig(
+                f"No Dockerfile for {', '.join(missing)}, which is built from the repository.",
+                hint=(
+                    "Write .opsmith/docker/<name_slug>/Dockerfile for each, or run 'opsmith setup'"
+                    " to generate them."
+                ),
+                details={"services": missing},
+            )
+        return images
+
     def _build_and_push_images(
         self,
         deployment_config: DeploymentConfig,
@@ -308,6 +362,9 @@ class BaseDeploymentStrategy(abc.ABC):
         with self.git_repo.git_archive_context() as clean_context_path:
             for service in deployment_config.services:
                 if service.service_type not in BUILDABLE_SERVICE_TYPES:
+                    continue
+                # A service run from a published image has nothing to build.
+                if service.source.kind != "build":
                     continue
 
                 # This logic is from generate_dockerfiles

@@ -183,10 +183,25 @@ one key; a headless run stopping there is told to use `opsmith env create`.
 `BaseDeploymentStrategy` (`opsmith/deployment_strategies/base.py`) holds the steps every strategy
 shares — container registry, image build and push, VM creation, fetching remote files, bucket
 cleanup — and `MonolithicDeploymentStrategy` composes them into `deploy`/`release`/`update`/`run`/
-`destroy`. A monolithic deploy is: select a VM type (LLM) → container registry (Terraform) →
-build and push each image for that type's architecture (Ansible) → create the VM (Terraform) →
-install Docker (Ansible) → confirm DNS → generate and deploy the compose stack (LLM + Ansible),
-with the state written to `.opsmith/environments/<env>/state.yml`.
+`destroy`. A monolithic deploy is: generate the secrets and ask for the env values the stack
+needs → select a VM type (LLM) → container registry (Terraform) → build and push each image for
+that type's architecture (Ansible) → create the VM (Terraform) → install Docker (Ansible) →
+confirm DNS → render the compose stack from the config (`monolithic/compose.py`) and deploy it
+(Ansible) → judge the container logs (LLM), with the state written to
+`.opsmith/environments/<env>/state.yml`.
+
+Every value the stack reads comes from `required_answers(config)`: an infra password or a
+`secret()` value is generated once and recorded in `secrets.yml` before anything is deployed,
+and an env var with no `value` is asked for only when the machine's `.env` holds no value for it
+(`Interaction.supplied` is how a `--env-var` beats the machine's value, at a terminal too). The
+`.env` is written single-quoted by `env_file_text`, so Compose substitutes nothing in it, and is
+read back with `read_env_file`, which does not either. Mounted files are rendered outside the
+repository, under the environment's state directory. `state.yml` records
+`compose_renderer_version`; an older one, or none, counts the compose file as changed, and while
+there is none `update` runs the first-render check (`compose_drops`) against the machine's copy
+before deploying. A deploy that does not come up is `DEPLOY_UNHEALTHY`, at a terminal too:
+nothing regenerates the file and nothing offers it for editing, since the next `update` would
+render over the edit.
 
 Images are built for one platform: the chosen type's on a deploy, and on a release or update the
 machine's, from `state.yml`. The build runs on a buildx builder named `opsmith`, passed with
@@ -234,11 +249,13 @@ spellings drifting. Everywhere else the declaration is handed to `ask_all` and *
 
 ### Where the LLM is used
 
-`opsmith/agent.py` builds a `pydantic-ai` agent with two tools (read a repo-mapped file, generate a
-secret). It is called for service detection, Dockerfile generation and repair, VM sizing, compose
-generation, judging container logs after a deploy, and - in `dockerfile validate` - judging whether
-a failed build or run is the Dockerfile's fault or something the Dockerfile cannot fix. Prompts live in `opsmith/prompts.py`. Phase 2
-of the migration below moves the rendering and arithmetic out of the model; judgment stays.
+`opsmith/agent.py` builds a `pydantic-ai` agent with one tool, reading repo-mapped files. It is
+called for service detection, Dockerfile generation and repair, VM sizing, judging container logs
+after a deploy, and - in `dockerfile validate` - judging whether a failed build or run is the
+Dockerfile's fault or something the Dockerfile cannot fix. Prompts live in `opsmith/prompts.py`;
+the detection prompt's field list is generated from `ServiceList`'s schema, so it cannot fall
+behind it. Phase 2 of the migration below moves the rendering and arithmetic out of the model;
+judgment stays. The compose file is no longer the model's: since 2d it is rendered.
 
 ### `.opsmith/` is the user's, and is committed
 
@@ -248,7 +265,7 @@ of the migration below moves the rendering and arithmetic out of the model; judg
 `GitRepo.ensure_gitignore` adds the Terraform state patterns — note it bails on the sentinel
 `**/.terraform/` and is only called on a first `setup`, so a pattern added to that block would
 never reach an existing project. Nothing that has to be ignored is put there for that reason;
-`answers.yml`, `secrets.yml` and `steps.yml` are outside the repository entirely.
+`answers.yml`, `secrets.yml`, `steps.yml` and the rendered `files/` are outside the repository entirely.
 
 `state.yml` existing is what says an environment has been deployed — `MonolithicDeploymentState.load`
 raises `UnknownEnvironment` without it and `destroy` removes the directory — so nothing that has
@@ -275,10 +292,12 @@ subcommands and typed results) and `0g` (provider questions and `env plan`) have
 **Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
 rendering) is under way and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
-upgrade), `2b` (references, secrets and provider specs) and `2c` (the compose renderer) have
-landed, and `2d` is next. Until 2d the model still writes the compose file a deploy uses, and
-nothing calls the renderer but its tests. 2c's `compose render|diff|validate` commands were
-dropped, because a command every strategy shares should not be named for one strategy's artifact.
+upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer) and `2d`
+(deterministic deploys) have landed, and `2e` is next. `env create` and `update` deploy the
+renderer's output; until 2e, `release` still redeploys the compose file it fetches from the
+machine, and until 2f the model's reading of the container logs is all that decides whether a
+deploy came up. 2c's `compose render|diff|validate` commands were dropped, because a command every
+strategy shares should not be named for one strategy's artifact.
 
 **The phases were renumbered on 2026-09-20**, when harness integration moved from last to first:
 old 6 became 1, and old 1 to 5 each moved up one. Phase 0, 7 and 8 kept their numbers. Everything

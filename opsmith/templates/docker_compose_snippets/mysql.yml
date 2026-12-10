@@ -8,5 +8,3 @@
     - MYSQL_ROOT_PASSWORD={{ env_refs.MYSQL_ROOT_PASSWORD }}
   volumes:
     - {{ instance }}-data:/var/lib/mysql
-  ports:
-    - "3306:3306"

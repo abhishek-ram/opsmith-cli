@@ -10,5 +10,3 @@
       hard: -1
   volumes:
     - {{ instance }}-data:/usr/share/elasticsearch/data
-  ports:
-    - "9200:9200"

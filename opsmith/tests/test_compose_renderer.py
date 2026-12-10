@@ -20,12 +20,15 @@ import pytest
 import yaml
 
 from opsmith.cloud_providers.base import CpuArchitectureEnum
-from opsmith.core.errors import InvalidConfig
+from opsmith.core.answers import read_env_file
+from opsmith.core.errors import InvalidArgument, InvalidConfig
 from opsmith.core.render import MissingValues
 from opsmith.deployment_strategies.monolithic.compose import (
     AnswerKind,
     ComposeBundle,
     ComposeRenderer,
+    compose_drops,
+    env_file_text,
     required_answers,
 )
 from opsmith.types import (
@@ -459,7 +462,8 @@ def test_infrastructure_keeps_its_service_name_volume_and_v1_keys():
 def test_a_second_instance_stores_its_password_under_its_own_key():
     """
     A second postgres is its own compose service on its own volume. The container still reads
-    POSTGRES_PASSWORD, but from the instance's own key, so the two never share a password.
+    POSTGRES_PASSWORD, but from the instance's own key, so the two never share a password, and
+    neither publishes a port on the machine, where the two would claim the same one.
     """
     config = _config(
         services=[_api(depends_on=["postgresql", "odoo-db"])],
@@ -478,6 +482,8 @@ def test_a_second_instance_stores_its_password_under_its_own_key():
     assert "odoo-db-data:/var/lib/postgresql/data" in second["volumes"]
     assert bundle.env_file["ODOO_DB_POSTGRES_PASSWORD"] == "second"
     assert bundle.env_file["POSTGRES_PASSWORD"] == "first"
+    assert "ports" not in second
+    assert "ports" not in compose["services"]["postgresql"]
 
 
 def test_an_arm64_machine_runs_the_arm64_images():
@@ -674,3 +680,139 @@ def test_the_rendered_file_has_the_shape_compose_accepts():
             if not source.startswith((".", "/")):
                 assert source in compose["volumes"], (name, source)
     assert compose["networks"] == {"default": {"name": "acme"}}
+
+
+# --- the env file ------------------------------------------------------------------------------
+
+
+def test_the_env_file_reads_back_every_value_unchanged():
+    """
+    Every value is written so that Compose and the reader of the machine's file both take it
+    literally: a dollar is not substituted, and quotes, a hash and spaces are kept.
+    """
+    values = {
+        "PASSWORD": "pa$$word${HOME}",
+        "QUOTED": 'it\'s "quoted"',
+        "HASHED": "value # not a comment",
+        "SPACED": "  two words  ",
+        "WINDOWS_PATH": "C:\\app",
+        "EMPTY": "",
+        "APP_KEY": "base64:abc+/==",
+    }
+
+    assert read_env_file(env_file_text(values)) == values
+
+
+@pytest.mark.parametrize("value", ["ends\\", "two\\\\in-a-row", "quote\\'d"])
+def test_a_value_the_env_file_cannot_carry_unchanged_is_refused(value):
+    """
+    A backslash before the closing quote, another backslash or a quote is read differently by
+    Compose and by the reader of the machine's file, so it is refused, naming the key, rather
+    than deployed as something else.
+    """
+    with pytest.raises(InvalidArgument) as raised:
+        env_file_text({"TOKEN": value})
+
+    assert raised.value.details == {"key": "TOKEN"}
+
+
+# --- what a first render would drop -----------------------------------------------------------
+
+
+def _compose(**services) -> str:
+    """
+    :param services: Each compose service's entry, by name.
+    :return: A compose file holding them.
+    """
+    return yaml.safe_dump({"services": services})
+
+
+def test_a_render_that_keeps_everything_drops_nothing():
+    """The same file, written another way - a map for a list, quotes, long syntax - drops nothing."""
+    deployed = _compose(
+        api={
+            "environment": {"DATABASE_URL": "${DATABASE_URL}"},
+            "volumes": [{"type": "volume", "source": "data", "target": "/data"}],
+            "command": "gunicorn app:app",
+            "ports": [{"published": 8080, "target": 8080}],
+            "labels": ["traefik.enable=true", "traefik.http.routers.api.rule=Host(`a`)"],
+        }
+    )
+    rendered = _compose(
+        api={
+            "environment": ["DATABASE_URL=${DATABASE_URL}"],
+            "volumes": ["data:/data"],
+            "command": ["gunicorn", "app:app"],
+            "ports": ["8080:8080"],
+            "labels": ["traefik.enable=true", "traefik.http.routers.api-0.rule=Host(`a`)"],
+        }
+    )
+
+    assert compose_drops(deployed, rendered, {}, []) == {}
+
+
+def test_every_kind_of_drop_is_listed_by_service():
+    """
+    Each kind the check knows - an env key, a value the env file does not hold, an env file, a
+    volume, a command, an entrypoint, a port, routing, and a whole service - is listed under the
+    service it is dropped from.
+    """
+    deployed = _compose(
+        api={
+            "environment": ["DATABASE_URL=postgres://inline", "INVENTED=${INVENTED}"],
+            "env_file": [".env.extra"],
+            "volumes": ["./uploads:/app/uploads"],
+            "command": ["gunicorn", "app:app"],
+            "entrypoint": "/entry.sh",
+            "ports": ["9000:9000"],
+            "labels": {"traefik.enable": "true"},
+        },
+        sidecar={"image": "busybox"},
+    )
+    rendered = _compose(api={"environment": ["DATABASE_URL=${DATABASE_URL}"]})
+
+    assert compose_drops(deployed, rendered, {}, []) == {
+        "api": {
+            "env": ["INVENTED"],
+            "env_values": ["DATABASE_URL"],
+            "env_file": [".env.extra"],
+            "volumes": ["./uploads:/app/uploads"],
+            "command": ["gunicorn app:app"],
+            "entrypoint": ["/entry.sh"],
+            "ports": ["9000:9000"],
+            "routing": ["traefik"],
+        },
+        "sidecar": {"service": ["sidecar"]},
+    }
+
+
+def test_an_inline_value_the_env_file_already_holds_is_kept():
+    """
+    A value the model wrote into the file itself is kept when the machine's env file holds it
+    under the same key, because that is where the render reads it from.
+    """
+    deployed = _compose(api={"environment": ["DEBUG=false"]})
+    rendered = _compose(api={"environment": ["DEBUG=${DEBUG}"]})
+
+    assert compose_drops(deployed, rendered, {"DEBUG": "false"}, []) == {}
+    assert compose_drops(deployed, rendered, {}, []) == {"api": {"env_values": ["DEBUG"]}}
+
+
+def test_the_ports_an_infrastructure_instance_published_are_expected_to_go():
+    """
+    The version 1 snippets published every instance's port on the machine and the renderer does
+    not, which nothing used, so it is not a drop - on an instance. On an app service it is.
+    """
+    deployed = _compose(postgresql={"ports": ["5432:5432"]}, api={"ports": ["5432:5432"]})
+    rendered = _compose(postgresql={}, api={})
+
+    assert compose_drops(deployed, rendered, {}, ["postgresql"]) == {
+        "api": {"ports": ["5432:5432"]}
+    }
+
+
+def test_a_deployed_file_that_cannot_be_read_is_reported_rather_than_passed():
+    """What a file holds cannot be shown to be kept when it cannot be read."""
+    drops = compose_drops("services: [unclosed", _compose(api={}), {}, [])
+
+    assert list(drops) == ["docker-compose.yml"]

@@ -31,7 +31,7 @@ SKILL_DIR = agent_install.PACKAGE_SKILL_DIR
 SKILL_MD = SKILL_DIR / "SKILL.md"
 
 #: The hand-written half. Everything else under references/ is generated.
-HAND_WRITTEN = ("ownership.md", "workflows.md")
+HAND_WRITTEN = ("ownership.md", "references.md", "workflows.md")
 
 #: What wraps the part of the skill that names what a later release will add. Commands inside it
 #: are deliberately ones this release does not have.

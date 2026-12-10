@@ -20,6 +20,7 @@ from opsmith.deployment_strategies.base import IMAGE_TAG
 from opsmith.deployment_strategies.monolithic.compose import (
     ComposeBundle,
     ComposeRenderer,
+    compose_drops,
     container_services,
 )
 from opsmith.types import (
@@ -202,11 +203,29 @@ def test_the_env_file_keeps_every_value_the_machine_holds(bundle, legacy_env):
     assert {"POSTGRES_PASSWORD", "DATABASE_URL", "DJANGO_SECRET_KEY"} <= set(bundle.secret_keys)
 
 
-def test_only_the_routing_labels_change(bundle, captured):
+def test_only_the_routing_labels_and_the_infra_ports_change(bundle, captured):
     """
-    Against the file the model wrote, the only difference that is not formatting is how Traefik
-    routes: one router per route, matching on the path prefix too, in place of one per service,
-    and no router of its own on plain HTTP. Everything else Compose would run is the same.
+    Against the file the model wrote, the only differences that are not formatting are how
+    Traefik routes - one router per route, matching on the path prefix too, in place of one per
+    service, and no router of its own on plain HTTP - and the host ports the version 1 snippets
+    published for each infrastructure instance, which nothing used: the services reach an
+    instance over the stack's own network. Everything else Compose would run is the same.
     """
-    assert _without_routers(bundle.compose_yaml) == _without_routers(captured)
+    rendered = _without_routers(bundle.compose_yaml)
+    deployed = _without_routers(captured)
+    for instance in INFRA:
+        assert "ports" not in rendered["services"][instance]
+        assert deployed["services"][instance].pop("ports")
+
+    assert rendered == deployed
     assert bundle.compose_yaml != captured
+
+
+def test_the_first_render_check_finds_nothing_dropped(bundle, captured, legacy_env):
+    """
+    The first update of this environment renders its compose file for the first time, and the
+    check it runs first finds nothing the render would drop: the differences above are the ones
+    the renderer makes on purpose, so the update goes ahead without a question (phase 2
+    acceptance criterion 7).
+    """
+    assert compose_drops(captured, bundle.compose_yaml, legacy_env, INFRA) == {}

@@ -14,6 +14,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
 
 from opsmith.agent import AgentDeps
+from opsmith.core.config import schema_to_markdown
 from opsmith.core.context import OpsmithContext
 from opsmith.core.events import STEP_BUILD, STEP_DETECT
 from opsmith.core.results import DockerfileCheck
@@ -25,6 +26,17 @@ from opsmith.prompts import (
 from opsmith.repo_map import RepoMap
 from opsmith.settings import settings
 from opsmith.types import BUILDABLE_SERVICE_TYPES, ServiceInfo, ServiceList
+
+
+def detection_field_reference() -> str:
+    """
+    Describes every field detection returns, generated from the model its answer is validated
+    against, so the prompt cannot fall behind the schema.
+
+    :return: The fields of ``ServiceList`` and every model it holds, as markdown.
+    """
+    return schema_to_markdown(ServiceList.model_json_schema())
+
 
 #: How long a Dockerfile is given to build. A ceiling rather than a setting: shortening it turns a
 #: slow but correct build into a failure, which is the worst thing a validator can do.
@@ -150,7 +162,9 @@ class ServiceDetector:
             existing_config_yaml = "N/A"
 
         prompt = REPO_ANALYSIS_PROMPT_TEMPLATE.format(
-            repo_map_str=repo_map_str, existing_config_yaml=existing_config_yaml
+            repo_map_str=repo_map_str,
+            existing_config_yaml=existing_config_yaml,
+            field_reference=detection_field_reference(),
         )
 
         self.events.log(

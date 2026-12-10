@@ -39,6 +39,7 @@ from opsmith.types import (
     DeploymentEnvironment,
     DomainInfo,
     EnvVarConfig,
+    Route,
     ServiceInfo,
     ServiceTypeEnum,
 )
@@ -206,6 +207,7 @@ def deployment_config() -> DeploymentConfig:
                 language="python",
                 service_type=ServiceTypeEnum.WEB_SERVICE,
                 service_port=8000,
+                routes=[Route(port=8000)],
                 env_vars=[
                     EnvVarConfig(key="DATABASE_URL", is_secret=False),
                     EnvVarConfig(key="SECRET_KEY", is_secret=True),
@@ -302,6 +304,31 @@ def test_the_plan_lists_the_domains_of_routed_services_and_the_valueless_variabl
     # LOG_LEVEL has a value in the configuration, so accepting defaults answers it.
     assert "envvar.LOG_LEVEL" in {question.key for question in result.answers_needed}
     assert "envvar.LOG_LEVEL" not in required
+
+
+def test_the_plan_leaves_out_every_value_the_configuration_resolves_or_generates(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig
+):
+    """
+    A variable with a value is never asked: a literal or a reference is resolved from the
+    configuration, and a secret() is generated. Only the one with no value is left to answer.
+    """
+    database_url, secret_key, _ = deployment_config.services[0].env_vars
+    database_url.value = "postgres://fixed/app"
+    secret_key.value = "{{ secret(50) }}"
+
+    result = plan(
+        ctx,
+        deployment_config,
+        **{
+            "env.cloud_provider": PLANNING_PROVIDER,
+            "env.strategy": MONOLITHIC,
+            "accept_defaults": True,
+        },
+    )
+
+    planned = {q.key for q in result.answers_needed if q.key.startswith("envvar.")}
+    assert planned == {"envvar.LOG_LEVEL"}
 
 
 def test_the_plan_asks_in_the_order_a_creation_asks(

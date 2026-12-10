@@ -633,6 +633,13 @@ class MonolithicDeploymentState(BaseModel):
     deployed_infra_deps: Optional[List[dict]] = Field(
         default_factory=list, description="Snapshot of infrastructure dependencies deployed."
     )
+    compose_renderer_version: Optional[int] = Field(
+        None,
+        description=(
+            "The version of the compose renderer the deployed stack was rendered by. None for an"
+            " environment whose stack the model wrote, before the renderer existed."
+        ),
+    )
 
     def require_virtual_machine(self) -> "VirtualMachineState":
         """

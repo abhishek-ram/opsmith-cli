@@ -7,5 +7,3 @@
     - POSTGRES_PASSWORD={{ env_refs.POSTGRES_PASSWORD }}
   volumes:
     - {{ instance }}-data:/var/lib/postgresql/data
-  ports:
-    - "5432:5432"

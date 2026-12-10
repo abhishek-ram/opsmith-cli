@@ -2,20 +2,25 @@ import base64
 import binascii
 import functools
 import json
+import os
 import shutil
+import stat
 import time
-from io import StringIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Type
 
-import jinja2
 import yaml
-from dotenv import dotenv_values
 from pydantic import BaseModel, Field, ValidationError
-from pydantic_ai.messages import ModelMessage
 
 from opsmith.cloud_providers.base import BaseCloudProvider, MachineType, MachineTypeList
-from opsmith.core.errors import AnsibleFailed, LlmGaveUp, UnknownEnvironment
+from opsmith.core.answers import read_env_file
+from opsmith.core.errors import (
+    AnsibleFailed,
+    DeployUnhealthy,
+    InvalidConfig,
+    LlmGaveUp,
+    UnknownEnvironment,
+)
 from opsmith.core.events import (
     STEP_COMPOSE,
     STEP_DESTROY,
@@ -27,6 +32,7 @@ from opsmith.core.events import (
     STEP_VM,
 )
 from opsmith.core.questions import Question, Resolution, Variant
+from opsmith.core.render import generate_secret, generate_value, generated_env_vars
 from opsmith.core.results import (
     DeployedService,
     DestroyResult,
@@ -40,18 +46,27 @@ from opsmith.core.results import (
     UpdateResult,
 )
 from opsmith.deployment_strategies.base import BaseDeploymentStrategy
-from opsmith.deployment_strategies.monolithic.compose import infra_snippet_variables
+from opsmith.deployment_strategies.monolithic.compose import (
+    COMPOSE_RENDERER_VERSION,
+    FILES_DIR,
+    AnswerKind,
+    ComposeBundle,
+    ComposeRenderer,
+    compose_drops,
+    container_services,
+    env_file_text,
+    required_answers,
+)
 from opsmith.prompts import (
-    DOCKER_COMPOSE_GENERATION_PROMPT_TEMPLATE,
     DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE,
     MONOLITHIC_MACHINE_REQUIREMENTS_PROMPT_TEMPLATE,
 )
-from opsmith.settings import settings
 from opsmith.types import (
-    BUILDABLE_SERVICE_TYPES,
     DeploymentConfig,
     DeploymentEnvironment,
     DomainInfo,
+    EnvVarConfig,
+    FileMount,
     FrontendCDNState,
     InfrastructureDependency,
     MonolithicDeploymentState,
@@ -97,30 +112,6 @@ class DockerComposeLogValidation(BaseModel):
     )
     reason: Optional[str] = Field(
         None, description="If not successful, an explanation of what went wrong."
-    )
-
-
-class DockerComposeContent(BaseModel):
-    """Describes the generated docker-compose.yml file content."""
-
-    content: str = Field(..., description="The final generated docker-compose.yml content.")
-    env_file_content: str = Field(
-        ...,
-        description=(
-            "The content of the .env file. This includes generated secrets for infrastructure and"
-            " composed variables for application services."
-        ),
-    )
-    reason: Optional[str] = Field(
-        None, description="The reason for the failure of the last deployment attempt."
-    )
-    give_up: bool = Field(
-        False,
-        description=(
-            "Set this to true if you are unable to fix the docker-compose.yml file based on the"
-            " provided feedback, either because of an issue in the code or because you cannot"
-            " determine a solution."
-        ),
     )
 
 
@@ -293,27 +284,34 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
     @staticmethod
     def runtime_variables(resolution: Resolution) -> List[Variant]:
         """
-        Expands the runtime environment variables the services between them declare.
+        Expands the runtime environment variables a deploy may ask for.
 
-        What a deploy actually asks for is the intersection of these and the compose file the
-        model writes, which cannot be known before the run. These are the ones the configuration
-        declares, which is the honest answer to "what will it want", and is a superset.
+        Those are the ones a container service declares with no ``value``: everything else is
+        resolved from the configuration or generated, and is never asked. A deploy asks for one
+        only when the machine does not hold a value for it yet, which a plan cannot see from
+        here, so this is the most it can ask for.
 
         :param resolution: What is known, for the configuration to read the variables from.
-        :return: One variant per configured variable, cheapest first to read: by name.
+        :return: One variant per variable that may be asked for, by name.
         """
-        if resolution.deployment_config is None:
+        deployment_config = resolution.deployment_config
+        if deployment_config is None:
             return []
 
-        configured = resolution.deployment_config.get_env_var_configs()
+        configured = deployment_config.get_env_var_configs()
+        asked = [
+            key
+            for key, kind in required_answers(deployment_config).items()
+            if kind is AnswerKind.ASKED
+        ]
         return [
             Variant(
                 token=key,
                 message=f"Enter value for {key}",
-                default=config.default_value,
-                secret=config.is_secret,
+                default=configured[key].default_value,
+                secret=configured[key].is_secret,
             )
-            for key, config in sorted(configured.items())
+            for key in sorted(asked)
         ]
 
     @staticmethod
@@ -353,10 +351,6 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.docker_compose_snippets_env = jinja2.Environment(
-            loader=jinja2.FileSystemLoader(self.templates_dir / "docker_compose_snippets"),
-            autoescape=False,
-        )
 
         # Every record this run asked somebody to create, from wherever it asked. A frontend
         # service needs two that terraform only reports mid-run, so collecting them at the one
@@ -437,50 +431,328 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             if service.get("name_slug")
         ]
 
-    def _confirm_env_vars(
-        self,
-        deployment_config: DeploymentConfig,
-        env_file_content: str,
-    ) -> str:
+    def _bind_answers(self, environment: DeploymentEnvironment):
         """
-        Parses environment variables from LLM response, confirms with user, and returns updated content.
+        Makes sure answers are written through to the environment's own store.
+
+        A run binds the store as soon as the environment is named, so this is a no-op there. It
+        is here because what follows generates secrets that must reach ``secrets.yml`` before
+        anything is deployed, whoever drives the strategy.
+
+        :param environment: The environment being deployed.
         """
-        # Parse env_file_content from LLM
-        env_file_vars = dotenv_values(stream=StringIO(env_file_content))
+        self.answers.use_environment(environment.name)
 
-        configured_env = deployment_config.get_env_var_configs()
+    def _env_value(self, key: str, env_var: EnvVarConfig, current: Optional[str]) -> str:
+        """
+        Settles the value of one env var the configuration gives no ``value``.
 
-        self.events.step(
-            STEP_COMPOSE, "Please confirm or provide values for environment variables:"
+        A value given on purpose - ``--env-var``, ``--env-file``, ``--answer`` - is applied
+        whatever the machine holds. Otherwise a value the machine already holds is kept without a
+        question, because a value that is set is changed on purpose, with a command of its own.
+        Only a value that is empty, or new to the machine, is asked for.
+
+        :param key: The env var's key.
+        :param env_var: Its declaration.
+        :param current: What the machine's env file holds for it, or None when it holds nothing.
+        :return: The value.
+        """
+        answer_key = f"envvar.{key}"
+
+        found, supplied = self.interact.supplied(answer_key)
+        if found:
+            value = "" if supplied is None else str(supplied)
+            self.answers.record(answer_key, value, secret=env_var.is_secret)
+            return value
+
+        if current:
+            return current
+
+        remembered = self.answers.get(answer_key)
+        default = str(remembered) if remembered else env_var.default_value
+        return self.interact.ask(
+            answer_key,
+            f"Enter value for {key}",
+            default=default,
+            secret=env_var.is_secret,
         )
 
-        answers = {}
-        for key, value in sorted(env_file_vars.items()):
-            # Exclude any custom env that is not configured
-            if key not in configured_env:
+    def _collect_answers(
+        self,
+        deployment_config: DeploymentConfig,
+        machine_env: Mapping[str, str],
+    ) -> Dict[str, str]:
+        """
+        Gathers every value a render reads, generating and asking for what is missing.
+
+        - An infrastructure password and a value that calls ``secret()`` are read from the store,
+          which holds what the machine's env file holds once it has been adopted. One that is
+          not there yet is generated, and recorded as a secret the moment it exists - before
+          anything is rendered or deployed - so a run that stops later keeps it.
+        - A username the version 1 snippets kept in the env file is passed on when it is stored;
+          the bindings default it otherwise.
+        - An env var with no ``value`` is settled by :meth:`_env_value`.
+
+        :param deployment_config: What the repository deploys.
+        :param machine_env: The env file on the machine, by key. Empty for a new environment, in
+            which every env var is new.
+        :return: Every value the render reads, by env file key.
+        """
+        generated = generated_env_vars(deployment_config)
+        configured = deployment_config.get_env_var_configs()
+        answers: Dict[str, str] = {}
+
+        for key, kind in required_answers(deployment_config).items():
+            answer_key = f"envvar.{key}"
+            stored = self.answers.get(answer_key)
+
+            if kind is AnswerKind.GENERATED:
+                if stored:
+                    answers[key] = str(stored)
+                    continue
+                if key in generated:
+                    value = generate_value(generated[key])
+                else:
+                    value = generate_secret()
+                self.answers.record(answer_key, value, secret=True)
+                self.events.log(STEP_COMPOSE, f"Generated a value for {key}.", key=key)
+                answers[key] = value
+            elif kind is AnswerKind.DEFAULTED:
+                if stored:
+                    answers[key] = str(stored)
+            else:
+                answers[key] = self._env_value(key, configured[key], machine_env.get(key))
+
+        return answers
+
+    def _release_env_values(
+        self,
+        deployment_config: DeploymentConfig,
+        fetched_env: Mapping[str, str],
+    ) -> Dict[str, str]:
+        """
+        Settles the values a release may change in the env file it redeploys.
+
+        A release renders nothing, so only an env var the configuration gives no ``value`` is
+        offered, and only one the deployed file already carries: anything else is owned by the
+        configuration, and changes through ``update``. A value given on purpose is applied to any
+        such env var.
+
+        :param deployment_config: What the repository deploys.
+        :param fetched_env: The env file on the machine, by key.
+        :return: The value of each env var offered, by key.
+        """
+        configured = deployment_config.get_env_var_configs()
+        values: Dict[str, str] = {}
+
+        for key, kind in required_answers(deployment_config).items():
+            if kind is not AnswerKind.ASKED:
                 continue
 
-            config = configured_env[key]
+            answer_key = f"envvar.{key}"
+            env_var = configured[key]
+            found, supplied = self.interact.supplied(answer_key)
+            if found:
+                values[key] = "" if supplied is None else str(supplied)
+                self.answers.record(answer_key, values[key], secret=env_var.is_secret)
+            elif key in fetched_env:
+                values[key] = self.interact.ask(
+                    answer_key,
+                    f"Enter value for {key}",
+                    default=fetched_env[key] or env_var.default_value,
+                    secret=env_var.is_secret,
+                )
 
-            # Precedence: what this environment is already running with > llm > code default.
-            # The model regenerates this file on every attempt, so without the first of those a
-            # retry would offer a freshly invented password for a database that already has one.
-            remembered = self.answers.get(f"envvar.{key}")
-            default_value = remembered or value or config.default_value
+        return values
 
-            answers[key] = self.interact.ask(
-                f"envvar.{key}",
-                f"Enter value for {key}",
-                default=default_value,
-                secret=config.is_secret,
+    def _render_stack(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        environment_state: MonolithicDeploymentState,
+        images: Mapping[str, str],
+        answers: Mapping[str, str],
+    ) -> ComposeBundle:
+        """
+        Renders the stack the environment runs, from the configuration alone.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being deployed.
+        :param environment_state: Its state, for the machine's architecture.
+        :param images: The image of each service built from the repository, by slug.
+        :param answers: Every value the render reads, by env file key.
+        :return: The compose file, the proxy's config, the env file and the mounted files.
+        """
+        self.events.step(STEP_COMPOSE, "Rendering the compose stack from the configuration...")
+        return ComposeRenderer(self.templates_dir).render(
+            deployment_config, environment, environment_state, images, answers
+        )
+
+    def _rendered_files_dir(self, environment: DeploymentEnvironment) -> Path:
+        """
+        Where the files the services mount are written before they are copied to the machine.
+
+        It is beside the environment's answers, outside the repository, because a file's
+        content may resolve a password.
+
+        :param environment: The environment being deployed.
+        :return: The directory, which may not exist yet.
+        """
+        self._bind_answers(environment)
+        environment_dir = self.answers.environment_dir
+        # Binding is what sets it, so it is never None here.
+        assert environment_dir is not None
+        return environment_dir / FILES_DIR
+
+    def _write_bundle(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        bundle: ComposeBundle,
+    ) -> List[Dict[str, str]]:
+        """
+        Writes what a render produced where the deploy playbook reads it.
+
+        The compose file goes to the working directory, which is what a release deploys, and holds
+        no values: every one is a ``${KEY}`` reference to the env file. The mounted files go
+        outside the repository, replacing whatever the last render wrote.
+
+        :param deployment_config: What the repository deploys, for each file's mode.
+        :param environment: The environment being deployed.
+        :param bundle: The render.
+        :return: Each mounted file, as the playbook copies it: ``src``, ``dest`` relative to the
+            compose file's directory, and ``mode``.
+        :raises InvalidConfig: A file copied from the repository does not exist there.
+        """
+        _, docker_compose_path = self._get_deploy_docker_compose_path(environment)
+        docker_compose_path.write_text(bundle.compose_yaml, encoding="utf-8")
+        self.events.log(STEP_COMPOSE, f"docker-compose.yml rendered at {docker_compose_path}")
+
+        files_dir = self._rendered_files_dir(environment)
+        if files_dir.exists():
+            shutil.rmtree(files_dir)
+
+        mounts: Dict[str, Tuple[str, FileMount]] = {}
+        for service_index, service in enumerate(deployment_config.services):
+            for index, file_mount in enumerate(service.files):
+                where = f"services.{service_index}.files.{index}.source"
+                mounts[f"{service.name_slug}/{index}"] = (where, file_mount)
+
+        compose_files: List[Dict[str, str]] = []
+        for relative, content in bundle.files.items():
+            target = files_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+            compose_files.append(
+                {
+                    "src": str(target),
+                    "dest": f"{FILES_DIR}/{relative}",
+                    "mode": mounts[relative][1].mode,
+                }
             )
 
-        # For the .env file, merge with precedence: user answers > llm
-        final_env_vars_for_file = {**env_file_vars, **answers}
+        sources_root = (self.deployments_path / FILES_DIR).resolve()
+        for relative, source in bundle.file_sources.items():
+            where, file_mount = mounts[relative]
+            origin = (sources_root / source).resolve()
+            if not origin.is_relative_to(sources_root) or not origin.is_file():
+                raise InvalidConfig(
+                    f"The file '{source}' mounted at {file_mount.path} is not under"
+                    f" {sources_root}.",
+                    hint=f"Put the file under .opsmith/{FILES_DIR}/, or fix {where}.",
+                    details={"path": where, "source": source},
+                )
+            target = files_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(origin, target)
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+            compose_files.append(
+                {
+                    "src": str(target),
+                    "dest": f"{FILES_DIR}/{relative}",
+                    "mode": file_mount.mode,
+                }
+            )
 
-        # Reconstruct env file content
-        env_lines = [f'{key}="{value}"' for key, value in final_env_vars_for_file.items()]
-        return "\n".join(env_lines)
+        return compose_files
+
+    def _check_first_render(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        environment_state: MonolithicDeploymentState,
+        bundle: ComposeBundle,
+        deployed_compose: str,
+        machine_env: Mapping[str, str],
+        changes: Dict[str, List],
+    ) -> Optional[UpdateResult]:
+        """
+        Stops the first render of an environment from silently dropping what its file runs.
+
+        An environment deployed before the renderer runs a compose file the model wrote, and the
+        model worked values out for itself, so the file can hold what the configuration never
+        said - an env var nobody declared, a volume, a command. This lists what the render would
+        drop and asks before deploying it. Every later render comes from the configuration, so it
+        runs only on the first.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being updated.
+        :param environment_state: Its state, for the result's urls.
+        :param bundle: The render.
+        :param deployed_compose: The compose file the environment runs.
+        :param machine_env: The env file on the machine, by key.
+        :param changes: What the update found changed, for the result.
+        :return: Nothing when the update may go on; the result of an update that was declined.
+        :raises MissingAnswerError: Nobody is there to confirm, with the list in its details.
+        """
+        drops = compose_drops(
+            deployed_compose,
+            bundle.compose_yaml,
+            machine_env,
+            [dependency.instance for dependency in deployment_config.infra_deps],
+        )
+        if not drops:
+            self.events.log(
+                STEP_COMPOSE, "The rendered compose file keeps everything the deployed one runs."
+            )
+            return None
+
+        self.events.warning(
+            STEP_COMPOSE,
+            (
+                "This is the first time this environment's compose file is rendered from the"
+                " configuration, and the render would drop what the deployed file sets beyond it:"
+            ),
+            compose_drops=drops,
+        )
+        for service, kinds in drops.items():
+            for kind, items in kinds.items():
+                self.events.log(STEP_COMPOSE, f"  {service}: {kind}: {', '.join(items)}")
+
+        proceed = self.interact.confirm(
+            "update.confirm_compose_upgrade",
+            (
+                "Deploy the rendered compose file without them? To keep an env var, declare its"
+                " key in deployments.yml and run update again: its current value is kept."
+            ),
+            details={"compose_drops": drops},
+            default=False,
+        )
+        if proceed:
+            return None
+
+        self.events.warning(STEP_SETUP, "Update cancelled: the compose file was not upgraded.")
+        return UpdateResult(
+            environment=environment.name,
+            applied=False,
+            reason=(
+                "The first render of the compose file would drop what the deployed file sets,"
+                " and that was not confirmed."
+            ),
+            changes=changes,
+            urls=self._collect_urls(deployment_config, environment, environment_state),
+        )
 
     def _get_deploy_docker_compose_path(
         self, environment: DeploymentEnvironment
@@ -499,9 +771,20 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         environment: DeploymentEnvironment,
         environment_state: MonolithicDeploymentState,
         env_file_content: str,
+        traefik_yml_content: Optional[str] = None,
+        compose_files: Optional[List[Dict[str, str]]] = None,
     ) -> str:
         """
-        Deploys the docker-compose stack and returns container logs for validation.
+        Deploys the working directory's compose file, with an env file, to the machine.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being deployed.
+        :param environment_state: Its state, for the machine and the registry.
+        :param env_file_content: The env file's text.
+        :param traefik_yml_content: The proxy's config. Left as it is on the machine when None.
+        :param compose_files: The files the services mount. None when the machine's are kept.
+        :return: The containers' logs once the stack is up.
+        :raises AnsibleFailed: The playbook failed.
         """
         self.events.step(STEP_COMPOSE, "Deploying docker-compose stack to the VM")
         virtual_machine = environment_state.require_virtual_machine()
@@ -513,14 +796,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "docker_compose_deploy", environment.cloud_provider_instance.name()
         )
 
-        traefik_template = self.docker_compose_snippets_env.get_template("traefik.yml")
-        traefik_content = traefik_template.render(
-            domain_email=environment.domain_email or "",
-            servers_transports=[],
-            entrypoint_timeout_s=None,
-        )
-
-        extra_vars = {
+        extra_vars: Dict[str, Any] = {
             "app_name": deployment_config.app_name_slug,
             "environment_name": environment.name,
             "src_docker_compose": str(docker_compose_path),
@@ -529,242 +805,101 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "dest_env_file": f"/home/{ansible_user}/app/.env",
             "ansible_user": ansible_user,
             "registry_host_url": environment_state.require_registry_url().split("/")[0],
-            "traefik_yml_content": traefik_content,
             **virtual_machine.model_dump(mode="json"),
             **environment.cloud_provider_instance.provider_detail_dump,
         }
-        extra_vars.update(environment.cloud_provider_instance.provider_detail_dump)
-        try:
-            outputs = ansible_runner.run_playbook(
-                "main.yml",
-                extra_vars=extra_vars,
-            )
-            logs_b64 = outputs.get("docker_logs", "")
-            if logs_b64:
-                return base64.b64decode(logs_b64.encode("ascii")).decode("utf-8")
-            return ""
-        except AnsibleFailed as err:
-            # A failed deploy is not the end of the run: the output is fed back to the model so it
-            # can repair the compose file and try again.
-            return f"Ansible playbook execution failed.\n{err.details.get('output_tail', '')}"
+        if traefik_yml_content is not None:
+            extra_vars["traefik_yml_content"] = traefik_yml_content
+        if compose_files is not None:
+            extra_vars["compose_files"] = compose_files
 
-    def _deploy_validate_docker_compose(
+        outputs = ansible_runner.run_playbook("main.yml", extra_vars=extra_vars)
+        logs_b64 = outputs.get("docker_logs", "")
+        if logs_b64:
+            return base64.b64decode(logs_b64.encode("ascii")).decode("utf-8")
+        return ""
+
+    def _deploy_once(
         self,
         deployment_config: DeploymentConfig,
         environment: DeploymentEnvironment,
         environment_state: MonolithicDeploymentState,
-        docker_compose_content: DockerComposeContent,
-    ) -> Tuple[bool, Optional[str], list[ModelMessage], str]:
-        deploy_compose_path, docker_compose_path = self._get_deploy_docker_compose_path(environment)
-        with open(docker_compose_path, "w", encoding="utf-8") as f:
-            f.write(docker_compose_content.content)
-        self.events.log(STEP_COMPOSE, f"docker-compose.yml generated at {docker_compose_path}")
+        env_file_content: str,
+        traefik_yml_content: Optional[str],
+        compose_files: Optional[List[Dict[str, str]]],
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Deploys the stack and judges whether it came up.
 
-        confirmed_env_content = self._confirm_env_vars(
-            deployment_config,
-            docker_compose_content.env_file_content,
-        )
+        The model judges from the containers' logs. A playbook that failed outright has nothing
+        for it to judge, so its output is the reason, and the model is not asked.
 
-        deployment_output = self._deploy_docker_compose(
+        :return: Whether the stack came up, and what went wrong when it did not.
+        """
+        try:
+            logs = self._deploy_docker_compose(
+                deployment_config,
+                environment,
+                environment_state,
+                env_file_content,
+                traefik_yml_content,
+                compose_files,
+            )
+        except AnsibleFailed as err:
+            return False, f"{err.message}\n{err.details.get('output_tail', '')}".strip()
+
+        with self.events.waiting(STEP_COMPOSE, "Validating deployment logs with LLM..."):
+            prompt = DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE.format(container_logs=logs)
+            response = self.agent.run_sync(
+                prompt, output_type=DockerComposeLogValidation, deps=self.agent_deps
+            )
+        return response.output.is_successful, response.output.reason
+
+    def _deploy_and_judge(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        environment_state: MonolithicDeploymentState,
+        env_file_content: str,
+        traefik_yml_content: Optional[str] = None,
+        compose_files: Optional[List[Dict[str, str]]] = None,
+    ):
+        """
+        Deploys the working directory's compose file and stops the run if it does not come up.
+
+        Nothing is regenerated, and nobody is handed the file to edit, at a terminal or not: the
+        next ``update`` renders it from the configuration again, so an edit would last only until
+        then, and be dropped without a word. What is at fault is fixed where it lives - the
+        configuration, the application or a Dockerfile - and the command run again.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being deployed.
+        :param environment_state: Its state, for the machine.
+        :param env_file_content: The env file's text.
+        :param traefik_yml_content: The proxy's config, or None to keep the machine's.
+        :param compose_files: The files the services mount, or None to keep the machine's.
+        :raises DeployUnhealthy: The stack did not come up.
+        """
+        is_successful, reason = self._deploy_once(
             deployment_config,
             environment,
             environment_state,
-            confirmed_env_content,
+            env_file_content,
+            traefik_yml_content,
+            compose_files,
         )
+        if is_successful:
+            self.events.log(STEP_COMPOSE, "Docker compose deployment was successful.")
+            return
 
-        with self.events.waiting(STEP_COMPOSE, "Validating deployment logs with LLM..."):
-            log_validation_prompt = DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE.format(
-                container_logs=deployment_output
-            )
-            log_validation_response = self.agent.run_sync(
-                log_validation_prompt,
-                output_type=DockerComposeLogValidation,
-                deps=self.agent_deps,
-            )
-
-        return (
-            log_validation_response.output.is_successful,
-            log_validation_response.output.reason,
-            log_validation_response.new_messages(),
-            confirmed_env_content,
+        raise DeployUnhealthy(
+            f"The deployment of '{environment.name}' did not come up: {reason}",
+            hint=(
+                "Fix what the reason names - the configuration, the application or a"
+                " Dockerfile - then run the command again."
+            ),
+            details={"environment": environment.name, "reason": reason},
         )
-
-    def _generate_docker_compose(
-        self,
-        deployment_config: DeploymentConfig,
-        environment: DeploymentEnvironment,
-        images: Dict[str, str],
-        environment_state: MonolithicDeploymentState,
-        existing_env_content: Optional[str] = None,
-        initial_messages: Optional[list[ModelMessage]] = None,
-    ) -> Tuple[bool, Optional[str]]:
-        """
-        Generates a compose stack, deploys it, and corrects it until it comes up.
-
-        :param deployment_config: What the repository deploys.
-        :param environment: The environment being deployed to.
-        :param images: The image built for each service, by slug.
-        :param environment_state: The environment's state, for the machine to deploy onto.
-        :param existing_env_content: The .env already on the machine, when there is one.
-        :param initial_messages: What a previous validation told the model, when resuming from one.
-        :return: Whether the stack came up, and what stopped it when it did not. It can return
-            False: the model may give up, and a person may be handed the file to fix.
-        """
-        base_compose_template = self.docker_compose_snippets_env.get_template("base.yml")
-        base_compose = base_compose_template.render(app_name=deployment_config.app_name_slug)
-
-        services_info = {}
-        service_snippets_list = []
-        domains_map = {d.service_name_slug: d for d in environment.domains}
-        for service in deployment_config.services:
-            services_info[service.name_slug] = service.model_dump(mode="json")
-            service_type_slug = service.service_type.value.lower()
-
-            if service.service_type not in BUILDABLE_SERVICE_TYPES:
-                continue
-
-            template = self.docker_compose_snippets_env.get_template(
-                f"services/{service_type_slug}.yml"
-            )
-            image_url = images[service.name_slug]
-
-            domain_info = domains_map.get(service.name_slug)
-            domain = domain_info.domain_name if domain_info else None
-
-            content = template.render(
-                image_name=image_url,
-                port=service.service_port,
-                domain=domain,
-                service_name_slug=service.name_slug,
-                app_name=deployment_config.app_name_slug,
-                environment_name=environment.name,
-            )
-            service_snippets_list.append(f"# {service.name_slug}\n{content}")
-        service_snippets = "\n\n".join(service_snippets_list)
-
-        infra_snippets_list = []
-        for infra in deployment_config.infra_deps:
-            template = self.docker_compose_snippets_env.get_template(f"{infra.provider.value}.yml")
-
-            # The model has always been handed one snippet per provider, named after it, with
-            # no settings. It keeps getting exactly that until the renderer replaces it.
-            as_provider = infra.model_copy(
-                update={"instance": infra.provider.value, "settings": {}}
-            )
-            content = template.render(
-                **infra_snippet_variables(
-                    as_provider,
-                    deployment_config.app_name_slug,
-                    environment_state.require_virtual_machine().architecture,
-                )
-            )
-            infra_snippets_list.append(f"# {infra.provider}\n{content}")
-        infra_snippets = "\n\n".join(infra_snippets_list)
-
-        services_info_yaml = yaml.dump(services_info)
-
-        confirmed_env_content = existing_env_content or "N/A"
-        is_successful = False
-        reason: Optional[str] = None
-        docker_compose_content = None
-        messages = initial_messages or []
-        for attempt in range(settings.max_docker_compose_gen_attempts):
-            self.events.step(
-                STEP_COMPOSE,
-                (
-                    "Generating docker-compose file, Attempt"
-                    f" {attempt + 1}/{settings.max_docker_compose_gen_attempts}"
-                ),
-            )
-            prompt = DOCKER_COMPOSE_GENERATION_PROMPT_TEMPLATE.format(
-                base_compose=base_compose,
-                services_info_yaml=services_info_yaml,
-                service_snippets=service_snippets,
-                infra_snippets=infra_snippets,
-                previously_confirmed_env_vars=confirmed_env_content,
-            )
-
-            spinner_text = (
-                "Waiting for LLM to generate docker-compose.yml"
-                if attempt == 0
-                else "Waiting for LLM to correct docker-compose.yml"
-            )
-            with self.events.waiting(STEP_COMPOSE, spinner_text):
-                docker_compose_response = self.agent.run_sync(
-                    prompt,
-                    output_type=DockerComposeContent,
-                    deps=self.agent_deps,
-                    message_history=messages,
-                )
-                docker_compose_content = docker_compose_response.output
-
-            if docker_compose_content.give_up:
-                self.events.warning(
-                    STEP_COMPOSE,
-                    (
-                        "LLM indicated it cannot fix the docker-compose file further:"
-                        f" {docker_compose_content.reason}."
-                    ),
-                )
-                break
-
-            is_successful, reason, validation_messages, confirmed_env_content = (
-                self._deploy_validate_docker_compose(
-                    deployment_config, environment, environment_state, docker_compose_content
-                )
-            )
-
-            if is_successful:
-                self.events.log(STEP_COMPOSE, "Docker compose deployment was successful.")
-                break
-            self.events.warning(
-                STEP_COMPOSE, f"Docker compose validation failed with reason: {reason}."
-            )
-
-            messages = docker_compose_response.new_messages() + validation_messages
-        else:
-            self.events.warning(
-                STEP_COMPOSE,
-                (
-                    "Failed to generate and deploy a valid docker-compose file after"
-                    f" {settings.max_docker_compose_gen_attempts} attempts."
-                ),
-            )
-
-            _, docker_compose_path = self._get_deploy_docker_compose_path(environment)
-
-            # The loop above assigns this on every pass, and it runs at least once for any
-            # sensible attempt count, so reaching the manual editor without a file to edit is a
-            # wiring mistake rather than anything the run did.
-            assert docker_compose_content is not None
-
-            while not is_successful:
-                docker_compose_content.content = self.interact.edit(
-                    "compose.edit",
-                    "Would you like to manually edit the Docker Compose file?",
-                    content=docker_compose_content.content,  # last generated content
-                    path=docker_compose_path,
-                    on_headless="fail",
-                )
-
-                is_successful, reason, _, docker_compose_content.env_file_content = (
-                    self._deploy_validate_docker_compose(
-                        deployment_config,
-                        environment,
-                        environment_state,
-                        docker_compose_content,
-                    )
-                )
-
-                self.events.log(
-                    STEP_COMPOSE,
-                    (
-                        "Docker compose validation"
-                        f" {'succeeded' if is_successful else 'failed'} with reason: {reason}."
-                    ),
-                )
-
-        return is_successful, reason
 
     @staticmethod
     def _detect_configuration_changes(
@@ -780,6 +915,11 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         a v1 snapshot has already been upgraded the same way as the configuration when the state
         was loaded.
 
+        The compose file is counted as changed when the renderer has changed since the stack was
+        last rendered - or never rendered it, for an environment whose file the model wrote - so
+        a change to what the renderer writes reaches the environment on its next update even
+        though its configuration did not change.
+
         :param current_config: The configuration as it now stands.
         :param deployed_state: The environment's state, holding what was last deployed.
         :return: Whether anything changed, and the changes by kind. ``fields_modified`` names each
@@ -793,6 +933,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "infra_added": [],
             "infra_removed": [],
             "infra_modified": [],
+            "compose_modified": [],
             "fields_modified": [],
         }
 
@@ -846,6 +987,12 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             if instance not in current_infra_map:
                 changes["infra_removed"].append(instance)
 
+        rendered_by = deployed_state.compose_renderer_version
+        if container_services(current_config) and (
+            rendered_by is None or rendered_by < COMPOSE_RENDERER_VERSION
+        ):
+            changes["compose_modified"].append("docker-compose.yml")
+
         has_changes = any(
             changes[kind]
             for kind in (
@@ -855,6 +1002,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 "infra_added",
                 "infra_removed",
                 "infra_modified",
+                "compose_modified",
             )
         )
 
@@ -874,19 +1022,41 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             s for s in deployment_config.services if s.service_type != ServiceTypeEnum.STATIC_SITE
         ]
 
+    @classmethod
+    def _backend_config(cls, deployment_config: DeploymentConfig) -> DeploymentConfig:
+        """
+        :param deployment_config: What the repository deploys.
+        :return: A copy holding only the services that run on the machine, which is what sizing
+            the machine and creating it are about.
+        """
+        return deployment_config.model_copy(
+            update={"services": cls._get_backend_services(deployment_config)}
+        )
+
     @staticmethod
     def _save_deployment_state(
         env_state: MonolithicDeploymentState,
         deployment_config: DeploymentConfig,
         env_state_path: Path,
+        rendered: bool,
     ):
-        """Saves deployment state with current config snapshots."""
+        """
+        Saves the environment's state, with snapshots of the configuration it now runs.
+
+        :param env_state: The state to save.
+        :param deployment_config: What was deployed.
+        :param env_state_path: Where the state is kept.
+        :param rendered: Whether the stack was rendered by this run, which records the renderer's
+            version. A stack with no container service was not.
+        """
         env_state.deployed_services = [
             s.model_dump(mode="json") for s in deployment_config.services
         ]
         env_state.deployed_infra_deps = [
             i.model_dump(mode="json") for i in deployment_config.infra_deps
         ]
+        if rendered:
+            env_state.compose_renderer_version = COMPOSE_RENDERER_VERSION
         env_state.save(env_state_path)
 
     def _prompt_for_build_env_vars(
@@ -1221,23 +1391,32 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         environment: DeploymentEnvironment,
     ) -> EnvCreateResult:
         """
-        Creates a monolithic deployment environment using the provided deployment configuration and
-        environment details. This function includes steps for estimating resource requirements,
-        selecting a cloud provider instance type, setting up a container registry, building and
-        pushing images for that instance type's architecture, creating a virtual machine, and
-        generating Docker Compose configurations for deployment.
+        Creates a monolithic environment: frontends on a CDN, and every other service in one
+        compose stack on one machine.
 
-        :param deployment_config: Configuration object containing details of services, infrastructure
-            dependencies, and other deployment settings.
-        :param environment: Deployment environment details, including region and other configurations.
+        Every value the stack reads is generated or asked for first, before anything is created,
+        so a run with nobody to answer stops before it has spent anything. Then the machine type
+        is chosen, the registry set up, the images built for that type's architecture, and the
+        machine created; the stack is rendered from the configuration once the machine exists,
+        since its architecture chooses the infrastructure images.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being created.
         :return: The machine and registry that were created, where each service is now reachable,
             and every DNS record the run asked somebody to create along the way.
+        :raises DeployUnhealthy: The stack did not come up.
         """
         frontend_services = self._get_frontend_services(deployment_config)
         other_services = self._get_backend_services(deployment_config)
 
         cloud_provider = environment.cloud_provider_instance
         env_state_path = self._get_env_state_path(environment.name)
+
+        answers: Dict[str, str] = {}
+        if other_services:
+            # A new machine holds no env file, so every value is new.
+            self._bind_answers(environment)
+            answers = self._collect_answers(deployment_config, machine_env={})
 
         env_state = MonolithicDeploymentState()
         if frontend_services:
@@ -1257,15 +1436,12 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 )
 
         if other_services:
-            original_services = deployment_config.services
-            deployment_config.services = other_services
-
             # The machine is chosen before anything is built, because its architecture is the one
             # the images are built for. Choosing creates nothing, so a build that fails still
             # leaves no machine behind.
             self.events.step(STEP_VM, f"Selecting instance type on {cloud_provider.name()}...")
             selected_machine_type = self._select_virtual_machine_type(
-                deployment_config, cloud_provider
+                self._backend_config(deployment_config), cloud_provider
             )
             instance_type = selected_machine_type.name
 
@@ -1285,15 +1461,16 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 ),
             )
             registry_url = self._setup_container_registry(deployment_config, environment)
-            images = self._build_and_push_images(
-                deployment_config, environment, registry_url, instance_arch
-            )
+            images = self._image_references(deployment_config, environment, registry_url)
+            self._build_and_push_images(deployment_config, environment, registry_url, instance_arch)
 
             self.events.step(STEP_VM, "Creating new virtual machine for monolithic deployment...")
             virtual_machine_state = self._create_virtual_machine(
-                deployment_config, environment, selected_machine_type, cloud_provider
+                self._backend_config(deployment_config),
+                environment,
+                selected_machine_type,
+                cloud_provider,
             )
-            deployment_config.services = original_services
 
             dns_records = []
             for domain in environment.get_domains_for_services(other_services):
@@ -1308,7 +1485,17 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
             env_state.registry_url = registry_url
             env_state.virtual_machine = virtual_machine_state
-            self._generate_docker_compose(deployment_config, environment, images, env_state)
+
+            bundle = self._render_stack(deployment_config, environment, env_state, images, answers)
+            compose_files = self._write_bundle(deployment_config, environment, bundle)
+            self._deploy_and_judge(
+                deployment_config,
+                environment,
+                env_state,
+                env_file_text(bundle.env_file),
+                traefik_yml_content=bundle.traefik_yaml,
+                compose_files=compose_files,
+            )
 
             for domain in environment.get_domains_for_services(other_services):
                 self.events.log(
@@ -1318,7 +1505,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 )
 
         # Save config snapshots for change detection
-        self._save_deployment_state(env_state, deployment_config, env_state_path)
+        self._save_deployment_state(
+            env_state, deployment_config, env_state_path, rendered=bool(other_services)
+        )
 
         return EnvCreateResult(
             environment=environment.name,
@@ -1422,38 +1611,28 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 # carried them until it existed.
                 self.answers.adopt_env_file(existing_env_content)
 
-                docker_compose_content = DockerComposeContent(
-                    content=existing_compose_content,
-                    env_file_content=existing_env_content,
-                )
+                # A release renders nothing: it redeploys the files the machine runs, changing
+                # only the values given on purpose. The file is rewritten only when one of those
+                # changed, so a release that changes nothing deploys it byte for byte.
+                fetched_env = {
+                    key: value
+                    for key, value in read_env_file(existing_env_content).items()
+                    if value is not None
+                }
+                values = self._release_env_values(deployment_config, fetched_env)
+                env_file_content = existing_env_content
+                if any(fetched_env.get(key) != value for key, value in values.items()):
+                    env_file_content = env_file_text({**fetched_env, **values})
 
-                is_successful, reason, validation_messages, confirmed_env_content = (
-                    self._deploy_validate_docker_compose(
-                        deployment_config,
-                        environment,
-                        env_state,
-                        docker_compose_content,
-                    )
-                )
+                _, docker_compose_path = self._get_deploy_docker_compose_path(environment)
+                docker_compose_path.write_text(existing_compose_content, encoding="utf-8")
 
-                if is_successful:
-                    self.events.log(STEP_COMPOSE, "Release deployed successfully.")
-                else:
-                    self.events.warning(STEP_COMPOSE, f"Deployment validation failed: {reason}")
-                    self.events.step(STEP_COMPOSE, "Regenerating docker-compose configuration...")
-                    is_successful, reason = self._generate_docker_compose(
-                        deployment_config,
-                        environment,
-                        images,
-                        env_state,
-                        existing_env_content=confirmed_env_content,
-                        initial_messages=validation_messages,
-                    )
+                # The proxy's config and the mounted files are left as the machine has them: they
+                # are rendered, and a release renders nothing.
+                self._deploy_and_judge(deployment_config, environment, env_state, env_file_content)
+                self.events.log(STEP_COMPOSE, "Release deployed successfully.")
 
-                # A reason only describes a failure, so a release that came up carries none even
-                # if the last validation had something to say on the way there.
-                validated = is_successful
-                validation_reason = None if is_successful else reason
+                validated = True
                 released.extend(service.name_slug for service in other_services)
             else:
                 # This can happen if only frontend was deployed
@@ -1762,7 +1941,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             each comes back as a result saying which it was.
         """
         self.events.step(STEP_SETUP, "Starting configuration update...")
-        images: Dict[str, str] = {}
+        built_images: Dict[str, str] = {}
 
         # Load existing state
         env_state_path = self._get_env_state_path(environment.name)
@@ -1797,6 +1976,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "infra_added": "Infrastructure added",
             "infra_removed": "Infrastructure removed",
             "infra_modified": "Infrastructure modified",
+            "compose_modified": "Compose file",
             "fields_modified": "Fields modified",
         }
         for change_key, label in change_labels.items():
@@ -1829,6 +2009,52 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 )
 
         cloud_provider = environment.cloud_provider_instance
+        other_services = self._get_backend_services(deployment_config)
+        virtual_machine = env_state.virtual_machine
+
+        # The stack is rendered, and checked, before anything is built or uploaded, so an update
+        # that stops here - for a value nobody gave, or a first render nobody confirmed - has
+        # changed nothing.
+        bundle: Optional[ComposeBundle] = None
+        if other_services and virtual_machine:
+            first_render = env_state.compose_renderer_version is None
+            remote_files = [f"/home/{virtual_machine.user}/app/.env"]
+            if first_render:
+                remote_files.append(f"/home/{virtual_machine.user}/app/docker-compose.yml")
+            fetched_files = self._fetch_remote_deployment_files(
+                deployment_config, environment, virtual_machine, remote_files
+            )
+            existing_env_content = fetched_files[0]
+
+            # The machine is what the application is actually running with, so its environment
+            # file is the truth about these values from here on - not the local cache that
+            # carried them until it existed.
+            self.answers.adopt_env_file(existing_env_content)
+            machine_env = {
+                key: value
+                for key, value in read_env_file(existing_env_content).items()
+                if value is not None
+            }
+
+            self._bind_answers(environment)
+            answers = self._collect_answers(deployment_config, machine_env)
+            images = self._image_references(
+                deployment_config, environment, env_state.require_registry_url()
+            )
+            bundle = self._render_stack(deployment_config, environment, env_state, images, answers)
+
+            if first_render:
+                declined = self._check_first_render(
+                    deployment_config,
+                    environment,
+                    env_state,
+                    bundle,
+                    deployed_compose=fetched_files[1],
+                    machine_env=machine_env,
+                    changes=changes,
+                )
+                if declined is not None:
+                    return declined
 
         # Handle frontend services
         frontend_services = self._get_frontend_services(deployment_config)
@@ -1875,12 +2101,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                     )
 
         # Handle backend services
-        other_services = [
-            s for s in deployment_config.services if s.service_type != ServiceTypeEnum.STATIC_SITE
-        ]
-
         if other_services:
-            if not env_state.virtual_machine:
+            if not virtual_machine or bundle is None:
                 self.events.warning(
                     STEP_COMPOSE,
                     (
@@ -1899,47 +2121,35 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             self.events.step(STEP_COMPOSE, "Updating backend services...")
 
             # Rebuild and push images, for the machine the environment already runs on
-            images = self._build_and_push_images(
+            built_images = self._build_and_push_images(
                 deployment_config,
                 environment,
                 env_state.require_registry_url(),
-                env_state.virtual_machine.architecture,
+                virtual_machine.architecture,
             )
 
-            # Fetch existing .env file
-            env_file_path = f"/home/{env_state.virtual_machine.user}/app/.env"
-            fetched_files = self._fetch_remote_deployment_files(
+            compose_files = self._write_bundle(deployment_config, environment, bundle)
+            self._deploy_and_judge(
                 deployment_config,
                 environment,
-                env_state.virtual_machine,
-                [env_file_path],
-            )
-            existing_env_content = fetched_files[0]
-            # The machine is what the application is actually running with, so its environment
-            # file is the truth about these values from here on - not the local cache that
-            # carried them until it existed.
-            self.answers.adopt_env_file(existing_env_content)
-
-            # Regenerate docker-compose with existing env as starting point
-            self.events.step(STEP_COMPOSE, "Regenerating docker-compose configuration...")
-            self._generate_docker_compose(
-                deployment_config,
-                environment,
-                images,
                 env_state,
-                existing_env_content=existing_env_content,
+                env_file_text(bundle.env_file),
+                traefik_yml_content=bundle.traefik_yaml,
+                compose_files=compose_files,
             )
 
             self.events.log(STEP_COMPOSE, "Backend services updated successfully.")
 
         # Update state with new config snapshots
-        self._save_deployment_state(env_state, deployment_config, env_state_path)
+        self._save_deployment_state(
+            env_state, deployment_config, env_state_path, rendered=bool(other_services)
+        )
 
         return UpdateResult(
             environment=environment.name,
             applied=True,
             changes=changes,
-            images=images,
+            images=built_images,
             urls=self._collect_urls(deployment_config, environment, env_state),
         )
 

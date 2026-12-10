@@ -131,8 +131,9 @@ def test_validate_reports_a_reference_to_nothing_at_its_env_var(runner, cli, tmp
 def test_validate_catches_the_rules_the_editors_enforce(runner, cli, tmp_project):
     """
     The rules that used to live in the setup editors - an unreplaced 'user_choice' provider and
-    a provider listed twice - now also fail a validate run, so a config written by an agent is
-    held to the same standard as one edited by hand.
+    an instance name used twice - now also fail a validate run, so a config written by an agent
+    is held to the same standard as one edited by hand. Two unnamed entries of one provider both
+    take the provider's name, so the second is reported at its instance.
     """
     broken = json.loads(json.dumps(VALID_CONFIG))
     broken["infra_deps"] = [
@@ -146,7 +147,29 @@ def test_validate_catches_the_rules_the_editors_enforce(runner, cli, tmp_project
 
     assert result.exit_code == 2
     paths = [error["path"] for error in envelope["error"]["details"]["errors"]]
-    assert paths == ["infra_deps.0.provider", "infra_deps.2.provider"]
+    assert paths == ["infra_deps.0.provider", "infra_deps.2.instance"]
+
+
+def test_validate_accepts_two_instances_of_one_provider(runner, cli, tmp_project):
+    """
+    Two instances of one provider, each named, validate: the stack renders one service per
+    instance, each with its own volume and its own credentials.
+    """
+    config = json.loads(json.dumps(VALID_CONFIG))
+    config["infra_deps"] = [
+        {"dependency_type": "DATABASE", "provider": "postgresql"},
+        {"dependency_type": "DATABASE", "provider": "postgresql", "instance": "odoo_db"},
+    ]
+    config["services"][0]["env_vars"] = [
+        {"key": "DATABASE_URL", "value": "{{ infra.postgresql.url }}"},
+        {"key": "ODOO_DATABASE_URL", "value": "{{ infra.odoo_db.url }}"},
+    ]
+    _write_config(tmp_project, config)
+
+    result, envelope = _invoke(runner, cli, "config", "validate")
+
+    assert result.exit_code == 0, envelope
+    assert envelope["result"]["ok"] is True
 
 
 def test_validate_warns_about_an_unusual_provider(runner, cli, tmp_project):

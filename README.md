@@ -391,10 +391,22 @@ The **Monolithic** strategy is designed for simplicity and is ideal for hobby pr
 Key features of the Monolithic strategy include:
 
 - **Single Virtual Machine**: Provisions one VM to host all backend services and infrastructure dependencies.
-- **Containerization**: Backend and full-stack services are containerized using Docker and managed with `docker-compose`. This isolates services and simplifies dependency management.
+- **Containerization**: Every service that is not a static site runs as a container, with its infrastructure dependencies, in one Docker Compose stack. This isolates services and simplifies dependency management.
 - **Frontend Deployment**: Frontend services are built and deployed to a cloud storage bucket (like AWS S3 or GCS) and served through a Content Delivery Network (CDN) for optimal performance.
 
 This strategy is a great starting point for getting your application running in the cloud quickly with minimal complexity.
+
+`env create` and `update` render the compose stack from `deployments.yml`. A database password is
+generated once per environment and kept, outside the repository and in the `.env` file on the VM.
+An env var with no `value` is asked for when the VM's `.env` has no value for it yet, and
+`--env-var KEY=VALUE` changes one it has.
+
+The first `update` of an environment deployed by an Opsmith before 1.0 renders its compose file
+from the configuration for the first time, even when the configuration has not changed. The model
+wrote the file it replaces and may have set things the configuration never declared, so the update
+first lists anything the render would drop - an env var, a volume, a command - and asks before
+deploying it. To keep an env var, declare it in `deployments.yml` and run `update` again: its
+value on the VM is kept.
 
 ### Deployments Directory
 
@@ -427,7 +439,11 @@ to what is deployed, as in `{{ infra.postgresql.url }}`: each reference has to n
 configuration declares, `{{ secret() }}` may only stand alone in an env var's value, and two
 services declaring one env var have to give it the same value.
 
-These fields are accepted and validated now, and take effect as later releases render them.
+An environment's strategy deploys what these fields say, resolving each `value` as it does, and a
+`{{ secret() }}` is generated once per environment and kept outside the repository. How each
+strategy turns the fields into running services is its own; the Monolithic strategy's is
+[above](#monolithic). `init_jobs` and `resources` are accepted and validated now, and take effect
+in a later release.
 
 A `deployments.yml` with no `schema_version` was written by an older Opsmith. It still works
 without edits. Opsmith upgrades it in memory whenever it reads it: `BACKEND_API` and `FULL_STACK`

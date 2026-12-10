@@ -219,6 +219,22 @@ class Interaction(Protocol):
         """
         ...
 
+    def supplied(self, key: str) -> Tuple[bool, Any]:
+        """
+        Reports whether the run was told the answer to a key up front - by ``--answer``, a flag
+        such as ``--env-var``, ``--env-file``, ``--answers`` or ``OPSMITH_ANSWER_<KEY>`` - without
+        asking anything.
+
+        A question that is normally skipped, such as an env value the machine already holds,
+        uses this to apply a value somebody gave on purpose. A terminal puts every question to
+        the person and so never reads these sources when it asks; this is how such a value is
+        still honoured there.
+
+        :param key: The interaction key.
+        :return: Whether an answer was supplied, and the answer.
+        """
+        ...
+
 
 #: Field names on :class:`~opsmith.core.events.Event`. Details are handed to the sink as keyword
 #: arguments, so a detail sharing one of these names would collide with the event's own.
@@ -565,6 +581,16 @@ class HeadlessInteraction:
         self.events.log(STEP_INTERACT, message, **event_data(details))
         self.notices.append(Notice(message=message, details=details))
         self.next_steps.extend(next_steps_of(details))
+
+    def supplied(self, key: str) -> Tuple[bool, Any]:
+        """
+        Reports whether the run was told the answer to a key up front.
+
+        :param key: The interaction key.
+        :return: Whether an answer was supplied, and the answer.
+        """
+        found, answer, _ = self.sources.supplied(key)
+        return found, answer
 
     def _resolve(
         self,

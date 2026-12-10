@@ -94,6 +94,35 @@ environment variables, new dependencies. When the change touches infrastructure 
 `--answer update.confirm_infra_changes=true`, because that is a change to what exists in the cloud
 rather than to what runs on it.
 
+What the configuration says is what runs: on `Monolithic`, the compose stack is rendered from it.
+Generated secrets are kept: a database password or a `secret()` value is generated once, and every
+update deploys the same one. An env var with no `value` is asked for only when it is new or empty;
+one the environment already holds is kept. To change a value that is set, say so:
+
+```shell
+opsmith update --env dev --env-var STRIPE_API_KEY=sk_live_new
+```
+
+## The first update after upgrading to 1.0
+
+An environment deployed by an Opsmith before 1.0 is `Monolithic`, the only strategy there was,
+and runs a compose file the model wrote. Its first
+`update` renders that file from the configuration, even with no change to the configuration, and
+says so in `result.changes.compose_modified`. The model may have set things the configuration
+never declared, so before deploying the render the update compares the two:
+
+```shell
+opsmith update --env dev
+# exit 3: error.details.key is update.confirm_compose_upgrade
+#         error.details.compose_drops: {"api": {"env": ["SENTRY_DSN"], "volumes": ["./uploads:/app/uploads"]}}
+```
+
+For each env var listed, declare it in `deployments.yml` with no `value` and run `update` again:
+the machine's value is kept, with no question. For anything else, decide with the user, then
+answer `--answer update.confirm_compose_upgrade=true`. Nothing is built or deployed until it is
+answered. The ports the old file published for a database or a cache are not listed: nothing used
+them, and the services reach it over the stack's own network.
+
 ## Running something on the deployed service
 
 ```shell
@@ -113,10 +142,12 @@ opsmith env status --env dev
 Reads `state.yml` and reports the resources and the deployed services. It contacts no cloud and
 needs no credentials, so it works when everything else is failing.
 
-For a deployment that came up unhealthy, the error carries the container state and the log tails
-in `error.details`, and the model's reading of them in the explanation. Fix the cause — usually a
-missing environment variable or a service that cannot reach its database — and run `release`
-again.
+A deployment that did not come up is `DEPLOY_UNHEALTHY`, exit 4. `error.details.reason` says
+why: the model's reading of the container logs, or the deploy's own output when it failed before
+any container started. Fix the cause in the configuration, the application or a Dockerfile -
+usually an env var with the wrong value, or a service that cannot reach its database - and run the
+same command again. The compose file is not where to fix it: it is rendered from the
+configuration, and the next `update` renders it again.
 
 ## Tearing it down
 

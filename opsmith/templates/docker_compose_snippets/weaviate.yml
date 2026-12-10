@@ -1,9 +1,6 @@
 {{ instance }}:
   image: cr.weaviate.io/semitechnologies/weaviate:{{ version }}
   restart: on-failure
-  ports:
-    - "8081:8080"
-    - "50051:50051"
   volumes:
     - {{ instance }}-data:/var/lib/weaviate
   environment:

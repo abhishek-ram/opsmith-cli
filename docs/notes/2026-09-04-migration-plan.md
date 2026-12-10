@@ -187,7 +187,7 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `env.domain_email` | `env create`, `update` | `--domain-email` |
 | `env.domain.<slug>` | `env create`, `update` | `--domain slug=host` |
 | `env.state_backend` | `env create` (phase 4) | `--state cloud\|local` |
-| `envvar.<KEY>` | compose env confirmation; `env vars` (phase 2) | `--env-var KEY=VALUE` |
+| `envvar.<KEY>` | before rendering, in `env create` and `update`, for a value that is empty or new; `release`; `env vars` (phase 2) | `--env-var KEY=VALUE` |
 | `build_env.<slug>.<KEY>` | frontend build env | `--build-env slug:KEY=VALUE` |
 | `dns.confirm` | the DNS confirmation as it stands today, over every record at once | `--answer dns.confirm=true` |
 | `dns.<slug>` | `wait_for` once the records are known, replacing `dns.confirm` | run again after creating the records; answered by key only where the strategy cannot verify |
@@ -196,7 +196,7 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `delete.confirm` | `destroy` | `--answer delete.confirm=DELETE` |
 | `update.confirm_infra_changes` | `update` | `--answer update.confirm_infra_changes=true` |
 | `update.confirm_compose_upgrade` | `update`, on the first render of an environment deployed before phase 2, when that render would drop something (phase 2) | `--answer update.confirm_compose_upgrade=true` |
-| `dockerfile.edit`, `compose.edit` | fix editors | exit 4 headless, with the path and the validate command |
+| `dockerfile.edit` | fix editor | exit 4 headless, with the path and the validate command |
 | `config.upgrade` | `setup`, `env create`, `update`, `destroy`, before any work, when the configuration was upgraded from version 1 on load (phase 2) | `--answer config.upgrade=true` |
 | `recipe.input.<KEY>` | `recipe add` (phase 5) | `--input KEY=VALUE` |
 | `template.reset.confirm`, `template.adopt.confirm` | `template reset`, `template adopt` (phase 3) | `--answer template.reset.confirm=true`, `--answer template.adopt.confirm=true` |

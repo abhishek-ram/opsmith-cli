@@ -15,6 +15,7 @@ opsmith/skill/
     commands.md               generated from the Typer application
     config-schema.md          generated from the pydantic models
     ownership.md              hand-written
+    references.md             hand-written; the reference grammar and secret()
     workflows.md              hand-written
 ```
 

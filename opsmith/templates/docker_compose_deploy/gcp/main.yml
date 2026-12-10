@@ -8,9 +8,12 @@
     # dest_env_file: path for .env file on remote machine
     # ansible_user: the user on the remote machine
     # registry_host_url: "registry.com"
+    # traefik_yml_content: the proxy's config; left as it is on the machine when not given
+    # compose_files: the files services mount, each with src (local), dest (under the compose
+    #   file's directory) and mode; none when not given
     # How many earlier versions of each deployed file are kept on the machine. A failing deploy
-    # tries up to three compose files, each backing up the one before, so ten still holds the
-    # last working file after three failed runs in a row.
+    # can be edited and deployed again in the same run, each attempt backing up the file before
+    # it, so ten still holds the last working file after several failed attempts.
     backups_kept: 10
   tasks:
     - name: Ensure destination directory exists
@@ -51,6 +54,32 @@
         mode: "0644"
         backup: yes
       when: traefik_yml_content is defined
+
+    # The files the services mount read-only, as ./files/<service>/<n>. Opsmith renders them
+    # outside the repository, because one may hold a resolved password, and they are copied
+    # next to the compose file that mounts them, before the stack starts: a bind mount whose
+    # source is missing is created as an empty directory.
+    - name: Ensure the mounted files' directories exist
+      ansible.builtin.file:
+        path: "{{ dest_docker_compose | dirname }}/{{ item.dest | dirname }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0755"
+      loop: "{{ compose_files | default([]) }}"
+      loop_control:
+        label: "{{ item.dest }}"
+
+    - name: Copy the mounted files to remote
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ dest_docker_compose | dirname }}/{{ item.dest }}"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ compose_files | default([]) }}"
+      loop_control:
+        label: "{{ item.dest }}"
 
     # A copy task backs a file up only when it changes it, as <file>.<pid>.<date>@<time>~. Only
     # names of exactly that form are matched, so nothing else in the directory is touched, and

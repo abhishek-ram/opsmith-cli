@@ -85,6 +85,27 @@ def test_a_rescan_keeps_the_slug_of_every_service_it_kept(mock_repo_map):
     ]
 
 
+@patch("opsmith.service_detector.RepoMap")
+def test_detection_is_told_every_field_the_schema_has(mock_repo_map):
+    """
+    The fields detection fills are described to the model from the schema its answer is
+    validated against, so a field added to the schema - routes, volumes, an env var's value - is
+    in the prompt without anyone remembering to write it there.
+    """
+    mock_repo_map.return_value = MagicMock(get_repo_map=lambda: "repo map", tracked_files=[])
+    agent = MagicMock()
+    agent.run_sync.return_value = MagicMock(output=ServiceList(services=[]))
+
+    ServiceDetector(ctx=build_context(agent)).detect_services()
+
+    prompt = agent.run_sync.call_args.args[0]
+    for field in ("`routes`", "`volumes`", "`value`", "`depends_on`", "`instance`"):
+        assert field in prompt
+    assert "| `path_prefix` | string |" in prompt
+    assert "{{ infra.postgresql.url }}" in prompt
+    assert "{{ secret(50) }}" in prompt
+
+
 class TestServiceDetector(unittest.TestCase):
     @patch("opsmith.service_detector.RepoMap")
     def test_detect_services_no_existing_config(self, mock_repo_map):
