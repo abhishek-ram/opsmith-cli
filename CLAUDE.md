@@ -175,9 +175,9 @@ headless flags) — and nests the `OpsmithContext` that every core call receives
 ### How a deployment actually runs
 
 `setup` detects services and writes `.opsmith/deployments.yml`; `deploy` is an interactive menu over
-one environment (create / release / update / run / delete) that dispatches to a strategy. Each of
-those actions is also a subcommand - `env create`, `release`, `update`, `run`, `destroy` - over the
-same functions. The menu stays terminal-only for creation, because it asks `env.name` twice under
+one environment (create / release / update / env vars / run / delete) that dispatches to a
+strategy. Each of those actions is also a subcommand - `env create`, `release`, `update`,
+`env vars`, `run`, `destroy` - over the same functions. The menu stays terminal-only for creation, because it asks `env.name` twice under
 one key; a headless run stopping there is told to use `opsmith env create`.
 
 `BaseDeploymentStrategy` (`opsmith/deployment_strategies/base.py`) holds the steps every strategy
@@ -193,7 +193,13 @@ confirm DNS → render the compose stack from the config (`monolithic/compose.py
 Every value the stack reads comes from `required_answers(config)`: an infra password or a
 `secret()` value is generated once and recorded in `secrets.yml` before anything is deployed,
 and an env var with no `value` is asked for only when the machine's `.env` holds no value for it
-(`Interaction.supplied` is how a `--env-var` beats the machine's value, at a terminal too). The
+(`Interaction.supplied` is how a `--env-var` beats the machine's value, at a terminal too). Only
+`env create` and `update` render: `release` deploys the working directory's `docker-compose.yml`
+byte for byte with the new images, fetching the machine's only when there is no local copy, and
+leaves a notice pointing at `update` when the config has changed since. A value that is set is
+changed with `env vars`, which rewrites the machine's `.env` and redeploys with the machine's
+compose file kept, nothing pulled and `recreate: auto`, so only the services reading a changed
+key restart. The
 `.env` is written single-quoted by `env_file_text`, so Compose substitutes nothing in it, and is
 read back with `read_env_file`, which does not either. Mounted files are rendered outside the
 repository, under the environment's state directory. `state.yml` records
@@ -213,7 +219,9 @@ since ECR is one repository per app), and handed to the playbook as `image_url`,
 decided once rather than in each provider's playbook.
 
 A strategy implements six methods, all of which return a result: `deploy`, `release`, `update`,
-`run`, `destroy` and `status`. `status` reads the environment's own `state.yml` and must not
+`run`, `destroy` and `status`. A seventh, `set_env_vars` behind `opsmith env vars`, is concrete on
+the base and refuses with `INVALID_ARGUMENT`, so a strategy written before it keeps working; the
+operation refuses keys it may not change and hands the strategy the values to set. `status` reads the environment's own `state.yml` and must not
 contact a cloud - `opsmith env status` declares no external tools and is expected to answer with an
 empty `PATH`. Monolithic builds its resources through the three module helpers `_machine_resource`,
 `_registry_resource` and `_cdn_resource`, so `deploy`, `status` and `destroy` describe the same
@@ -292,11 +300,11 @@ subcommands and typed results) and `0g` (provider questions and `env plan`) have
 **Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
 rendering) is under way and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
-upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer) and `2d`
-(deterministic deploys) have landed, and `2e` is next. `env create` and `update` deploy the
-renderer's output; until 2e, `release` still redeploys the compose file it fetches from the
-machine, and until 2f the model's reading of the container logs is all that decides whether a
-deploy came up. 2c's `compose render|diff|validate` commands were dropped, because a command every
+upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer), `2d`
+(deterministic deploys) and `2e` (release and env values) have landed, and `2f` is next.
+`env create` and `update` deploy the renderer's output and `release` deploys it again unrendered;
+until 2f the model's reading of the container logs is all that decides whether a deploy came
+up. 2c's `compose render|diff|validate` commands were dropped, because a command every
 strategy shares should not be named for one strategy's artifact.
 
 **The phases were renumbered on 2026-09-20**, when harness integration moved from last to first:

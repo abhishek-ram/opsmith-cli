@@ -82,6 +82,12 @@ Two things are read from the working tree as it stands, committed or not: each s
 `.opsmith/docker/<service>/Dockerfile`, and a `STATIC_SITE` service, which is built in place on
 this machine - so the machine running this needs that toolchain installed.
 
+A release renders nothing. It deploys the compose file the last `env create` or `update` wrote
+under `.opsmith/environments/dev/`, as it is, with the new images - so a change to
+`deployments.yml` is not in it. When the configuration has changed since the last update,
+`result.notices` says what changed and `result.next_steps` says to run `update`. A release asks
+only for an env value that is empty; one that is set is changed with `env vars`, below.
+
 ## After changing deployments.yml
 
 ```shell
@@ -97,11 +103,33 @@ rather than to what runs on it.
 What the configuration says is what runs: on `Monolithic`, the compose stack is rendered from it.
 Generated secrets are kept: a database password or a `secret()` value is generated once, and every
 update deploys the same one. An env var with no `value` is asked for only when it is new or empty;
-one the environment already holds is kept. To change a value that is set, say so:
+one the environment already holds is kept. To add one, declare it in `deployments.yml` with no
+`value` and give it in the same run:
 
 ```shell
-opsmith update --env dev --env-var STRIPE_API_KEY=sk_live_new
+opsmith update --env dev --env-var SENTRY_DSN=https://key@sentry.example.com/1
 ```
+
+## Changing a value that is set
+
+```shell
+opsmith env vars --env dev --env-var STRIPE_API_KEY=sk_live_new
+```
+
+This changes the value on the environment and nothing else: nothing is built, no new code goes
+out, and only the services that read the key are restarted. `result.keys_changed` and
+`result.services_recreated` say which; neither ever holds a value. `update` does not change a value
+that is set, and with no configuration change it deploys nothing at all - it says in
+`result.notices` which `--env-var` it did not apply.
+
+Only an env var a service declares with no `value` can be changed this way. One with a `value`
+belongs to `deployments.yml`, and the next `update` would put it back; one the configuration does
+not declare is read by nothing. Either stops with exit 2, and `error.details.refused` gives the
+reason for each key.
+
+The result is judged like any deploy. A value that breaks a service stops the command with
+`DEPLOY_UNHEALTHY` and `error.details.reason`; the value is on the environment by then, so run the
+command again with the right one.
 
 ## The first update after upgrading to 1.0
 

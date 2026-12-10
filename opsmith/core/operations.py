@@ -16,7 +16,7 @@ Nothing here knows about a terminal. Questions go through ``ctx.interact``, prog
 import inspect
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Type, TypeVar
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar
 
 import yaml
 
@@ -62,6 +62,7 @@ from opsmith.core.results import (
     EnvListResult,
     EnvPlanResult,
     EnvStatusResult,
+    EnvVarsResult,
     InitResult,
     OperationResult,
     ReleaseResult,
@@ -78,6 +79,7 @@ from opsmith.types import (
     DeploymentConfig,
     DeploymentEnvironment,
     DomainInfo,
+    EnvVarConfig,
     ServiceInfo,
     ServiceTypeEnum,
 )
@@ -1117,6 +1119,113 @@ def update(
     return reported(ctx, result)
 
 
+def settable_env_vars(deployment_config: DeploymentConfig) -> Dict[str, EnvVarConfig]:
+    """
+    Lists the env vars whose value a person supplies, and so may change with ``env vars``.
+
+    Those are the ones a service that runs declares with no ``value``: settings and third-party
+    keys. One with a ``value`` - a template or ``secret()`` - is the configuration's, which the
+    next ``update`` would put back; a static site's is a build-time value, given to ``release``.
+
+    :param deployment_config: What the repository deploys.
+    :return: Each one's declaration, by key, in the order the configuration declares them.
+    """
+    settable: Dict[str, EnvVarConfig] = {}
+    for service in deployment_config.services:
+        if service.service_type == ServiceTypeEnum.STATIC_SITE:
+            continue
+        for env_var in service.env_vars:
+            if env_var.value is None:
+                settable.setdefault(env_var.key, env_var)
+    return settable
+
+
+def _refuse_unsettable(deployment_config: DeploymentConfig, keys: Sequence[str]):
+    """
+    Refuses keys given to ``env vars`` that it may not change, naming why for each.
+
+    :param deployment_config: What the repository deploys.
+    :param keys: The keys given on the command line.
+    :raises InvalidArgument: Any of them is not a settable env var.
+    """
+    settable = settable_env_vars(deployment_config)
+    owned = set()
+    build_time = set()
+    for service in deployment_config.services:
+        for env_var in service.env_vars:
+            if service.service_type == ServiceTypeEnum.STATIC_SITE:
+                build_time.add(env_var.key)
+            elif env_var.value is not None:
+                owned.add(env_var.key)
+
+    refused: Dict[str, str] = {}
+    for key in keys:
+        if key in settable:
+            continue
+        if key in owned:
+            refused[key] = (
+                "its value is set in deployments.yml, which the next update would put back"
+            )
+        elif key in build_time:
+            refused[key] = (
+                "it is a static site's build-time value, given to 'opsmith release --build-env'"
+            )
+        else:
+            refused[key] = "deployments.yml does not declare it, so nothing would read it"
+
+    if not refused:
+        return
+
+    raise InvalidArgument(
+        f"'env vars' cannot change {', '.join(refused)}.",
+        hint=(
+            "Only an env var a service declares with no value can be changed here. Change a value"
+            " that deployments.yml sets there, then run 'opsmith update'."
+        ),
+        details={"refused": refused, "settable": list(settable)},
+    )
+
+
+def set_env_vars(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    environment_name: str,
+    *,
+    given: Sequence[str] = (),
+) -> EnvVarsResult:
+    """
+    Changes env values a deployed environment already holds, without a release.
+
+    ``release`` and ``update`` ask only for values that are empty or new, so a value that is set
+    is changed here, on purpose. The keys given on the command line are checked before anything
+    is reached; a key from a file or the environment - ``--env-file``, ``--answers``,
+    ``OPSMITH_ANSWER_*`` - is not, because one dotenv shared between commands legitimately holds
+    more keys than this one is about, and only the settable ones among them are used.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment_name: The environment whose values change.
+    :param given: The keys given on the command line, with ``--env-var`` or
+        ``--answer envvar.<KEY>``. The menu takes no flags, so it gives none.
+    :return: The keys whose value changed and what was recreated to read them, never a value.
+    :raises UnknownEnvironment: The configuration declares no such environment.
+    :raises InvalidArgument: A key given is not one this command may change.
+    """
+    environment = deployment_config.get_environment(environment_name)
+    _refuse_unsettable(deployment_config, given)
+    bind_environment(ctx, environment_name)
+
+    values: Dict[str, str] = {}
+    for key in settable_env_vars(deployment_config):
+        found, supplied = ctx.interact.supplied(f"envvar.{key}")
+        if found:
+            values[key] = "" if supplied is None else str(supplied)
+
+    result = strategy_for(ctx, environment).set_env_vars(deployment_config, environment, values)
+    ctx.events.log(STEP_SETUP, f"Env values of '{environment_name}' environment updated.")
+    return reported(ctx, result)
+
+
 def run_command(
     ctx: OpsmithContext,
     deployment_config: DeploymentConfig,
@@ -1254,6 +1363,8 @@ __all__ = [
     "run_setup",
     "select_environment",
     "services_needing_domains",
+    "set_env_vars",
+    "settable_env_vars",
     "state_path",
     "strategy_for",
     "update",

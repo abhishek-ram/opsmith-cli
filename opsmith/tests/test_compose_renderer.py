@@ -30,6 +30,7 @@ from opsmith.deployment_strategies.monolithic.compose import (
     compose_drops,
     env_file_text,
     required_answers,
+    services_reading,
 )
 from opsmith.types import (
     DependencyTypeEnum,
@@ -816,3 +817,64 @@ def test_a_deployed_file_that_cannot_be_read_is_reported_rather_than_passed():
     drops = compose_drops("services: [unclosed", _compose(api={}), {}, [])
 
     assert list(drops) == ["docker-compose.yml"]
+
+
+# --- which services read a key ------------------------------------------------------------------
+
+
+def test_every_form_compose_interpolates_counts_as_reading_the_key():
+    """
+    Compose substitutes ``$KEY``, ``${KEY}`` and ``${KEY}`` with a default, an error or a
+    replacement after it, including one nested inside another, wherever a value is written -
+    environment, command, labels - so each of them reads the key.
+    """
+    compose = _compose(
+        braced={"environment": {"STRIPE_KEY": "${STRIPE_KEY}"}},
+        bare={"command": ["run", "--key=$STRIPE_KEY"]},
+        defaulted={"environment": ["KEY=${STRIPE_KEY:-none}"]},
+        required={"labels": {"key": "${STRIPE_KEY?must be set}"}},
+        nested={"environment": {"KEY": "${OTHER:-${STRIPE_KEY}}"}},
+        unrelated={"environment": {"OTHER": "${OTHER}"}},
+    )
+
+    # The helper dumps with sorted keys, so the file lists the services alphabetically.
+    assert services_reading(compose, ["STRIPE_KEY"]) == [
+        "bare",
+        "braced",
+        "defaulted",
+        "nested",
+        "required",
+    ]
+
+
+def test_an_escaped_dollar_and_a_longer_name_read_nothing():
+    """
+    ``$$KEY`` is the literal text ``$KEY``, which Compose passes to the container untouched, and
+    ``$KEY_ID`` names another variable entirely.
+    """
+    compose = _compose(
+        escaped={"command": "echo $$STRIPE_KEY"},
+        longer={"environment": {"ID": "${STRIPE_KEY_ID}", "ALSO": "$STRIPE_KEY_ID"}},
+    )
+
+    assert services_reading(compose, ["STRIPE_KEY"]) == []
+
+
+def test_a_service_loading_the_env_file_reads_every_key():
+    """
+    A compose file the model wrote may load the whole env file into a service, so that service
+    reads whichever key changed. Another env file is not the one being changed.
+    """
+    compose = _compose(
+        whole={"env_file": ".env"},
+        listed={"env_file": ["./.env"]},
+        long_form={"env_file": [{"path": ".env", "required": False}]},
+        elsewhere={"env_file": "config/app.env"},
+    )
+
+    assert services_reading(compose, ["ANYTHING"]) == ["listed", "long_form", "whole"]
+
+
+def test_a_file_that_cannot_be_read_names_no_service():
+    """Nothing in it can be shown to read the key."""
+    assert services_reading("services: [unclosed", ["STRIPE_KEY"]) == []

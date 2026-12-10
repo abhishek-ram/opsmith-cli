@@ -36,6 +36,7 @@ from opsmith.core.results import (
     DestroyResult,
     EnvCreateResult,
     EnvStatusResult,
+    EnvVarsResult,
     ReleaseResult,
     RunResult,
     UpdateResult,
@@ -741,3 +742,38 @@ class BaseDeploymentStrategy(abc.ABC):
         :return: What the last deploy or update left behind.
         """
         raise NotImplementedError
+
+    def set_env_vars(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        values: Dict[str, str],
+    ) -> EnvVarsResult:
+        """
+        Changes env values a deployed environment already holds, and nothing else.
+
+        ``release`` and ``update`` ask only for a value that is empty or new, so a value that is
+        set is changed on purpose, through this. It builds nothing and renders nothing: what the
+        environment runs stays as it is, and only what reads a changed value is restarted to
+        read it. A result names the keys it changed, never their values.
+
+        It is not part of the contract every strategy has to meet, so it is concrete here and
+        refuses: a strategy written before it existed keeps working, and says plainly that it
+        cannot do this rather than doing something else.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment whose values change.
+        :param values: The values given on purpose, by key: only env vars the configuration
+            declares with no ``value``. Empty means none was given, and the strategy asks for each
+            one again, offering the current value.
+        :return: The keys whose value changed and what was restarted to read them.
+        :raises InvalidArgument: This strategy cannot change values on their own.
+        """
+        raise InvalidArgument(
+            f"The {self.name()} strategy cannot change env values without a deploy.",
+            hint=(
+                f"Give the value to 'opsmith release --env {environment.name} --env-var"
+                " KEY=VALUE' instead, which deploys the current code along with it."
+            ),
+            details={"strategy": self.name(), "environment": environment.name},
+        )

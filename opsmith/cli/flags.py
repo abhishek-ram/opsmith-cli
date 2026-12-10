@@ -18,7 +18,7 @@ from typing import Dict, List, Optional
 from opsmith.cli.interaction import TerminalInteraction
 from opsmith.cli.output import BaseRenderer
 from opsmith.cli.state import CliState
-from opsmith.core.answers import AnswerSources, AnswerStore
+from opsmith.core.answers import ENV_VAR_PREFIX, AnswerSources, AnswerStore
 from opsmith.core.errors import InvalidArgument
 from opsmith.core.interaction import HeadlessInteraction, Interaction
 
@@ -229,3 +229,21 @@ def supply(state: CliState, *, accept_reviews: bool = False, **flags) -> None:
         wait_timeout=state.wait_timeout,
         resume=state.resume,
     )
+
+
+def given_env_var_keys(state: CliState) -> List[str]:
+    """
+    Lists the env var keys given on the command line, whichever way they were written.
+
+    That is ``--env-var KEY=VALUE`` and ``--answer envvar.KEY=VALUE`` alike, once :func:`supply`
+    has folded the flags in. A file or the environment can carry ``envvar.*`` answers too, but
+    those are not given to one command: ``env vars`` checks only what it was told directly.
+
+    :param state: The run's state, holding the sources it was told.
+    :return: The keys, without the ``envvar.`` prefix, in the order they were given.
+    """
+    if state.sources is None:
+        return []
+    return [
+        key[len(ENV_VAR_PREFIX) :] for key in state.sources.inline if key.startswith(ENV_VAR_PREFIX)
+    ]

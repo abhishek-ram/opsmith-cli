@@ -536,8 +536,9 @@ def test_release_reuses_the_machine_and_redeploys(
     strategy, deployment_config, environment, provisioners
 ):
     """
-    A release rebuilds the image against the existing registry and machine, fetches what is on
-    the server and redeploys it. It must never create infrastructure.
+    A release rebuilds the image against the existing registry and machine, fetches the env file
+    off the server and redeploys the stack. It must never create infrastructure, and it fetches
+    no compose file while the working directory holds one: that copy is what it deploys.
     """
     strategy.deploy(deployment_config, environment)
     provisioners.calls.clear()
@@ -557,10 +558,7 @@ def test_release_reuses_the_machine_and_redeploys(
     ]
 
     fetch = provisioners.find("run_playbook", "fetch_remote_files")
-    assert fetch["extra_vars"]["remote_files"] == [
-        "/home/ubuntu/app/.env",
-        "/home/ubuntu/app/docker-compose.yml",
-    ]
+    assert fetch["extra_vars"]["remote_files"] == ["/home/ubuntu/app/.env"]
 
 
 def test_release_and_update_build_for_the_machine_the_environment_has(
@@ -1891,3 +1889,370 @@ def test_declaring_a_listed_key_keeps_it_and_its_value(
     assert result.applied is True
     assert interact.asked == []
     assert _deployed_env(remote_machine)["LEGACY_FLAG"] == "on"
+
+
+# --- release: the working directory's compose file, and only empty values asked ---------------
+
+#: Where the deploy playbook puts the two files on the fixture's machine.
+MACHINE_COMPOSE = "/home/ubuntu/app/docker-compose.yml"
+MACHINE_ENV = "/home/ubuntu/app/.env"
+
+
+def _working_compose(ctx: OpsmithContext) -> Path:
+    """
+    :param ctx: The context the strategy runs in.
+    :return: The compose file in the environment's working directory, which a release deploys.
+    """
+    return (
+        ctx.deployments_path
+        / "environments"
+        / "prod"
+        / "docker_compose_deploy"
+        / "docker-compose.yml"
+    )
+
+
+def _notice_details(interact: FakeInteraction, key: str) -> list:
+    """
+    :param interact: The fake interaction a run notified through.
+    :param key: A key the notices being looked for carry in their details.
+    :return: The details of every notice carrying it, in the order they were given.
+    """
+    return [
+        notice.details
+        for notice in interact.notices
+        if isinstance(notice.details, dict) and key in notice.details
+    ]
+
+
+def test_release_deploys_the_working_directorys_compose_file_byte_for_byte(
+    strategy, deployment_config, environment, provisioners, remote_machine, ctx
+):
+    """
+    A release renders nothing: it deploys the compose file in the working directory exactly as
+    it is, and fetches only the env file. The two copies differ only when another checkout
+    deployed since, which is the case set up here, so the file that reaches the machine shows
+    which one was deployed. The renderer fails if it is called at all.
+    """
+    strategy.deploy(deployment_config, environment)
+    working = _working_compose(ctx)
+    local = working.read_text(encoding="utf-8") + "# deployed from this checkout\n"
+    working.write_text(local, encoding="utf-8")
+    remote_machine.files[MACHINE_COMPOSE] = "services: {}\n"
+    env_before = remote_machine.files[MACHINE_ENV]
+    provisioners.calls.clear()
+
+    with patch.object(ComposeRenderer, "render", side_effect=AssertionError("release rendered")):
+        result = strategy.release(deployment_config, environment)
+
+    assert result.validated is True
+    assert remote_machine.last_deploy["compose"] == local
+    assert remote_machine.files[MACHINE_COMPOSE] == local
+    assert remote_machine.last_deploy["env_file"] == env_before
+    assert remote_machine.last_deploy["pull"] == "always"
+    assert remote_machine.last_deploy["recreate"] == "always"
+    fetch = provisioners.find("run_playbook", "fetch_remote_files")
+    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV]
+
+
+def test_a_release_from_a_fresh_clone_fetches_the_machines_compose_file(
+    strategy, deployment_config, environment, provisioners, remote_machine, ctx
+):
+    """
+    A checkout with no compose file of its own - a fresh clone - fetches the machine's with the
+    env file, writes it to the working directory, and deploys it unchanged.
+    """
+    strategy.deploy(deployment_config, environment)
+    on_the_machine = remote_machine.files[MACHINE_COMPOSE]
+    working = _working_compose(ctx)
+    working.unlink()
+    provisioners.calls.clear()
+
+    strategy.release(deployment_config, environment)
+
+    fetch = provisioners.find("run_playbook", "fetch_remote_files")
+    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV, MACHINE_COMPOSE]
+    assert working.read_text(encoding="utf-8") == on_the_machine
+    assert remote_machine.last_deploy["compose"] == on_the_machine
+
+
+def test_a_release_asks_only_for_a_value_left_empty(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    Of the env vars with no value, a release asks only for one the machine holds empty, such as
+    a third-party key left blank when the environment was created. A value that is set is kept
+    without a question: scripting a different one for it would show if it were asked.
+    """
+    deployment_config.services[0].env_vars.append(EnvVarConfig(key="STRIPE_KEY", is_secret=True))
+    interact.answers["envvar.STRIPE_KEY"] = ""
+    strategy.deploy(deployment_config, environment)
+    assert _deployed_env(remote_machine)["STRIPE_KEY"] == ""
+
+    interact.asked.clear()
+    interact.answers["envvar.STRIPE_KEY"] = "sk_live_issued"
+    interact.answers["envvar.DATABASE_URL"] = "postgres://never/asked"
+    strategy.release(deployment_config, environment)
+
+    assert _asked_keys(interact) == ["envvar.STRIPE_KEY"]
+    deployed = _deployed_env(remote_machine)
+    assert deployed["STRIPE_KEY"] == "sk_live_issued"
+    assert deployed["DATABASE_URL"] == "postgres://localhost/app"
+
+
+def test_a_release_applies_a_value_given_on_purpose_at_a_terminal(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """--env-var is still applied by a release, without a question, so the flag is never ignored."""
+    strategy.deploy(deployment_config, environment)
+    interact.asked.clear()
+    interact.supplied_answers["envvar.DATABASE_URL"] = "postgres://replaced/db"
+
+    strategy.release(deployment_config, environment)
+
+    assert "envvar.DATABASE_URL" not in _asked_keys(interact)
+    assert _deployed_env(remote_machine)["DATABASE_URL"] == "postgres://replaced/db"
+
+
+def test_a_release_applies_a_value_given_on_purpose_headless(
+    headless_ctx, deployment_config, environment, remote_machine
+):
+    """The same with nobody at the keyboard: the supplied value replaces the machine's."""
+    told = dict(
+        inline={"env.instance_type": "t4g.medium"},
+        env_file={"envvar.DATABASE_URL": "postgres://first/db"},
+    )
+    _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
+
+    context = headless_ctx(inline={"envvar.DATABASE_URL": "postgres://second/db"})
+    _headless_strategy(context).release(deployment_config, environment)
+
+    assert _deployed_env(remote_machine)["DATABASE_URL"] == "postgres://second/db"
+
+
+def test_a_release_after_a_configuration_change_points_at_update(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    A release deploys the stack the last update rendered, so a changed configuration does not
+    reach the machine through it. It says so, naming what changed and pointing at update, and
+    what it deploys still lacks the change. With nothing changed, it says nothing.
+    """
+    strategy.deploy(deployment_config, environment)
+    interact.notices.clear()
+    interact.next_steps.clear()
+
+    strategy.release(deployment_config, environment)
+    assert _notice_details(interact, "changes") == []
+
+    deployment_config.services[0].command = ["gunicorn", "app:app"]
+    strategy.release(deployment_config, environment)
+
+    changed = _notice_details(interact, "changes")
+    assert len(changed) == 1
+    assert changed[0]["changes"]["services_modified"] == [SERVICE_SLUG]
+    assert changed[0]["changes"]["fields_modified"] == [f"services.{SERVICE_SLUG}.command"]
+    assert interact.next_steps == [
+        "Run 'opsmith update --env prod' to deploy the configuration as it now stands."
+    ]
+    assert "gunicorn" not in remote_machine.last_deploy["compose"]
+
+
+def test_an_update_with_nothing_to_change_says_a_given_value_was_not_applied(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    An update that finds no configuration change deploys nothing, so a value given with
+    --env-var goes nowhere. It says which keys it did not apply, never their values, and points
+    at env vars, which is how a value that is set is changed.
+    """
+    strategy.deploy(deployment_config, environment)
+    deploys = len(remote_machine.deploys)
+    interact.supplied_answers["envvar.DATABASE_URL"] = "postgres://replaced/db"
+
+    result = strategy.update(deployment_config, environment)
+
+    assert result.applied is False
+    assert len(remote_machine.deploys) == deploys
+    assert _notice_details(interact, "keys") == [
+        {
+            "keys": ["DATABASE_URL"],
+            "next_steps": [
+                "Run 'opsmith env vars --env prod --env-var KEY=VALUE' to change a value that"
+                " is set."
+            ],
+        }
+    ]
+    assert not any("postgres://replaced/db" in notice.message for notice in interact.notices)
+
+
+# --- env vars: changing a value that is set, and nothing else --------------------------------
+
+
+def _with_a_third_party_key(deployment_config: DeploymentConfig, interact: FakeInteraction):
+    """
+    Declares a secret key someone else issues, answered when the environment is created, so a
+    test has two values to change and can show that only one of them was.
+
+    :param deployment_config: The configuration from the fixture.
+    :param interact: The fake interaction the deploy asks through.
+    """
+    deployment_config.services[0].env_vars.append(EnvVarConfig(key="STRIPE_KEY", is_secret=True))
+    interact.answers["envvar.STRIPE_KEY"] = "sk_test_old"
+
+
+def test_env_vars_changes_only_the_given_key_and_recreates_only_what_reads_it(
+    strategy, deployment_config, environment, interact, provisioners, remote_machine
+):
+    """
+    Phase 2 acceptance criterion 17: the given key changes in the machine's env file and nothing
+    else does. Nothing is built or rendered - the provisioners run the fetch and the deploy and
+    nothing more, and the renderer fails if it is called - and the deploy keeps the machine's
+    compose file, pulls nothing and recreates only what changed. The result names the key and
+    the service that reads it, and never the value.
+    """
+    _with_a_third_party_key(deployment_config, interact)
+    strategy.deploy(deployment_config, environment)
+    env_before = _deployed_env(remote_machine)
+    compose_before = remote_machine.files[MACHINE_COMPOSE]
+    provisioners.calls.clear()
+
+    with patch.object(ComposeRenderer, "render", side_effect=AssertionError("env vars rendered")):
+        result = strategy.set_env_vars(
+            deployment_config, environment, {"STRIPE_KEY": "sk_live_new"}
+        )
+
+    assert provisioners.actions() == [
+        "ansible:copy_template:fetch_remote_files",
+        "ansible:run_playbook:fetch_remote_files",
+        "ansible:copy_template:docker_compose_deploy",
+        "ansible:run_playbook:docker_compose_deploy",
+    ]
+    fetch = provisioners.find("run_playbook", "fetch_remote_files")
+    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV, MACHINE_COMPOSE]
+    deploy = provisioners.find("run_playbook", "docker_compose_deploy")
+    assert "src_docker_compose" not in deploy["extra_vars"]
+    assert "traefik_yml_content" not in deploy["extra_vars"]
+    assert remote_machine.last_deploy["pull"] == "never"
+    assert remote_machine.last_deploy["recreate"] == "auto"
+    assert remote_machine.files[MACHINE_COMPOSE] == compose_before
+
+    assert _deployed_env(remote_machine) == {**env_before, "STRIPE_KEY": "sk_live_new"}
+    assert result.keys_changed == ["STRIPE_KEY"]
+    assert result.services_recreated == [SERVICE_SLUG]
+    assert "sk_live_new" not in result.model_dump_json()
+
+
+def test_env_vars_leaves_the_working_directory_and_the_state_alone(
+    strategy, deployment_config, environment, ctx
+):
+    """
+    Nothing env vars does is recorded locally: the working directory's compose file and the
+    state file are exactly as the deploy left them.
+    """
+    strategy.deploy(deployment_config, environment)
+    working = _working_compose(ctx)
+    state_file = ctx.deployments_path / "environments" / "prod" / "state.yml"
+    compose_before = working.read_text(encoding="utf-8")
+    state_before = state_file.read_text(encoding="utf-8")
+
+    strategy.set_env_vars(deployment_config, environment, {"DATABASE_URL": "postgres://new/db"})
+
+    assert working.read_text(encoding="utf-8") == compose_before
+    assert state_file.read_text(encoding="utf-8") == state_before
+
+
+def test_env_vars_at_a_terminal_asks_each_value_again_offering_the_current_one(
+    strategy, deployment_config, environment, interact, remote_machine
+):
+    """
+    Given no value, env vars asks for each env var with no value that the machine holds, with
+    what it holds as the default. Only the one answered differently changes.
+    """
+    _with_a_third_party_key(deployment_config, interact)
+    strategy.deploy(deployment_config, environment)
+    interact.asked.clear()
+    interact.answers = {"envvar.STRIPE_KEY": "sk_live_new"}
+
+    result = strategy.set_env_vars(deployment_config, environment, {})
+
+    assert [(entry["key"], entry["default"]) for entry in interact.asked] == [
+        ("envvar.DATABASE_URL", "postgres://localhost/app"),
+        ("envvar.STRIPE_KEY", "sk_test_old"),
+    ]
+    assert result.keys_changed == ["STRIPE_KEY"]
+    assert _deployed_env(remote_machine)["STRIPE_KEY"] == "sk_live_new"
+
+
+def test_env_vars_with_nobody_to_ask_and_nothing_given_changes_nothing(
+    headless_ctx, deployment_config, environment, remote_machine
+):
+    """
+    With nobody at the keyboard only a value given on purpose changes anything. Each question
+    resolves to what the machine holds, so nothing stops for an answer, nothing is deployed, and
+    the result says how a value would be given.
+    """
+    told = dict(
+        inline={"env.instance_type": "t4g.medium"},
+        env_file={"envvar.DATABASE_URL": "postgres://first/db"},
+    )
+    _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
+    deploys = len(remote_machine.deploys)
+
+    context = headless_ctx()
+    result = _headless_strategy(context).set_env_vars(deployment_config, environment, {})
+
+    assert result.keys_changed == []
+    assert result.services_recreated == []
+    assert len(remote_machine.deploys) == deploys
+    assert context.interact.next_steps == [
+        "Run 'opsmith env vars --env prod --env-var KEY=VALUE' to change a value."
+    ]
+
+
+def test_env_vars_given_the_value_already_set_deploys_nothing(
+    strategy, deployment_config, environment, remote_machine
+):
+    """A value given that is the one the machine holds changes nothing, so nothing is deployed."""
+    strategy.deploy(deployment_config, environment)
+    deploys = len(remote_machine.deploys)
+
+    result = strategy.set_env_vars(
+        deployment_config, environment, {"DATABASE_URL": "postgres://localhost/app"}
+    )
+
+    assert result.keys_changed == []
+    assert len(remote_machine.deploys) == deploys
+
+
+def test_env_vars_with_a_value_that_breaks_a_service_fails_with_the_reason(
+    strategy, deployment_config, environment, agent, remote_machine
+):
+    """
+    What comes up is judged as after any deploy, so a value that breaks a service fails the
+    command with DEPLOY_UNHEALTHY and the model's reason - and the value is on the machine, to be
+    changed again.
+    """
+    strategy.deploy(deployment_config, environment)
+    _judge(
+        agent,
+        [DockerComposeLogValidation(is_successful=False, reason="api cannot reach its database")],
+    )
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.set_env_vars(
+            deployment_config, environment, {"DATABASE_URL": "postgres://wrong/db"}
+        )
+
+    assert raised.value.details["reason"] == "api cannot reach its database"
+    assert _deployed_env(remote_machine)["DATABASE_URL"] == "postgres://wrong/db"
+
+
+def test_env_vars_on_an_environment_never_deployed_says_so(
+    strategy, deployment_config, environment, provisioners
+):
+    """There is no machine to change values on, so it stops before reaching for one."""
+    with pytest.raises(UnknownEnvironment):
+        strategy.set_env_vars(deployment_config, environment, {"DATABASE_URL": "postgres://x/db"})
+
+    assert provisioners.actions() == []

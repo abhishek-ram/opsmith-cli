@@ -80,8 +80,14 @@ working tree as it stands.
 Then, as the work continues:
 
 - `opsmith --output json update --env dev` — reconcile a deployed environment with a changed
-  configuration, after editing `deployments.yml`. It asks only for env values that are new or
-  empty; one that is set is kept, and changed with `--env-var KEY=VALUE`.
+  configuration, after editing `deployments.yml`. It is the only command that deploys a
+  configuration change: `release` renders nothing, deploying new images into the stack the last
+  `update` rendered, and says so in `result.notices` when the configuration has changed since.
+  Both ask only for env values that are new or empty; one that is set is kept.
+- `opsmith --output json env vars --env dev --env-var STRIPE_KEY=sk_live_new` — change an env
+  value that is already set, without building or releasing anything. Only an env var a service
+  declares with no `value` can be changed; `result.services_recreated` names what was restarted
+  to read it.
 - `opsmith --output json run --env dev --service api -- python manage.py migrate` — run a one-off
   command on a deployed service. Read [the exception](#the-one-exception-opsmith-run) first.
 
@@ -343,6 +349,7 @@ Do not reach for these; they do not exist yet, and a command that does not exist
 - [references/references.md](references/references.md) — what an env value can refer to, when a
   secret gets `secret()`, and what validation refuses.
 - [references/workflows.md](references/workflows.md) — worked examples: a new project, a release,
-  a configuration change, the first update after upgrading, a failure.
+  a configuration change, changing a value that is set, the first update after upgrading, a
+  failure.
 - [references/ownership.md](references/ownership.md) — what is yours, what is Opsmith's, and what
   never enters the repository.

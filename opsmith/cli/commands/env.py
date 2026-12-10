@@ -1,10 +1,12 @@
-"""`opsmith env list|plan|create|status`: the environments a repository declares.
+"""`opsmith env list|plan|create|status|vars`: the environments a repository declares.
 
 ``list``, ``plan`` and ``status`` read the repository and nothing else - no terraform, no docker -
 so they declare no external tools and answer on a machine that has none installed. ``plan`` will
 *read* from a cloud where it can, to list the regions an account actually has, but it is written
 so that failing to do so costs it nothing but the listing. ``create`` is the headless way to make
-an environment, which the interactive menu cannot be.
+an environment, which the interactive menu cannot be. ``vars`` changes the values a deployed
+environment holds; it reaches the machine, but builds nothing, so it needs neither docker nor
+terraform either.
 """
 
 from pathlib import Path
@@ -23,6 +25,7 @@ from opsmith.core.results import (
     EnvListResult,
     EnvPlanResult,
     EnvStatusResult,
+    EnvVarsResult,
     PlannedQuestion,
     Resource,
 )
@@ -343,3 +346,23 @@ def create(
 
     deployment_config = operations.load_config(state.context)
     return operations.create_environment(state.context, deployment_config, deploy=not no_deploy)
+
+
+def env_vars(
+    ctx: typer.Context,
+    env: str = typer.Option(..., "--env", help="The environment whose values change."),
+    env_var: Optional[List[str]] = typer.Option(
+        None,
+        "--env-var",
+        help="A runtime value to set, as KEY=VALUE. Repeatable. Without any, each is asked again.",
+        metavar="KEY=VALUE",
+    ),
+) -> EnvVarsResult:
+    """Change env values an environment already holds, without building or rendering."""
+    state: CliState = ctx.obj
+    flags.supply(state, env_vars=env_var)
+
+    deployment_config = operations.load_config(state.context)
+    return operations.set_env_vars(
+        state.context, deployment_config, env, given=flags.given_env_var_keys(state)
+    )

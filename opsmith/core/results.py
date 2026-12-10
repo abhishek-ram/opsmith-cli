@@ -384,6 +384,26 @@ class UpdateResult(OperationResult):
     )
 
 
+class EnvVarsResult(OperationResult):
+    """What ``opsmith env vars`` changed. It names keys and services, never a value."""
+
+    environment: str = Field(..., description="The environment whose values were changed.")
+    keys_changed: List[str] = Field(
+        default_factory=list,
+        description=(
+            "The env vars whose value changed, by key. Empty when every value given was the one"
+            " the environment already held, in which case nothing was deployed."
+        ),
+    )
+    services_recreated: List[str] = Field(
+        default_factory=list,
+        description=(
+            "The services that read a changed key, which were recreated to read its new value."
+            " Every other service kept running as it was."
+        ),
+    )
+
+
 class RunResult(OperationResult):
     """What a command run on a deployed service did.
 
@@ -529,6 +549,7 @@ __all__ = [
     "EnvListResult",
     "EnvPlanResult",
     "EnvStatusResult",
+    "EnvVarsResult",
     "EnvironmentSummary",
     "InitResult",
     "Notice",

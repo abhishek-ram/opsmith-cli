@@ -118,7 +118,7 @@ Deploy the application to a specified environment.
 
 **Needs:** `docker`, `terraform`.
 
-**Result:** one of: [`EnvCreateResult`](#envcreateresult), [`ReleaseResult`](#releaseresult), [`UpdateResult`](#updateresult), [`RunResult`](#runresult), [`DestroyResult`](#destroyresult).
+**Result:** one of: [`EnvCreateResult`](#envcreateresult), [`ReleaseResult`](#releaseresult), [`UpdateResult`](#updateresult), [`EnvVarsResult`](#envvarsresult), [`RunResult`](#runresult), [`DestroyResult`](#destroyresult).
 
 **This command exits with the status of the command it ran**, after writing a successful envelope. Read `ok` in the envelope before reading the exit code.
 
@@ -212,6 +212,19 @@ Report what an environment is running, without contacting the cloud.
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `--env` | str | required | The environment to report on. |
+
+### opsmith env vars
+
+Change env values an environment already holds, without building or rendering.
+
+**Needs:** nothing - it runs on a machine with neither docker nor terraform installed.
+
+**Result:** [`EnvVarsResult`](#envvarsresult).
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `--env` | str | required | The environment whose values change. |
+| `--env-var` | str, repeatable | — | A runtime value to set, as KEY=VALUE. Repeatable. Without any, each is asked again. |
 
 ### opsmith init
 
@@ -485,6 +498,18 @@ What `opsmith env status` reads out of the environment's state file.
 | `registry_url` | string | null | no | `None` | The container registry that holds the images. It is among the resources too; it is named here because pushing an image is the first thing a driver does next. |
 | `services` | DeployedService[] | no |  | The services the last deploy or update put on it. |
 | `urls` | object | no |  | The url each routed service is reachable at, by slug. |
+
+## EnvVarsResult
+
+What `opsmith env vars` changed. It names keys and services, never a value.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `notices` | Notice[] | no |  | What the run told the user while it worked. |
+| `next_steps` | string[] | no |  | What the user or the driver should do next. |
+| `environment` | string | yes |  | The environment whose values were changed. |
+| `keys_changed` | string[] | no |  | The env vars whose value changed, by key. Empty when every value given was the one the environment already held, in which case nothing was deployed. |
+| `services_recreated` | string[] | no |  | The services that read a changed key, which were recreated to read its new value. Every other service kept running as it was. |
 
 ## InitResult
 

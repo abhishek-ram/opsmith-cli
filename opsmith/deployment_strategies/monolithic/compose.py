@@ -22,6 +22,8 @@ reattaches the same data with the same passwords.
 """
 
 import copy
+import posixpath
+import re
 import shlex
 from enum import Enum
 from pathlib import Path
@@ -71,6 +73,7 @@ __all__ = [
     "infra_snippet_variables",
     "required_answers",
     "route_name",
+    "services_reading",
 ]
 
 #: The version of what this module renders. It is recorded in an environment's state when the
@@ -915,3 +918,78 @@ def compose_drops(
         if service_drops:
             drops[str(name)] = service_drops
     return drops
+
+
+#: One ``$`` token of a compose file, as Compose reads it: ``$$``, which is a literal ``$`` and
+#: names nothing, or the start of ``${NAME...}`` or ``$NAME``. Matched left to right, so ``$$``
+#: is consumed before the name after it can be taken for a reference.
+_INTERPOLATION = re.compile(r"\$(?:(\$)|\{([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))")
+
+#: Where the env file sits beside the compose file on the machine, as ``env_file`` names it.
+_ENV_FILE = ".env"
+
+
+def _interpolated_names(value: Any) -> Set[str]:
+    """
+    Lists every variable a piece of a compose file interpolates.
+
+    Every form Compose substitutes is a reference - ``$KEY``, ``${KEY}``, and ``${KEY}`` with a
+    default, an error or a replacement after it, including one nested inside another - while
+    ``$$KEY`` is the literal text ``$KEY`` and names nothing.
+
+    :param value: Any part of a compose file: a mapping, a list, a string or another scalar.
+    :return: The names it references.
+    """
+    if isinstance(value, dict):
+        names: Set[str] = set()
+        for item in value.values():
+            names |= _interpolated_names(item)
+        return names
+    if isinstance(value, list):
+        names = set()
+        for item in value:
+            names |= _interpolated_names(item)
+        return names
+    if not isinstance(value, str):
+        return set()
+
+    names = set()
+    for match in _INTERPOLATION.finditer(value):
+        escaped, braced, bare = match.groups()
+        if escaped is None:
+            names.add(braced or bare)
+    return names
+
+
+def services_reading(compose_yaml: str, keys: Iterable[str]) -> List[str]:
+    """
+    Lists the compose services that read any of some env file keys.
+
+    A service reads a key when its definition interpolates it - which is how every rendered
+    service reads its values - or when it loads the whole env file with ``env_file``, as a
+    compose file the model wrote may do. These are the services whose resolved configuration
+    changes when the key's value does, so they are the ones Compose recreates when told to
+    recreate only what changed.
+
+    :param compose_yaml: The compose file, as the machine has it.
+    :param keys: The env file keys whose values changed.
+    :return: Each service that reads one, in the order the file lists them. Empty for a file that
+        cannot be read, which names no service it can be shown to have.
+    """
+    wanted = set(keys)
+    try:
+        document = yaml.safe_load(compose_yaml) or {}
+    except yaml.YAMLError:
+        return []
+    if not isinstance(document, dict):
+        return []
+
+    reading = []
+    for name, entry in (document.get("services") or {}).items():
+        entry = entry or {}
+        loads_env_file = any(
+            posixpath.normpath(path) == _ENV_FILE for path in _env_file_entries(entry)
+        )
+        if loads_env_file or wanted & _interpolated_names(entry):
+            reading.append(str(name))
+    return reading

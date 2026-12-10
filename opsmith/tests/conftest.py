@@ -581,8 +581,13 @@ class FakeMachine:
         :return: The playbook's outputs: the containers' logs, base64 encoded.
         """
         app_dir = str(Path(extra_vars["dest_docker_compose"]).parent)
-        compose = Path(extra_vars["src_docker_compose"]).read_text(encoding="utf-8")
-        self.files[extra_vars["dest_docker_compose"]] = compose
+
+        # The playbook copies the compose file only when it is given one; otherwise the machine
+        # keeps its own, which is how `env vars` leaves it alone.
+        if "src_docker_compose" in extra_vars:
+            compose = Path(extra_vars["src_docker_compose"]).read_text(encoding="utf-8")
+            self.files[extra_vars["dest_docker_compose"]] = compose
+        compose = self.files[extra_vars["dest_docker_compose"]]
         self.files[extra_vars["dest_env_file"]] = extra_vars["env_file_content"]
         if "traefik_yml_content" in extra_vars:
             self.files[f"{app_dir}/traefik.yml"] = extra_vars["traefik_yml_content"]
@@ -599,6 +604,9 @@ class FakeMachine:
                 "env_file": extra_vars["env_file_content"],
                 "traefik": extra_vars.get("traefik_yml_content"),
                 "files": mounted,
+                # What the playbook defaults them to when they are not given.
+                "pull": extra_vars.get("compose_pull", "always"),
+                "recreate": extra_vars.get("compose_recreate", "always"),
             }
         )
         return {"docker_logs": base64.b64encode(self.logs.encode("utf-8")).decode("ascii")}

@@ -2,7 +2,8 @@
   hosts: all
   become: true
   vars:
-    # src_docker_compose: path on local machine
+    # src_docker_compose: path on local machine; when not given, the machine's compose file is
+    #   left as it is, which is how `opsmith env vars` changes the .env and nothing else
     # dest_docker_compose: path on remote machine
     # env_file_content: content of .env file
     # dest_env_file: path for .env file on remote machine
@@ -11,6 +12,11 @@
     # traefik_yml_content: the proxy's config; left as it is on the machine when not given
     # compose_files: the files services mount, each with src (local), dest (under the compose
     #   file's directory) and mode; none when not given
+    # compose_pull: when Compose pulls images, as docker_compose_v2's `pull`; always by default,
+    #   never when only the .env changed, so the images the stack runs are the ones it keeps
+    # compose_recreate: which containers Compose recreates, as docker_compose_v2's `recreate`;
+    #   always by default, auto when only the .env changed, so only a container whose resolved
+    #   configuration changed is recreated
     # How many earlier versions of each deployed file are kept on the machine. A failing deploy
     # can be edited and deployed again in the same run, each attempt backing up the file before
     # it, so ten still holds the last working file after several failed attempts.
@@ -34,6 +40,7 @@
         group: "{{ ansible_user }}"
         mode: "0644"
         backup: yes
+      when: src_docker_compose is defined
 
     - name: Copy .env file to remote
       ansible.builtin.copy:
@@ -128,17 +135,20 @@
       changed_when: false
       become_user: "{{ ansible_user }}"
 
+    # Skipped when nothing is pulled: no image is left over, and an image a service has no
+    # container for would be pruned and then never pulled back.
     - name: Cleanup unused Docker images
       ansible.builtin.command: docker image prune -af
       become_user: "{{ ansible_user }}"
       changed_when: true
+      when: compose_pull | default('always') != 'never'
 
     - name: Run docker-compose up
       community.docker.docker_compose_v2:
         project_src: "{{ dest_docker_compose | dirname }}"
         state: present
-        pull: always
-        recreate: always
+        pull: "{{ compose_pull | default('always') }}"
+        recreate: "{{ compose_recreate | default('always') }}"
         remove_orphans: yes
       become_user: "{{ ansible_user }}"
 

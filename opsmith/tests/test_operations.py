@@ -897,6 +897,31 @@ def test_the_menu_and_the_subcommand_reach_the_same_function(
     assert calls[0] == calls[1]
 
 
+def test_the_menu_and_env_vars_reach_the_same_function(cli, runner: CliRunner):
+    """
+    The menu's env vars action and the subcommand arrive at one function for one environment.
+    The subcommand also hands over the keys given on its command line, which the menu cannot
+    take, so with none given the two calls are the same.
+    """
+    calls = []
+
+    def record(context, config, name, given=()):
+        """Stands in for the operation, keeping what it was handed."""
+        calls.append((name, list(given)))
+        return None
+
+    with patch.object(operations, "set_env_vars", side_effect=record):
+        menu = runner.invoke(
+            cli,
+            _base_args("--answer", "env.name=prod", "--answer", "env.action=env vars", "deploy"),
+        )
+        direct = runner.invoke(cli, _base_args("env", "vars", "--env", "prod"))
+
+    assert menu.exit_code == 0, menu.output
+    assert direct.exit_code == 0, direct.output
+    assert calls == [("prod", []), ("prod", [])]
+
+
 def test_run_exits_with_the_code_the_command_exited_with(cli, runner: CliRunner):
     """
     Acceptance criterion 6: opsmith run returns the remote command's exit code as its own, so a
@@ -1184,7 +1209,9 @@ def test_the_menu_only_ever_calls_operations():
         call
         for call in reached
         if call.split(".")[0] in {"strategy", "provisioners", "provisioner_factory"}
-        or call.endswith((".deploy", ".release", ".update", ".run", ".destroy", ".status"))
+        or call.endswith(
+            (".deploy", ".release", ".update", ".run", ".destroy", ".status", ".set_env_vars")
+        )
         and not call.startswith("operations.")
     )
     assert not forbidden, f"the deploy menu must go through operations, not {forbidden}"
@@ -1195,6 +1222,7 @@ def test_the_menu_only_ever_calls_operations():
         "operations.create_environment",
         "operations.release",
         "operations.update",
+        "operations.set_env_vars",
         "operations.run_command",
         "operations.destroy_environment",
     }

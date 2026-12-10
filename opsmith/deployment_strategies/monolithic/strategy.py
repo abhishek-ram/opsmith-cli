@@ -17,6 +17,7 @@ from opsmith.core.answers import read_env_file
 from opsmith.core.errors import (
     AnsibleFailed,
     DeployUnhealthy,
+    InvalidArgument,
     InvalidConfig,
     LlmGaveUp,
     UnknownEnvironment,
@@ -39,6 +40,7 @@ from opsmith.core.results import (
     DnsRecord,
     EnvCreateResult,
     EnvStatusResult,
+    EnvVarsResult,
     ReleaseResult,
     Resource,
     ResourceKind,
@@ -56,6 +58,7 @@ from opsmith.deployment_strategies.monolithic.compose import (
     container_services,
     env_file_text,
     required_answers,
+    services_reading,
 )
 from opsmith.prompts import (
     DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE,
@@ -534,13 +537,15 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         Settles the values a release may change in the env file it redeploys.
 
         A release renders nothing, so only an env var the configuration gives no ``value`` is
-        offered, and only one the deployed file already carries: anything else is owned by the
-        configuration, and changes through ``update``. A value given on purpose is applied to any
-        such env var.
+        considered: anything else is owned by the configuration, and changes through ``update``.
+        Of those, one the deployed file holds is settled the way ``update`` settles it - kept when
+        it is set, asked for when it is empty - so a release asks only for what is still missing,
+        and a value that is set is changed with ``env vars``. A value given on purpose is applied
+        to any of them, even one the file does not hold yet, so the flag is never ignored.
 
         :param deployment_config: What the repository deploys.
         :param fetched_env: The env file on the machine, by key.
-        :return: The value of each env var offered, by key.
+        :return: The value of each env var settled, by key.
         """
         configured = deployment_config.get_env_var_configs()
         values: Dict[str, str] = {}
@@ -549,19 +554,18 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             if kind is not AnswerKind.ASKED:
                 continue
 
+            if key in fetched_env:
+                values[key] = self._env_value(key, configured[key], fetched_env[key])
+                continue
+
+            # Not in the deployed file, so nothing the machine runs reads it until the next
+            # update renders it in. Only a value given on purpose is written, and then for that
+            # update to find.
             answer_key = f"envvar.{key}"
-            env_var = configured[key]
             found, supplied = self.interact.supplied(answer_key)
             if found:
                 values[key] = "" if supplied is None else str(supplied)
-                self.answers.record(answer_key, values[key], secret=env_var.is_secret)
-            elif key in fetched_env:
-                values[key] = self.interact.ask(
-                    answer_key,
-                    f"Enter value for {key}",
-                    default=fetched_env[key] or env_var.default_value,
-                    secret=env_var.is_secret,
-                )
+                self.answers.record(answer_key, values[key], secret=configured[key].is_secret)
 
         return values
 
@@ -773,6 +777,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_file_content: str,
         traefik_yml_content: Optional[str] = None,
         compose_files: Optional[List[Dict[str, str]]] = None,
+        env_only: bool = False,
     ) -> str:
         """
         Deploys the working directory's compose file, with an env file, to the machine.
@@ -783,6 +788,10 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :param env_file_content: The env file's text.
         :param traefik_yml_content: The proxy's config. Left as it is on the machine when None.
         :param compose_files: The files the services mount. None when the machine's are kept.
+        :param env_only: Whether only the env file changes. The machine's compose file is then
+            kept as it is rather than replaced by the working directory's, nothing is pulled, and
+            Compose recreates only the containers whose resolved configuration changed - those
+            that read a changed value - instead of every one.
         :return: The containers' logs once the stack is up.
         :raises AnsibleFailed: The playbook failed.
         """
@@ -799,7 +808,6 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         extra_vars: Dict[str, Any] = {
             "app_name": deployment_config.app_name_slug,
             "environment_name": environment.name,
-            "src_docker_compose": str(docker_compose_path),
             "dest_docker_compose": f"/home/{ansible_user}/app/docker-compose.yml",
             "env_file_content": env_file_content,
             "dest_env_file": f"/home/{ansible_user}/app/.env",
@@ -808,6 +816,11 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             **virtual_machine.model_dump(mode="json"),
             **environment.cloud_provider_instance.provider_detail_dump,
         }
+        if env_only:
+            extra_vars["compose_pull"] = "never"
+            extra_vars["compose_recreate"] = "auto"
+        else:
+            extra_vars["src_docker_compose"] = str(docker_compose_path)
         if traefik_yml_content is not None:
             extra_vars["traefik_yml_content"] = traefik_yml_content
         if compose_files is not None:
@@ -827,6 +840,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_file_content: str,
         traefik_yml_content: Optional[str],
         compose_files: Optional[List[Dict[str, str]]],
+        env_only: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         """
         Deploys the stack and judges whether it came up.
@@ -844,6 +858,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 env_file_content,
                 traefik_yml_content,
                 compose_files,
+                env_only=env_only,
             )
         except AnsibleFailed as err:
             return False, f"{err.message}\n{err.details.get('output_tail', '')}".strip()
@@ -863,6 +878,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_file_content: str,
         traefik_yml_content: Optional[str] = None,
         compose_files: Optional[List[Dict[str, str]]] = None,
+        env_only: bool = False,
     ):
         """
         Deploys the working directory's compose file and stops the run if it does not come up.
@@ -878,6 +894,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :param env_file_content: The env file's text.
         :param traefik_yml_content: The proxy's config, or None to keep the machine's.
         :param compose_files: The files the services mount, or None to keep the machine's.
+        :param env_only: Whether only the env file changes, keeping the machine's compose file and
+            recreating only what reads a changed value. See :meth:`_deploy_docker_compose`.
         :raises DeployUnhealthy: The stack did not come up.
         """
         is_successful, reason = self._deploy_once(
@@ -887,6 +905,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             env_file_content,
             traefik_yml_content,
             compose_files,
+            env_only=env_only,
         )
         if is_successful:
             self.events.log(STEP_COMPOSE, "Docker compose deployment was successful.")
@@ -1007,6 +1026,43 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         )
 
         return has_changes, changes
+
+    def _notify_undeployed_changes(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        env_state: MonolithicDeploymentState,
+    ):
+        """
+        Says when the configuration has changed since the environment was last updated.
+
+        A release deploys new images into the stack the last ``update`` rendered, and renders
+        nothing itself, so a change to the configuration does not reach the environment through
+        it. Saying so, and pointing at ``update``, is what stops a release that succeeds from
+        being read as one that deployed the change.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being released to.
+        :param env_state: Its state, holding what was last deployed.
+        """
+        has_changes, changes = self._detect_configuration_changes(deployment_config, env_state)
+        if not has_changes:
+            return
+
+        changed = {kind: items for kind, items in changes.items() if items}
+        self.interact.notify(
+            (
+                f"The configuration has changed since '{environment.name}' was last updated. A"
+                " release deploys the stack that update rendered, so the change is not deployed."
+            ),
+            details={
+                "changes": changed,
+                "next_steps": [
+                    f"Run 'opsmith update --env {environment.name}' to deploy the configuration"
+                    " as it now stands."
+                ],
+            },
+        )
 
     @staticmethod
     def _get_frontend_services(deployment_config: DeploymentConfig) -> List[ServiceInfo]:
@@ -1526,7 +1582,14 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         environment: DeploymentEnvironment,
     ) -> ReleaseResult:
         """
-        Deploys the application.
+        Builds the current code and deploys it into the stack the environment already runs.
+
+        Nothing is rendered: the compose file deployed is the working directory's, byte for byte -
+        the one the last ``env create`` or ``update`` wrote - with the images just built. Every
+        value that varies is a reference to the env file, so nothing on the way changes it; only
+        a checkout with no copy, such as a fresh clone, fetches the machine's first. A change to
+        the configuration therefore reaches the environment through ``update`` alone, and a
+        release that finds one says so.
 
         :param deployment_config: What the repository deploys.
         :param environment: The environment being released to.
@@ -1535,6 +1598,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_state_path = self._get_env_state_path(environment.name)
         env_state = MonolithicDeploymentState.load(env_state_path)
         cloud_provider = environment.cloud_provider_instance
+
+        self._notify_undeployed_changes(deployment_config, environment, env_state)
 
         released: List[str] = []
         images: Dict[str, str] = {}
@@ -1595,25 +1660,42 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 )
 
                 ansible_user = env_state.virtual_machine.user
-                env_file_path = f"/home/{ansible_user}/app/.env"
-                docker_compose_file_path = f"/home/{ansible_user}/app/docker-compose.yml"
+                remote_files = [f"/home/{ansible_user}/app/.env"]
+
+                # The working directory's compose file is what is deployed. Only a checkout that
+                # has none - a fresh clone - fetches the machine's, which is the same file the last
+                # deploy from any checkout left there.
+                _, docker_compose_path = self._get_deploy_docker_compose_path(environment)
+                has_local_compose = docker_compose_path.exists()
+                if not has_local_compose:
+                    remote_files.append(f"/home/{ansible_user}/app/docker-compose.yml")
+
                 fetched_files = self._fetch_remote_deployment_files(
                     deployment_config,
                     environment,
                     env_state.virtual_machine,
-                    [env_file_path, docker_compose_file_path],
+                    remote_files,
                 )
                 existing_env_content = fetched_files[0]
-                existing_compose_content = fetched_files[1]
+                if not has_local_compose:
+                    docker_compose_path.write_text(fetched_files[1], encoding="utf-8")
+                    self.events.log(
+                        STEP_COMPOSE,
+                        (
+                            "No docker-compose.yml in the working directory, so the machine's was"
+                            f" fetched to {docker_compose_path}"
+                        ),
+                    )
 
                 # The machine is what the application is actually running with, so its environment
                 # file is the truth about these values from here on - not the local cache that
                 # carried them until it existed.
+                self._bind_answers(environment)
                 self.answers.adopt_env_file(existing_env_content)
 
-                # A release renders nothing: it redeploys the files the machine runs, changing
-                # only the values given on purpose. The file is rewritten only when one of those
-                # changed, so a release that changes nothing deploys it byte for byte.
+                # Only a value that is empty is asked for, and only a value given on purpose
+                # replaces one that is set. The file is rewritten only when a value changed, so a
+                # release that changes nothing deploys it byte for byte.
                 fetched_env = {
                     key: value
                     for key, value in read_env_file(existing_env_content).items()
@@ -1623,9 +1705,6 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 env_file_content = existing_env_content
                 if any(fetched_env.get(key) != value for key, value in values.items()):
                     env_file_content = env_file_text({**fetched_env, **values})
-
-                _, docker_compose_path = self._get_deploy_docker_compose_path(environment)
-                docker_compose_path.write_text(existing_compose_content, encoding="utf-8")
 
                 # The proxy's config and the mounted files are left as the machine has them: they
                 # are rendered, and a release renders nothing.
@@ -1651,6 +1730,115 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             validated=validated,
             validation_reason=validation_reason,
             urls=self._collect_urls(deployment_config, environment, env_state),
+        )
+
+    def set_env_vars(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        values: Dict[str, str],
+    ) -> EnvVarsResult:
+        """
+        Changes env values the machine's env file already holds, without a build or a render.
+
+        The env file is fetched off the machine with the compose file beside it, the values are
+        changed in it, and it is written back. The compose file is left exactly as the machine has
+        it - a repair included - and nothing is pulled, so Compose recreates only the services
+        whose resolved environment changed: those that read a changed key. What comes up is
+        judged like any deploy, so a value that breaks a service fails the command.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment whose values change.
+        :param values: The values given on purpose, by key. When empty, each env var with no
+            ``value`` that the machine's env file holds is asked for again, offering the current
+            value; with nobody to ask, each resolves to what the machine holds, and nothing
+            changes.
+        :return: The keys whose value changed and the services recreated to read them.
+        :raises UnknownEnvironment: The environment was never deployed.
+        :raises InvalidArgument: It runs no container, so it has no env file; or a value cannot be
+            written to one.
+        :raises DeployUnhealthy: The stack did not come up with the new values.
+        """
+        env_state = MonolithicDeploymentState.load(self._get_env_state_path(environment.name))
+        virtual_machine = env_state.virtual_machine
+        if not container_services(deployment_config) or virtual_machine is None:
+            raise InvalidArgument(
+                f"'{environment.name}' runs no container, so it has no env values to change.",
+                hint="A frontend's build-time values are given to 'opsmith release --build-env'.",
+                details={"environment": environment.name},
+            )
+
+        self._bind_answers(environment)
+        fetched_files = self._fetch_remote_deployment_files(
+            deployment_config,
+            environment,
+            virtual_machine,
+            [
+                f"/home/{virtual_machine.user}/app/.env",
+                f"/home/{virtual_machine.user}/app/docker-compose.yml",
+            ],
+        )
+        existing_env_content, machine_compose = fetched_files
+
+        # The machine is what the application is actually running with, so its env file is the
+        # truth about these values - and what a question nobody is there to answer resolves to.
+        self.answers.adopt_env_file(existing_env_content)
+        machine_env = {
+            key: value
+            for key, value in read_env_file(existing_env_content).items()
+            if value is not None
+        }
+
+        configured = deployment_config.get_env_var_configs()
+        new_values: Dict[str, str] = {}
+        if values:
+            for key, value in values.items():
+                self.answers.record(f"envvar.{key}", value, secret=configured[key].is_secret)
+                new_values[key] = value
+        else:
+            for key, kind in required_answers(deployment_config).items():
+                if kind is not AnswerKind.ASKED or key not in machine_env:
+                    continue
+                env_var = configured[key]
+                new_values[key] = self.interact.ask(
+                    f"envvar.{key}",
+                    f"Enter value for {key}",
+                    default=machine_env[key] or env_var.default_value,
+                    secret=env_var.is_secret,
+                )
+
+        changed = sorted(key for key, value in new_values.items() if machine_env.get(key) != value)
+        if not changed:
+            self.interact.notify(
+                f"No value changed, so nothing was deployed to '{environment.name}'.",
+                details={
+                    "next_steps": [
+                        f"Run 'opsmith env vars --env {environment.name} --env-var KEY=VALUE' to"
+                        " change a value."
+                    ]
+                },
+            )
+            return EnvVarsResult(environment=environment.name)
+
+        # Written before anything is deployed, so a value the file cannot carry stops the run here.
+        env_file_content = env_file_text({**machine_env, **new_values})
+        recreated = services_reading(machine_compose, changed)
+
+        self.events.step(
+            STEP_COMPOSE,
+            f"Changing {', '.join(changed)} on '{environment.name}'...",
+            keys=changed,
+            services=recreated,
+        )
+        self._deploy_and_judge(
+            deployment_config, environment, env_state, env_file_content, env_only=True
+        )
+        self.events.log(STEP_COMPOSE, "The new values are deployed.")
+
+        return EnvVarsResult(
+            environment=environment.name,
+            keys_changed=changed,
+            services_recreated=recreated,
         )
 
     def destroy(
@@ -1959,6 +2147,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         if not has_changes:
             self.events.log(STEP_SETUP, "No configuration changes detected. Nothing to update.")
+            self._notify_unapplied_values(deployment_config, environment)
             return UpdateResult(
                 environment=environment.name,
                 applied=False,
@@ -2151,6 +2340,41 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             changes=changes,
             images=built_images,
             urls=self._collect_urls(deployment_config, environment, env_state),
+        )
+
+    def _notify_unapplied_values(
+        self, deployment_config: DeploymentConfig, environment: DeploymentEnvironment
+    ):
+        """
+        Says which values given on purpose an update that found nothing to do did not apply.
+
+        An update with no configuration change deploys nothing, so a value given with
+        ``--env-var`` goes nowhere. Saying so, and naming ``env vars``, keeps the flag from being
+        silently ignored. Only the keys are named, never the values.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment that was not updated.
+        """
+        unapplied = [
+            key
+            for key, kind in required_answers(deployment_config).items()
+            if kind is AnswerKind.ASKED and self.interact.supplied(f"envvar.{key}")[0]
+        ]
+        if not unapplied:
+            return
+
+        self.interact.notify(
+            (
+                f"Nothing was deployed, so the values given for {', '.join(unapplied)} were not"
+                " applied. An update deploys only a change to the configuration."
+            ),
+            details={
+                "keys": unapplied,
+                "next_steps": [
+                    f"Run 'opsmith env vars --env {environment.name} --env-var KEY=VALUE' to"
+                    " change a value that is set."
+                ],
+            },
         )
 
     def status(

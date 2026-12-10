@@ -187,7 +187,7 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `env.domain_email` | `env create`, `update` | `--domain-email` |
 | `env.domain.<slug>` | `env create`, `update` | `--domain slug=host` |
 | `env.state_backend` | `env create` (phase 4) | `--state cloud\|local` |
-| `envvar.<KEY>` | before rendering, in `env create` and `update`, for a value that is empty or new; `release`; `env vars` (phase 2) | `--env-var KEY=VALUE` |
+| `envvar.<KEY>` | before rendering, in `env create` and `update`, for a value that is empty or new; `release`, for a value that is empty; `env vars`, for each value the machine holds | `--env-var KEY=VALUE` |
 | `build_env.<slug>.<KEY>` | frontend build env | `--build-env slug:KEY=VALUE` |
 | `dns.confirm` | the DNS confirmation as it stands today, over every record at once | `--answer dns.confirm=true` |
 | `dns.<slug>` | `wait_for` once the records are known, replacing `dns.confirm` | run again after creating the records; answered by key only where the strategy cannot verify |
