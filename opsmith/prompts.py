@@ -159,20 +159,48 @@ Your response should be a list of machine types. This list must include:
 Return the information as a `MachineTypeList` JSON object. The `machines` field should contain your selected list of machine types.
 """
 
-DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE = """
-You are an expert DevOps engineer. You have just deployed a docker-compose stack.
-Below is the output from the deployment tool, which includes container logs.
-Your task is to analyze this output to determine if the deployment was successful.
+DEPLOY_VALIDATION_PROMPT_TEMPLATE = """
+You are an expert DevOps engineer. A docker-compose stack has just been deployed to a single
+machine, its init jobs have run, and Opsmith has waited for its healthchecks. Judge whether the
+deployment came up, and when it did not, say where the fix belongs.
 
-A deployment is successful if all containers started and are running without critical errors.
-Application services might take a moment to start, but they should not be in a crash loop or show fatal errors.
-Infrastructure services (like databases) should be up and accepting connections.
+How the stack is made: Opsmith rendered the compose file below from the configuration below, and
+the compose file's `${{KEY}}` references are filled in from an env file on the machine whose values
+you do not see. Nobody edits the compose file: a change made to it is lost at the next render.
 
-Deployment Output:
+The deployment is successful when every service is up and working. A container that is running
+but logs a refused connection or an error on every request is not working. A service that crashed
+once while a database was starting and then came up is fine; one that keeps restarting is not.
+
+When it failed, set `reason` to what failed and why, naming the service, and what to change to
+fix it. Set `fix_in` to where the fix belongs:
+- `application`: the application's own code is at fault.
+- `dockerfile`: the image is built wrong, such as a missing dependency, start command or file.
+- `config`: a value in the configuration is wrong, such as a healthcheck path, a port, a command
+  or an env var's `value`. Say in `reason` which field of which service, and what it should be.
+- `env_value`: a value the configuration leaves to be entered, kept in the env file, is wrong or
+  missing. Say in `reason` which key. Never write a secret's value.
+- `opsmith`: the compose file is wrong in a way no value in the configuration explains.
+
+{notes}
+
+Containers (service | state | health | exit code | restart count):
 ```
-{container_logs}
+{facts}
 ```
 
-Based on the logs, was the deployment successful?
-Return a `DockerComposeLogValidation` object with `is_successful` set to true or false, and a `reason` if it failed.
+The last lines each service logged:
+{logs}
+
+The deployed docker-compose.yml:
+```yaml
+{docker_compose}
+```
+
+The configuration, as `opsmith config show` prints it:
+```yaml
+{configuration}
+```
+
+Return a `DeployValidation`.
 """

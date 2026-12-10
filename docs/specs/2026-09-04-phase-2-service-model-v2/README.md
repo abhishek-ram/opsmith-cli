@@ -1,6 +1,6 @@
 # Phase 2: Service model v2 and deterministic rendering
 
-**Goal:** the config describes services in a strategy-neutral way, including prebuilt images, and the monolithic strategy renders docker-compose, env files and mounted files deterministically, with the model reserved for judgment: estimating what the expected workload needs, and judging whether a deployment came up, repairing the compose file when that is what failed.
+**Goal:** the config describes services in a strategy-neutral way, including prebuilt images, and the monolithic strategy renders docker-compose, env files and mounted files deterministically, with the model reserved for judgment: estimating what the expected workload needs, and judging whether a deployment came up and, when it did not, where the fix belongs.
 **Depends on:** phase 0.
 **Size:** XL, split into eight parts.
 **Ships as:** 1.0.0 (schema version 2), released once every part has landed, in the same release as phase 3.
@@ -14,7 +14,7 @@ This phase is specified as eight part documents. Each part is a merge unit: it l
 | 2c | [Compose renderer and preview commands](2c-compose-renderer-and-previews.md) | 2b | L |
 | 2d | [Deterministic deploys](2d-deterministic-deploys.md) | 2c | L |
 | 2e | [Release and env values](2e-release-and-env-values.md) | 2d | M |
-| 2f | [Validation, repair and init jobs](2f-validation-repair-and-init-jobs.md) | 2d | M |
+| 2f | [Validation and init jobs](2f-validation-repair-and-init-jobs.md) | 2d | M |
 | 2g | [Capacity planning](2g-capacity-planning.md) | 2c | L |
 | 2h | [Image sources and the deploy flow](2h-image-sources-and-deploy-flow.md) | 2d, 2g | S |
 
@@ -26,7 +26,7 @@ graph LR
   B --> C[2c Renderer and previews]
   C --> D[2d Deterministic deploys]
   D --> E[2e Release and env values]
-  D --> F[2f Validation and repair]
+  D --> F[2f Validation and init jobs]
   C --> G[2g Capacity planning]
   D --> H[2h Image sources]
   G --> H
@@ -37,7 +37,7 @@ graph LR
 1. Schema v2 for `deployments.yml`: image sources, routes, volumes, files, command, healthcheck, resources, init jobs, depends-on, infra instances with settings, env values with references. (2a, 2b)
 2. The binding contract between config and strategies. (2b)
 3. A deterministic compose renderer replacing `_generate_docker_compose`'s LLM loop. (2c, 2d)
-4. Post-deploy validation by the model over facts gathered by code, repairing the deployed compose file when that is what failed. (2f)
+4. Post-deploy validation by the model over facts gathered by code, saying where the fix belongs when a deploy fails, with the change to `deployments.yml` when that is where. (2f)
 5. Capacity planning as a strategy hook: the model estimates what the workload needs, the strategy decides the machines. (2g)
 6. Deploy flow changes: registry and build only when something is buildable. (2h)
 7. In-memory upgrade of v1 configs. (2a)
@@ -74,8 +74,8 @@ Splitting the phase leaves a few stretches where one part has landed and the par
 | 9 | A service without `resources` gets its baseline from the capacity estimate, written to the config after confirmation and not requested again; the estimate runs once per `env create` and on `update` only when services, infra instances or the workload changed | 2g |
 | 10 | A workload with `availability: high` produces a plan whose `unsupported` list names it, and `env create` proceeds only after the user confirms the plan; a plan that fits no machine type fails with `CAPACITY_UNSATISFIABLE` before any infrastructure is created | 2g |
 | 11 | A stub strategy implementing `plan_capacity` with two node pools receives the same `CapacityEstimate` as the monolithic strategy for the same config and workload | 2g |
-| 12 | When a scripted model finds the compose file at fault and returns a repaired one, that file is deployed and validated again, and the result carries a notice of the repair; the next `release` deploys the repaired file again, and the next `update` renders `docker-compose.yml` from the config | 2f |
-| 13 | When the model finds the compose file not at fault, the command fails with `DEPLOY_UNHEALTHY` carrying its `reason` and `compose_at_fault: false`, without redeploying | 2f |
+| 12 | When a scripted model finds the configuration at fault, the command fails with `DEPLOY_UNHEALTHY` carrying `fix_in: config` and the model's `reason`, without redeploying and with `deployments.yml` and the working directory's `docker-compose.yml` unchanged | 2f |
+| 13 | When the model finds the application at fault, the command fails with `DEPLOY_UNHEALTHY` carrying its `reason` and `fix_in: application`, without redeploying | 2f |
 | 14 | Infra passwords and `secret()` values are generated once, recorded in `secrets.yml` before the stack is deployed, and reused on the next render; an `is_secret` env var with no `value` is prompted and never generated | 2d |
 | 15 | Rendered files are written outside the repository, and `compose render` masks a `DATABASE_URL` whose value is `{{ infra.postgresql.url }}` although the config does not mark it secret | 2c (masking), 2d (files) |
 | 16 | `release` renders nothing and deploys the working directory's `docker-compose.yml` byte for byte; with no local copy it fetches the machine's and writes it to the working directory first; it asks only for env values that are empty, while a value given with `--env-var` is still applied; and a config changed since the last `update` produces a notice pointing at `update` | 2e |
@@ -109,7 +109,7 @@ This phase invalidates more of the skill than any other, because it replaces the
 
 - **2c.** Traefik router priorities with overlapping prefixes rely on rule length; document that recipes should list the most specific route last for readability, ordering does not matter functionally.
 - **2f.** The model judges success, so it can fail a deploy the facts call healthy (that is the point of catching a service that is up but broken), and the same deploy can be judged differently on two runs. The floor bounds this in one direction only: a failed container is never judged a success.
-- **2f.** A repair lasts until the next `update`, which renders from the config again, and then the same failure is repaired again, at one more model call each time. Two things are left to phase 3: a mechanism for keeping a repair, and a way to apply a fix whose cause is in `deployments.yml` to that file, including how the fix is proposed and confirmed, since the config belongs to the person. The nearest precedent is the capacity estimate's baseline resources, which are written to the config after confirmation. Until then the notice names the field, and the fix is carried over by hand.
+- **2f.** The judgment stops at the diagnosis: the deploy fails with the model's `reason` and `fix_in`, and a person or a harness makes the change and runs the command the hint names. A structured fix, checked against the configuration's rules and applied after a confirmation as the capacity estimate's baseline resources are, is left to phase 3, since the config belongs to the person and a harness may well make the change itself. Nothing repairs the deployed compose file: it is rendered from the config, so a repair would last only until the next `update` rendered over it, and that `update` would fail the same way first. The 2f spec says [why](2f-validation-repair-and-init-jobs.md#why-nothing-is-repaired). Init jobs run between `compose up` and the health wait, so the wait is a playbook of its own: every deploy makes one more Ansible connection than before, which over SSM is some seconds.
 - **2e.** `release` trusts the working directory's copy. A checkout whose copy is older than the machine's, because another checkout or CI ran `update` since, deploys the older file and undoes that update. Keeping the file committed avoids this; whether it stays committed is phase 3's to decide.
 - Users who hand-edited the LLM-generated compose file lose those edits on the first `release` or `update` after upgrading. The changelog must say so, `compose diff` shows the change, and the compose override file from phase 3, shipped in the same release, is where such edits go.
 - The split adds eight merge points where the tree must be coherent. The mitigation is the rule at the top and the stopgaps above: tests are green, and a v1 project still deploys, after every part.
@@ -206,3 +206,15 @@ Change detection reports changed fields under a new `fields_modified` key, as `s
 **The playbook runs without pulling, and without pruning.** `env vars` passes no `src_docker_compose`, so the compose file is not copied, and `compose_pull: never` and `compose_recreate: auto`, which default to `always` for every other deploy. The image prune is skipped when nothing is pulled: an image a service has no container for would otherwise be pruned and never pulled back.
 
 **`update` says when it ignored `--env-var`.** The spec has no such notice. An `update` that finds no configuration change returns before it reads a supplied value, so `update --env-var` on an unchanged configuration did nothing, silently - which the skill told agents to do. It now leaves a notice naming the keys, never the values, with a next step naming `env vars`. `release`'s notice, which is criterion 16's, reports the `changes` an `update` would find, which for an environment no `update` has rendered yet includes `compose_modified`, so such an environment is pointed at `update` on every release until it has one. A release writes a key its fetched `.env` does not hold only when it is supplied, for that `update` to find.
+
+### 2f: five deviations from [the spec](2f-validation-repair-and-init-jobs.md)
+
+**The tests are where the fixtures are.** The init-job, floor and judgment tests that drive the strategy are in `test_monolithic_strategy.py`, not `test_monolithic_validation.py`, for the reason 2d and 2e gave. `FakeMachine` gained the health playbook: it reports one container per service of the compose file the machine holds, running, and healthy when it has a healthcheck, with anything else scripted per service. `test_monolithic_validation.py` tests the pure half - the facts, the floor, the bound, the prompt and the hint.
+
+**`compose.py` gained two helpers the spec's file table does not list.** `init_jobs_for(config, kinds)`, which the bundle's `init_jobs` now goes through too, and `compose_services`, the services a compose file defines, which bounds the wait, names the services the floor expects and tells `release` which jobs it can run. `config show` prints through `config_document_text`, the function the prompt reads the configuration with, so the two cannot drift.
+
+**`opsmith run` keeps the proxy away too.** The label that stops Traefik routing to a job's container is on the run playbook, which `opsmith run` shares with the init jobs, so a long `opsmith run` no longer takes a share of the service's requests either. `run()` and the jobs share `_run_one_off`; the jobs pass the state being built, since `env create` has no `state.yml` until the deploy has succeeded.
+
+**The model is told two things the spec does not list**: that under `env vars` the containers that were not recreated keep the restart counts they had, and, for a release of a file never rendered (`compose_renderer_version` is None), that the next `update` replaces it. A model error when the floor has not failed the deploy is the run's error, `INTERNAL`, as any model error is; only when the facts have already decided does it fall back to their reason.
+
+**Checked against Docker, not yet on a machine.** The health playbook was run locally against Docker 28 and Compose 2.37, with `-c local`, on a project with a healthy service, one whose healthcheck fails, one that exits 3 and a one-off container left by `docker compose run`. Its three markers decode through `parse_compose_facts`; the floor fails exactly the unhealthy service and the one that exited; restart counts are present; the logs carry stderr; the one-off container is skipped; the poll runs out and is ignored with the playbook exiting 0, and with every check passing it stops at its first poll. It has not been run over SSM or the IAP tunnel, and the label's effect on Traefik has not been seen on a machine.

@@ -13,8 +13,10 @@
     # and a poll that fails is retried by ansible itself, which is safe because a poll only reads.
     # Starting the job is the one execution that must never be replayed: if its outcome is
     # unknown, the command may already be running, so the run fails instead.
+    # The label keeps the proxy from routing requests to the one-off container, which carries
+    # the service's own labels and would otherwise share its traffic for as long as it runs.
     - name: Run docker compose run
-      ansible.builtin.shell: "docker compose run --rm {{ service_name_slug }} {{ command_to_run }}"
+      ansible.builtin.shell: "docker compose run --rm --label traefik.enable=false {{ service_name_slug }} {{ command_to_run }}"
       args:
         chdir: "/home/{{ ansible_user }}/app"
       register: command_output

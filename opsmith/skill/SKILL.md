@@ -183,6 +183,11 @@ services:
     routes:
       - path_prefix: /
         port: 8000
+    healthcheck:
+      http_path: /healthz
+    init_jobs:
+      - name: migrate
+        command: [python, manage.py, migrate]
     depends_on:
       - postgresql
     env_vars:
@@ -230,6 +235,14 @@ environments: []
   its own `instance`.
 - `routes` is what makes a service reachable from outside, and what a domain is asked for. Fill
   it for a `WEB_SERVICE` its users reach; leave it out for one only other services call.
+- `healthcheck` is how Docker tells the container is working: an `http_path` asked on
+  `service_port`, or a `cmd`. Give one to every `WEB_SERVICE` that has a health endpoint; a
+  deploy waits for it before it is judged.
+- `init_jobs` are one-off commands, such as a migration, run in a new container of the service
+  once the stack is up and before the deploy is judged, in the order they are listed. One with
+  `when: every_release`, the default, runs on `env create`, `release` and `update`; one with
+  `when: first_deploy`, such as loading seed data, runs on `env create` only. A job that fails
+  fails the deploy.
 - `volumes` are named volumes for data that has to outlive the container, such as uploads.
   `files` are mounted into the container read-only, from `content` or from a `source` under
   `.opsmith/files/`.
@@ -305,7 +318,7 @@ Dockerfile in that case; there is nothing wrong with it.
 | 1 | unexpected failure | Report it. Re-run with `--verbose` for a traceback. |
 | 2 | usage or configuration error | Read `error.hint`; it names the command or flag to fix. |
 | 3 | an answer is missing | Add `--answer <key>=<value>` from `error.details` and run again. |
-| 4 | an external tool failed: docker, terraform or ansible | Read the tails in `error.details`. For a Dockerfile, fix it and validate again. |
+| 4 | an external tool failed: docker, terraform or ansible; or a deployment did not come up (`DEPLOY_UNHEALTHY`) | Read the tails in `error.details`. For a Dockerfile, fix it and validate again. For `DEPLOY_UNHEALTHY`, see below. |
 | 5 | cloud credentials or permissions | The user has to fix their credentials. Say which account and region. |
 | 6 | the model could not produce a usable result | Retry once; then hand it to the user with the explanation. |
 | 7 | state conflict | Another run holds the lock, or the remote state is newer. |
@@ -313,6 +326,30 @@ Dockerfile in that case; there is nothing wrong with it.
 
 Every failure carries a `hint` naming a runnable next command. Read it before deciding anything.
 The full list of error codes is in [references/commands.md](references/commands.md).
+
+## When a deployment does not come up
+
+`DEPLOY_UNHEALTHY` means the stack was deployed and then judged not working: by the facts Docker
+reported, such as a container that exited or a healthcheck that never passed, and by the model
+reading those facts and each service's logs. Read `error.details.fix_in` first. It says where the
+fix belongs, and the hint names the command that follows:
+
+| `fix_in` | Fix | Then |
+|---|---|---|
+| `application` | the application's code, as `error.details.reason` says | `opsmith release --env <env>` |
+| `dockerfile` | `.opsmith/docker/<slug>/Dockerfile`, checked with `opsmith dockerfile validate` | `opsmith release --env <env>` |
+| `config` | `.opsmith/deployments.yml`, as `error.details.reason` says, then `opsmith config validate` | `opsmith update --env <env>` |
+| `env_value` | the value of the key `error.details.reason` names | `opsmith env vars --env <env> --env-var KEY=<value>` |
+| `opsmith` | nothing in the project; report it with `reason` and the details | — |
+| unset | an init job failed (`error.details.init_job` has its output), or a playbook did | the command you ran, once the cause is fixed |
+
+After a failed `env create` there is no environment yet, so whatever the fix, run
+`opsmith env create --name <env>` again; after a failed `update`, run `update` again. A
+configuration fix is always deployed with `update`, never `release`: `release` deploys the compose
+file the last `update` rendered, without rendering it again. That compose file is never the place
+to fix anything, even though `release` deploys it - the next `update` renders over it.
+`error.details` also carries `containers`, what Docker reported for each, and `logs`, the last
+lines of each failed service.
 
 ## The one exception: opsmith run
 

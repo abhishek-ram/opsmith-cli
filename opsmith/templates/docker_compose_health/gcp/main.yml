@@ -1,0 +1,101 @@
+- name: Wait for the stack's healthchecks and report what Docker says
+  hosts: all
+  become: true
+  become_user: "{{ ansible_user }}"
+  vars:
+    # ansible_user: the user on the remote machine
+    # health_wait_min_s: how long to wait before looking at all, so that a service without a
+    #   healthcheck has had time to crash
+    # health_wait_max_s: the deadline, counted from the start of the wait
+    # project_dir: the compose project's directory on the machine
+    project_dir: "/home/{{ ansible_user }}/app"
+    health_poll_delay_s: 5
+  tasks:
+    # The pause runs on the controller, so nothing is held open on the machine while it lasts.
+    - name: Give every service time to start, or to crash
+      ansible.builtin.pause:
+        seconds: "{{ health_wait_min_s | int }}"
+
+    # Polled with short commands rather than one long-running script, because the SSM connection
+    # gives up on an execution after a minute and then runs it again. Each poll only reads, so a
+    # replay costs nothing. It waits for healthy rather than for any verdict: a check that failed
+    # while an init job held the database passes on Docker's next probe. Running out of retries
+    # fails the task, which is not this playbook's failure: what Docker says is reported below.
+    - name: Wait until every healthcheck passes, or the deadline
+      ansible.builtin.command: docker compose ps --all --format json
+      args:
+        chdir: "{{ project_dir }}"
+      register: health_poll
+      changed_when: false
+      until: >-
+        health_poll.rc == 0 and
+        (health_poll.stdout_lines
+        | select('match', '[{]')
+        | map('from_json')
+        | rejectattr('Labels', 'search', 'com.docker.compose.oneoff=True')
+        | selectattr('Health', 'in', ['starting', 'unhealthy'])
+        | list
+        | length == 0)
+      retries: >-
+        {{ (((health_wait_max_s | int) - (health_wait_min_s | int)) / health_poll_delay_s)
+        | round(0, 'ceil') | int }}
+      delay: "{{ health_poll_delay_s }}"
+      ignore_errors: true
+
+    - name: List the stack's containers
+      ansible.builtin.command: docker compose ps --all --format json
+      args:
+        chdir: "{{ project_dir }}"
+      register: compose_ps
+      changed_when: false
+      failed_when: false
+
+    # Formatted down to the name and the count. The whole inspection would carry every value of
+    # the .env, which is the one thing that must never leave the machine through a marker.
+    - name: Read each container's restart count
+      ansible.builtin.shell: >-
+        ids=$(docker compose ps --all --quiet);
+        if [ -n "$ids" ]; then
+        docker inspect --format '{% raw %}{{.Name}} {{.RestartCount}}{% endraw %}' $ids;
+        fi
+      args:
+        chdir: "{{ project_dir }}"
+      register: compose_restarts
+      changed_when: false
+      failed_when: false
+
+    - name: List the stack's services
+      ansible.builtin.command: docker compose config --services
+      args:
+        chdir: "{{ project_dir }}"
+      register: compose_services
+      changed_when: false
+      failed_when: false
+
+    # Per service, and with stderr, which is where an application writes its traceback.
+    - name: Read the last lines each service logged
+      ansible.builtin.shell: "docker compose logs --no-color --no-log-prefix --tail 200 {{ item | quote }} 2>&1"
+      args:
+        chdir: "{{ project_dir }}"
+      loop: "{{ compose_services.stdout_lines | default([]) }}"
+      register: compose_logs
+      changed_when: false
+      failed_when: false
+
+    # Handed back through the marker opsmith's provisioners watch for, base64 encoded because the
+    # marker pattern stops at the first double quote.
+    - name: Report the containers
+      ansible.builtin.debug:
+        msg: "OPSMITH_OUTPUT_COMPOSE_PS={{ compose_ps.stdout | default('') | b64encode }}"
+
+    - name: Report the restart counts
+      ansible.builtin.debug:
+        msg: "OPSMITH_OUTPUT_COMPOSE_RESTARTS={{ compose_restarts.stdout | default('') | b64encode }}"
+
+    - name: Report the logs
+      ansible.builtin.debug:
+        msg: >-
+          OPSMITH_OUTPUT_COMPOSE_LOGS={{ dict(compose_logs.results | default([])
+          | map(attribute='item')
+          | zip(compose_logs.results | default([]) | map(attribute='stdout', default='')))
+          | to_json | b64encode }}

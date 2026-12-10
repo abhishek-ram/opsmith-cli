@@ -401,6 +401,13 @@ generated once per environment and kept, outside the repository and in the `.env
 An env var with no `value` is asked for when the VM's `.env` has no value for it yet, and
 `--env-var KEY=VALUE` changes one it has.
 
+Once the stack is up, every deploy runs the services' init jobs, waits for their healthchecks, and
+is then judged. A container that exited, keeps restarting or never turned healthy fails it, and
+the model reads each service's logs for what Docker cannot show, such as a service that is up but
+fails every request. A deploy that did not come up stops with the reason and where the fix
+belongs: the application, a Dockerfile, an env value, or a value in `deployments.yml`, with the
+change to make. Nothing edits the compose file to make a deploy pass.
+
 The first `update` of an environment deployed by an Opsmith before 1.0 renders its compose file
 from the configuration for the first time, even when the configuration has not changed. The model
 wrote the file it replaces and may have set things the configuration never declared, so the update
@@ -442,8 +449,10 @@ services declaring one env var have to give it the same value.
 An environment's strategy deploys what these fields say, resolving each `value` as it does, and a
 `{{ secret() }}` is generated once per environment and kept outside the repository. How each
 strategy turns the fields into running services is its own; the Monolithic strategy's is
-[above](#monolithic). `init_jobs` and `resources` are accepted and validated now, and take effect
-in a later release.
+[above](#monolithic). Each of a service's `init_jobs` runs once the stack is up and before the
+deploy is judged: an `every_release` job on `env create`, `release` and `update`, a `first_deploy`
+job on `env create` only. `resources` is accepted and validated now, and takes effect in a later
+release.
 
 A `deployments.yml` with no `schema_version` was written by an older Opsmith. It still works
 without edits. Opsmith upgrades it in memory whenever it reads it: `BACKEND_API` and `FULL_STACK`

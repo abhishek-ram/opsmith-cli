@@ -200,7 +200,7 @@ class DockerFailed(OpsmithError):
 
 
 class DeployUnhealthy(OpsmithError):
-    """The deployment completed but the application did not come up healthy."""
+    """The deployment completed but did not come up healthy, or one of its init jobs failed."""
 
     code: ClassVar[str] = "DEPLOY_UNHEALTHY"
 

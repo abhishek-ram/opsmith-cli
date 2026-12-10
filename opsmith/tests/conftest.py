@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import git
 import pytest
 import rich
+import yaml
 from typer.testing import CliRunner
 
 from opsmith.core.context import OpsmithContext
@@ -550,26 +551,39 @@ class FakeMachine:
     deploy, then an update or a release that reads back exactly what the deploy left - rather
     than a scripted answer that agrees with nothing the run actually did.
 
-    Each deploy is also judged by the containers' logs it returns, which a test can script.
+    The health playbook reads the stack back the way Docker would report it: one container per
+    service of the compose file the machine holds, running, and healthy when the service has a
+    healthcheck. A test scripts anything else per service through ``containers`` and ``logs``.
     """
 
-    def __init__(self, files: Optional[Dict[str, str]] = None, logs: str = "api | listening"):
+    def __init__(
+        self,
+        files: Optional[Dict[str, str]] = None,
+        containers: Optional[Dict[str, Dict[str, Any]]] = None,
+        logs: Optional[Dict[str, str]] = None,
+    ):
         """
         :param files: What is on the machine already, by absolute path.
-        :param logs: The container logs every deploy returns.
+        :param containers: What ``docker compose ps`` reports for a service, by service, over the
+            running default: ``State``, ``Health``, ``ExitCode``, ``RestartCount``, or
+            ``None`` for a service with no container at all.
+        :param logs: What each service logged, by service. A service not named logs one line.
         """
         self.files: Dict[str, str] = dict(files or {})
-        self.logs = logs
+        self.containers: Dict[str, Optional[Dict[str, Any]]] = dict(containers or {})
+        self.logs: Dict[str, str] = dict(logs or {})
         self.deploys: List[Dict[str, Any]] = []
+        self.health_checks: List[Dict[str, Any]] = []
 
     def attach(self, provisioners: "FakeProvisionerFactory") -> "FakeMachine":
         """
-        Serves the deploy and fetch playbooks of a provisioner factory from this machine.
+        Serves the deploy, health and fetch playbooks of a provisioner factory from this machine.
 
         :param provisioners: The factory a run gets its provisioners from.
         :return: This machine, for chaining.
         """
         provisioners.ansible_outputs["docker_compose_deploy"] = self.deploy
+        provisioners.ansible_outputs["docker_compose_health"] = self.health
         provisioners.ansible_outputs["fetch_remote_files"] = self.fetch
         return self
 
@@ -578,7 +592,7 @@ class FakeMachine:
         Does what the deploy playbook does to the machine, and records it.
 
         :param extra_vars: What the playbook was run with.
-        :return: The playbook's outputs: the containers' logs, base64 encoded.
+        :return: The playbook's outputs, of which it has none: the stack is judged afterwards.
         """
         app_dir = str(Path(extra_vars["dest_docker_compose"]).parent)
 
@@ -609,7 +623,48 @@ class FakeMachine:
                 "recreate": extra_vars.get("compose_recreate", "always"),
             }
         )
-        return {"docker_logs": base64.b64encode(self.logs.encode("utf-8")).decode("ascii")}
+        return {}
+
+    def health(self, extra_vars: Dict[str, Any]) -> Dict[str, str]:
+        """
+        Reports the stack the way the health playbook does, from the compose file on the machine.
+
+        :param extra_vars: What the playbook was run with, which is recorded.
+        :return: The playbook's outputs: ``docker compose ps`` as JSON lines, the restart counts
+            ``docker inspect`` prints, and each service's logs, each base64 encoded.
+        """
+        self.health_checks.append(dict(extra_vars))
+        compose = self.files.get(f"/home/{extra_vars['ansible_user']}/app/docker-compose.yml", "")
+        services = (yaml.safe_load(compose) or {}).get("services") or {}
+
+        rows = []
+        restarts = []
+        for service, entry in services.items():
+            if service in self.containers and self.containers[service] is None:
+                continue
+            name = f"app-{service}-1"
+            row: Dict[str, Any] = {
+                "Service": service,
+                "Name": name,
+                "State": "running",
+                "Health": "healthy" if (entry or {}).get("healthcheck") else "",
+                "ExitCode": 0,
+                "Labels": "com.docker.compose.project=app",
+            }
+            row.update(self.containers.get(service) or {})
+            restarts.append(f"/{name} {row.pop('RestartCount', 0)}")
+            rows.append(json.dumps(row))
+
+        logs = {service: self.logs.get(service, f"{service} | started") for service in services}
+
+        def encoded(text: str) -> str:
+            return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+        return {
+            "compose_ps": encoded("\n".join(rows)),
+            "compose_restarts": encoded("\n".join(restarts)),
+            "compose_logs": encoded(json.dumps(logs)),
+        }
 
     def fetch(self, extra_vars: Dict[str, Any]) -> Dict[str, str]:
         """

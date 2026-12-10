@@ -128,8 +128,9 @@ not declare is read by nothing. Either stops with exit 2, and `error.details.ref
 reason for each key.
 
 The result is judged like any deploy. A value that breaks a service stops the command with
-`DEPLOY_UNHEALTHY` and `error.details.reason`; the value is on the environment by then, so run the
-command again with the right one.
+`DEPLOY_UNHEALTHY`, `error.details.reason` and, when the model puts the fault in a value,
+`error.details.fix_in: env_value`, with the key named in the reason. The value is on the
+environment by then, so run the command again with the right one.
 
 ## The first update after upgrading to 1.0
 
@@ -170,11 +171,16 @@ opsmith env status --env dev
 Reads `state.yml` and reports the resources and the deployed services. It contacts no cloud and
 needs no credentials, so it works when everything else is failing.
 
-A deployment that did not come up is `DEPLOY_UNHEALTHY`, exit 4. `error.details.reason` says
-why: the model's reading of the container logs, or the deploy's own output when it failed before
-any container started. Fix the cause in the configuration, the application or a Dockerfile -
-usually an env var with the wrong value, or a service that cannot reach its database - and run the
-same command again. The compose file is not where to fix it: it is rendered from the
+A deployment that did not come up is `DEPLOY_UNHEALTHY`, exit 4. Every deploy runs its init
+jobs once the stack is up, waits for the healthchecks, and is then judged: first by what Docker
+reports - a container that exited, keeps restarting or never turned healthy fails it whatever
+else is said - and then by the model, reading each service's logs, the compose file and the
+configuration. `error.details.reason` says what failed, and `error.details.fix_in` where the fix
+belongs; the table under *When a deployment does not come up* in `SKILL.md` gives the command
+for each. For a fix in the configuration, the reason names the field and the value it should
+have: change it in `.opsmith/deployments.yml`, check it with `opsmith config validate`, and run
+`update`. A failed init job leaves `fix_in` unset and its output in
+`error.details.init_job`. The compose file is not where to fix anything: it is rendered from the
 configuration, and the next `update` renders it again.
 
 ## Tearing it down

@@ -17,9 +17,9 @@
     # compose_recreate: which containers Compose recreates, as docker_compose_v2's `recreate`;
     #   always by default, auto when only the .env changed, so only a container whose resolved
     #   configuration changed is recreated
-    # How many earlier versions of each deployed file are kept on the machine. A failing deploy
-    # can be edited and deployed again in the same run, each attempt backing up the file before
-    # it, so ten still holds the last working file after several failed attempts.
+    # How many earlier versions of each deployed file are kept on the machine. Each deploy backs
+    # up the file it replaces, so ten still holds the last working file after several failed
+    # deploys in a row.
     backups_kept: 10
   tasks:
     - name: Ensure destination directory exists
@@ -152,19 +152,5 @@
         remove_orphans: yes
       become_user: "{{ ansible_user }}"
 
-    - name: Wait for services to stabilize
-      ansible.builtin.pause:
-        seconds: 15
-
-    - name: Get docker container logs
-      ansible.builtin.shell: "docker compose logs --no-color"
-      args:
-        chdir: "{{ dest_docker_compose | dirname }}"
-      register: logs
-      become_user: "{{ ansible_user }}"
-      changed_when: false
-      failed_when: false
-
-    - name: Return logs for analysis
-      ansible.builtin.debug:
-        msg: "OPSMITH_OUTPUT_DOCKER_LOGS={{ logs.stdout | b64encode }}"
+    # Nothing is judged here. The init jobs run next, each through docker_compose_run, and then
+    # docker_compose_health waits for the healthchecks and reports what it finds.

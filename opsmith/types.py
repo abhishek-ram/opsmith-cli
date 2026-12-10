@@ -243,12 +243,17 @@ class Resources(BaseModel):
 
 
 class InitJob(BaseModel):
-    """A one-off command run in the service's image before it starts."""
+    """A one-off command, such as a migration, run once a deploy's stack is up."""
 
     name: str = Field(..., description="The job's name.")
     command: List[str] = Field(..., description="The command to run.")
     when: Literal["first_deploy", "every_release"] = Field(
-        "every_release", description="Whether it runs on the first deploy only or on every release."
+        "every_release",
+        description=(
+            "every_release runs on env create, release and update. first_deploy runs on env"
+            " create only, once per machine, so a first_deploy job added after the environment"
+            " was created never runs."
+        ),
     )
 
 
@@ -358,7 +363,11 @@ class ServiceInfo(BaseModel):
         None, description="What one instance of the service needs at light load."
     )
     init_jobs: List[InitJob] = Field(
-        default_factory=list, description="One-off commands run before the service starts."
+        default_factory=list,
+        description=(
+            "One-off commands run once the stack is up and before the deploy is judged, in the"
+            " order they are listed. A failing job fails the deploy."
+        ),
     )
     depends_on: List[str] = Field(
         default_factory=list,

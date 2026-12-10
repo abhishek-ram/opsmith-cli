@@ -42,6 +42,7 @@ __all__ = [
     "check_infra_deps",
     "check_service",
     "confirm_config_upgrade",
+    "config_document_text",
     "config_json_schema",
     "load_config_file",
     "parse_infra_deps",
@@ -533,6 +534,19 @@ def load_config_file(path: Path) -> DeploymentConfig:
         )
 
     return DeploymentConfig(**upgrade_config(yaml.safe_load(path.read_text())))
+
+
+def config_document_text(config: DeploymentConfig) -> str:
+    """
+    The configuration as ``opsmith config show`` prints it: upgraded, normalised, every field.
+
+    It is also what the model reads when it judges a deploy, so what it names in the
+    configuration is what a person sees there.
+
+    :param config: The configuration.
+    :return: Its YAML text.
+    """
+    return yaml.dump(config.model_dump(mode="json"), indent=2, sort_keys=False)
 
 
 def confirm_config_upgrade(ctx: "OpsmithContext", config: DeploymentConfig):

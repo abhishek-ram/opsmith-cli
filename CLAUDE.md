@@ -187,7 +187,8 @@ cleanup — and `MonolithicDeploymentStrategy` composes them into `deploy`/`rele
 needs → select a VM type (LLM) → container registry (Terraform) → build and push each image for
 that type's architecture (Ansible) → create the VM (Terraform) → install Docker (Ansible) →
 confirm DNS → render the compose stack from the config (`monolithic/compose.py`) and deploy it
-(Ansible) → judge the container logs (LLM), with the state written to
+(Ansible) → run the init jobs (Ansible) → wait for the healthchecks (Ansible) → judge what Docker
+reports and the logs (code, then the LLM), with the state written to
 `.opsmith/environments/<env>/state.yml`.
 
 Every value the stack reads comes from `required_answers(config)`: an infra password or a
@@ -205,9 +206,21 @@ read back with `read_env_file`, which does not either. Mounted files are rendere
 repository, under the environment's state directory. `state.yml` records
 `compose_renderer_version`; an older one, or none, counts the compose file as changed, and while
 there is none `update` runs the first-render check (`compose_drops`) against the machine's copy
-before deploying. A deploy that does not come up is `DEPLOY_UNHEALTHY`, at a terminal too:
-nothing regenerates the file and nothing offers it for editing, since the next `update` would
-render over the edit.
+before deploying.
+
+Every deploy - `env create`, `update`, `release`, `env vars` - goes through `_deploy_and_judge`:
+`compose up` (`docker_compose_deploy`), then the init jobs, one `docker_compose_run` each (both
+kinds on `env create`, `every_release` on `release`/`update`, none on `env vars`; a
+`first_deploy` job is guarded by the step ledger under the machine's instance id), then
+`docker_compose_health`, a playbook of its own so the jobs fit between, which polls `ps` until
+every healthcheck passes or a deadline read from the deployed file's healthchecks, and hands back
+`ps`, restart counts and per-service logs. `monolithic/validation.py` turns that into facts and a
+floor - a service that exited non-zero, is restarting, unhealthy or missing fails the deploy
+whatever the model says - and the model (`DeployValidation`) judges the rest and says where the
+fix belongs (`fix_in`). A deploy that does not come up is `DEPLOY_UNHEALTHY`, at a terminal too.
+The judgment stops there: `reason` says what to change, `fix_in` where, and the hint names the
+command that follows. Nothing is repaired or written - a person or a harness makes the change,
+and the compose file is never the place, since the next `update` would render over it.
 
 Images are built for one platform: the chosen type's on a deploy, and on a release or update the
 machine's, from `state.yml`. The build runs on a buildx builder named `opsmith`, passed with
@@ -258,8 +271,8 @@ spellings drifting. Everywhere else the declaration is handed to `ask_all` and *
 ### Where the LLM is used
 
 `opsmith/agent.py` builds a `pydantic-ai` agent with one tool, reading repo-mapped files. It is
-called for service detection, Dockerfile generation and repair, VM sizing, judging container logs
-after a deploy, and - in `dockerfile validate` - judging whether a failed build or run is the
+called for service detection, Dockerfile generation and repair, VM sizing, judging a deploy over
+the facts code gathered and saying where its fix belongs, and - in `dockerfile validate` - judging whether a failed build or run is the
 Dockerfile's fault or something the Dockerfile cannot fix. Prompts live in `opsmith/prompts.py`;
 the detection prompt's field list is generated from `ServiceList`'s schema, so it cannot fall
 behind it. Phase 2 of the migration below moves the rendering and arithmetic out of the model;
@@ -301,10 +314,10 @@ subcommands and typed results) and `0g` (provider questions and `env plan`) have
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
 rendering) is under way and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
 upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer), `2d`
-(deterministic deploys) and `2e` (release and env values) have landed, and `2f` is next.
-`env create` and `update` deploy the renderer's output and `release` deploys it again unrendered;
-until 2f the model's reading of the container logs is all that decides whether a deploy came
-up. 2c's `compose render|diff|validate` commands were dropped, because a command every
+(deterministic deploys), `2e` (release and env values) and `2f` (validation and init jobs) have
+landed, and `2g` is next. `env create` and `update` deploy the renderer's output and `release`
+deploys it again unrendered; every deploy runs its init jobs, waits for its healthchecks and is
+judged by a floor of facts and then the model. 2c's `compose render|diff|validate` commands were dropped, because a command every
 strategy shares should not be named for one strategy's artifact.
 
 **The phases were renumbered on 2026-09-20**, when harness integration moved from last to first:

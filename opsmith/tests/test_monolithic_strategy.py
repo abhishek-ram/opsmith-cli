@@ -7,8 +7,9 @@ or a subprocess here, so what it *would* have applied is what the tests assert o
 """
 
 import base64
+import json
 from pathlib import Path
-from typing import Any, Dict, Literal, Type
+from typing import Any, Dict, List, Literal, Type
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -42,9 +43,9 @@ from opsmith.deployment_strategies.monolithic.compose import (
     container_services,
 )
 from opsmith.deployment_strategies.monolithic.strategy import (
-    DockerComposeLogValidation,
     MonolithicDeploymentStrategy,
 )
+from opsmith.deployment_strategies.monolithic.validation import DeployValidation
 from opsmith.tests.conftest import (
     FakeGitRepo,
     FakeInteraction,
@@ -60,8 +61,10 @@ from opsmith.types import (
     EnvVarConfig,
     FileMount,
     FrontendCDNState,
+    HealthCheck,
     InfrastructureDependency,
     InfrastructureProviderEnum,
+    InitJob,
     MonolithicDeploymentState,
     ServiceInfo,
     ServiceTypeEnum,
@@ -234,13 +237,13 @@ def agent() -> MagicMock:
     """
     A model that answers each request by the shape it was asked for.
 
-    One deploy asks for a machine type and a verdict on the container logs - the compose file is
-    rendered, not asked for - so dispatching on ``output_type`` is what lets a single fake serve
-    the whole run.
+    One deploy asks for a machine type and a verdict on what the stack did once it was up - the
+    compose file is rendered, not asked for - so dispatching on ``output_type`` is what lets a
+    single fake serve the whole run.
     """
     outputs = {
         MachineTypeList: MachineTypeList(machines=[SMALL_MACHINE, LARGE_MACHINE]),
-        DockerComposeLogValidation: DockerComposeLogValidation(is_successful=True),
+        DeployValidation: DeployValidation(is_successful=True),
     }
 
     def run_sync(prompt, output_type=None, **kwargs):
@@ -325,6 +328,8 @@ def test_deploy_runs_the_provisioners_in_order(
         "ansible:run_playbook:virtual_machine_setup",
         "ansible:copy_template:docker_compose_deploy",
         "ansible:run_playbook:docker_compose_deploy",
+        "ansible:copy_template:docker_compose_health",
+        "ansible:run_playbook:docker_compose_health",
     ]
 
 
@@ -421,6 +426,7 @@ def test_deploy_asks_for_a_template_per_step(
         "virtual_machine",
         "virtual_machine_setup",
         "docker_compose_deploy",
+        "docker_compose_health",
     ]
     assert {call["provider"] for call in copies} == {"FAKE"}
 
@@ -555,6 +561,8 @@ def test_release_reuses_the_machine_and_redeploys(
         "ansible:run_playbook:fetch_remote_files",
         "ansible:copy_template:docker_compose_deploy",
         "ansible:run_playbook:docker_compose_deploy",
+        "ansible:copy_template:docker_compose_health",
+        "ansible:run_playbook:docker_compose_health",
     ]
 
     fetch = provisioners.find("run_playbook", "fetch_remote_files")
@@ -672,14 +680,14 @@ def test_a_compose_deploy_that_fails_outright_stops_without_asking_the_model(
     assert "ERROR: no such image" in raised.value.details["reason"]
     assert EXIT_CODES[raised.value.code] == 4
     asked_for = [call.kwargs.get("output_type") for call in agent.run_sync.call_args_list]
-    assert DockerComposeLogValidation not in asked_for
+    assert DeployValidation not in asked_for
     assert all(entry["primitive"] != "edit" for entry in interact.asked)
     assert not (ctx.deployments_path / "environments" / "prod" / "state.yml").exists()
 
 
 def _judge(agent: MagicMock, verdicts):
     """
-    Has the model give these verdicts on the container logs, in order, answering everything else
+    Has the model give these verdicts on the deployed stack, in order, answering everything else
     as the fixture does.
 
     :param agent: The fake model from the ``agent`` fixture.
@@ -688,7 +696,7 @@ def _judge(agent: MagicMock, verdicts):
     answer_by_shape = agent.run_sync.side_effect
 
     def run_sync(prompt, output_type=None, **kwargs):
-        if output_type is not DockerComposeLogValidation:
+        if output_type is not DeployValidation:
             return answer_by_shape(prompt, output_type=output_type, **kwargs)
         response = MagicMock()
         response.output = verdicts.pop(0)
@@ -710,8 +718,8 @@ def test_a_deploy_that_does_not_come_up_at_a_terminal_is_not_offered_for_editing
     _judge(
         agent,
         [
-            DockerComposeLogValidation(is_successful=False, reason="the api container exited"),
-            DockerComposeLogValidation(is_successful=True),
+            DeployValidation(is_successful=False, reason="the api container exited"),
+            DeployValidation(is_successful=True),
         ],
     )
     interact.answers["compose.edit"] = "services: {}\n"
@@ -1672,8 +1680,8 @@ def test_a_deploy_that_does_not_come_up_headless_keeps_the_secrets_it_deployed(
     _judge(
         agent,
         [
-            DockerComposeLogValidation(is_successful=False, reason="the api container exited"),
-            DockerComposeLogValidation(is_successful=True),
+            DeployValidation(is_successful=False, reason="the api container exited"),
+            DeployValidation(is_successful=True),
         ],
     )
     told = dict(
@@ -2127,6 +2135,8 @@ def test_env_vars_changes_only_the_given_key_and_recreates_only_what_reads_it(
         "ansible:run_playbook:fetch_remote_files",
         "ansible:copy_template:docker_compose_deploy",
         "ansible:run_playbook:docker_compose_deploy",
+        "ansible:copy_template:docker_compose_health",
+        "ansible:run_playbook:docker_compose_health",
     ]
     fetch = provisioners.find("run_playbook", "fetch_remote_files")
     assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV, MACHINE_COMPOSE]
@@ -2236,7 +2246,7 @@ def test_env_vars_with_a_value_that_breaks_a_service_fails_with_the_reason(
     strategy.deploy(deployment_config, environment)
     _judge(
         agent,
-        [DockerComposeLogValidation(is_successful=False, reason="api cannot reach its database")],
+        [DeployValidation(is_successful=False, reason="api cannot reach its database")],
     )
 
     with pytest.raises(DeployUnhealthy) as raised:
@@ -2256,3 +2266,315 @@ def test_env_vars_on_an_environment_never_deployed_says_so(
         strategy.set_env_vars(deployment_config, environment, {"DATABASE_URL": "postgres://x/db"})
 
     assert provisioners.actions() == []
+
+
+# --- Init jobs, and the judgment of a deploy (phase 2f) ---
+
+MIGRATE = InitJob(name="migrate", command=["python", "manage.py", "migrate"])
+SEED = InitJob(
+    name="seed", command=["python", "manage.py", "loaddata", "seed.json"], when="first_deploy"
+)
+
+
+def _job_commands(provisioners: FakeProvisionerFactory) -> List[str]:
+    """
+    :param provisioners: The factory the run got its provisioners from.
+    :return: The command each run of the run playbook was given, in order.
+    """
+    return [
+        call["extra_vars"]["command_to_run"]
+        for call in provisioners.calls
+        if call["action"] == "run_playbook"
+        and Path(call["working_dir"]).name == "docker_compose_run"
+    ]
+
+
+def _stack_playbooks(provisioners: FakeProvisionerFactory) -> List[str]:
+    """
+    :param provisioners: The factory the run got its provisioners from.
+    :return: The deploy, run and health playbooks the run ran, in order, by working directory.
+    """
+    return [
+        Path(call["working_dir"]).name
+        for call in provisioners.calls
+        if call["action"] == "run_playbook"
+        and Path(call["working_dir"]).name.startswith("docker_compose_")
+    ]
+
+
+def _deploy_prompts(agent: MagicMock) -> List[str]:
+    """
+    :param agent: The fake model.
+    :return: Every prompt it was asked to judge a deploy with.
+    """
+    return [
+        call.args[0]
+        for call in agent.run_sync.call_args_list
+        if call.kwargs.get("output_type") is DeployValidation
+    ]
+
+
+def test_env_create_runs_every_init_job_after_compose_up_and_before_the_health_wait(
+    strategy, deployment_config, environment, provisioners
+):
+    """
+    On env create, both kinds of init job run, in the order the configuration lists them, once
+    the stack is up and before anything is judged: a migration has to have run before a
+    healthcheck that reads the application's tables can pass.
+    """
+    warm = InitJob(name="warm", command=["python", "warm.py", "--all"])
+    deployment_config.services[0].init_jobs = [MIGRATE, SEED, warm]
+
+    strategy.deploy(deployment_config, environment)
+
+    assert _job_commands(provisioners) == [
+        "python manage.py migrate",
+        "python manage.py loaddata seed.json",
+        "python warm.py --all",
+    ]
+    assert _stack_playbooks(provisioners) == [
+        "docker_compose_deploy",
+        "docker_compose_run",
+        "docker_compose_run",
+        "docker_compose_run",
+        "docker_compose_health",
+    ]
+
+
+def test_release_and_update_run_only_every_release_jobs_and_env_vars_runs_none(
+    strategy, deployment_config, environment, provisioners, interact
+):
+    """
+    A first_deploy job belongs to env create alone. release and update run the every_release
+    jobs, and env vars, which changes values rather than what the stack is, runs none.
+    """
+    deployment_config.services[0].init_jobs = [MIGRATE, SEED]
+    _with_a_third_party_key(deployment_config, interact)
+    strategy.deploy(deployment_config, environment)
+
+    provisioners.calls.clear()
+    strategy.release(deployment_config, environment)
+    assert _job_commands(provisioners) == ["python manage.py migrate"]
+
+    provisioners.calls.clear()
+    deployment_config.services[0].command = ["gunicorn", "app:app"]
+    strategy.update(deployment_config, environment)
+    assert _job_commands(provisioners) == ["python manage.py migrate"]
+
+    provisioners.calls.clear()
+    strategy.set_env_vars(deployment_config, environment, {"STRIPE_KEY": "sk_live_new"})
+    assert _job_commands(provisioners) == []
+
+
+def test_an_every_release_job_that_fails_fails_the_release_before_anything_is_judged(
+    strategy, deployment_config, environment, provisioners, remote_machine, agent
+):
+    """
+    Phase 2 acceptance criterion 5: a failing every_release job fails the release as
+    DEPLOY_UNHEALTHY, carrying the job's output. Nothing is left to judge once it has failed,
+    so neither the health wait nor the model runs, and no fix location is claimed.
+    """
+    deployment_config.services[0].init_jobs = [MIGRATE]
+    strategy.deploy(deployment_config, environment)
+    health_checks = len(remote_machine.health_checks)
+    judged = len(_deploy_prompts(agent))
+    provisioners.ansible_outputs["docker_compose_run"] = _run_outputs(
+        1, stderr='relation "users" does not exist'
+    )
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.release(deployment_config, environment)
+
+    details = raised.value.details
+    assert EXIT_CODES[raised.value.code] == 4
+    assert details["fix_in"] is None
+    assert details["init_job"]["name"] == "migrate"
+    assert details["init_job"]["exit_code"] == 1
+    assert details["init_job"]["stderr_tail"] == 'relation "users" does not exist'
+    assert len(remote_machine.health_checks) == health_checks
+    assert len(_deploy_prompts(agent)) == judged
+
+
+def test_a_retried_env_create_does_not_run_a_first_deploy_job_again(
+    strategy, deployment_config, environment, provisioners, remote_machine, ctx
+):
+    """
+    A first_deploy job that succeeded is recorded, so an env create run again after the deploy
+    failed later on does not seed the database twice. An every_release job runs each time.
+    """
+    ctx.steps.use_environment("prod")
+    deployment_config.services[0].init_jobs = [MIGRATE, SEED]
+    remote_machine.containers[SERVICE_SLUG] = {"State": "restarting"}
+    with pytest.raises(DeployUnhealthy):
+        strategy.deploy(deployment_config, environment)
+
+    remote_machine.containers.clear()
+    strategy.deploy(deployment_config, environment)
+
+    assert _job_commands(provisioners) == [
+        "python manage.py migrate",
+        "python manage.py loaddata seed.json",
+        "python manage.py migrate",
+    ]
+
+
+def test_a_release_skips_an_init_job_whose_service_the_deployed_compose_file_lacks(
+    strategy, deployment_config, environment, provisioners, events, ctx
+):
+    """
+    release deploys the working directory's compose file, which may be older than the
+    configuration. A job for a service that file does not define has nothing to run in, so it is
+    skipped with a warning naming it rather than failing the release.
+    """
+    strategy.deploy(deployment_config, environment)
+    compose = yaml.safe_load(_working_compose(ctx).read_text(encoding="utf-8"))
+    del compose["services"][SERVICE_SLUG]
+    _working_compose(ctx).write_text(yaml.safe_dump(compose), encoding="utf-8")
+    deployment_config.services[0].init_jobs = [MIGRATE]
+    provisioners.calls.clear()
+
+    strategy.release(deployment_config, environment)
+
+    assert _job_commands(provisioners) == []
+    skipped = [event for event in events.events if event.data.get("job") == "migrate"]
+    assert [event.kind for event in skipped] == ["warning"]
+
+
+def test_a_service_that_never_becomes_healthy_fails_the_deploy_whatever_the_model_says(
+    strategy, deployment_config, environment, remote_machine, agent, ctx
+):
+    """
+    Phase 2 acceptance criterion 4: the facts are a floor under the model's judgment. A service
+    whose healthcheck never passes fails the deploy as DEPLOY_UNHEALTHY although the model calls
+    it a success, and the failure carries the service's logs and the containers Docker reported.
+    The model was shown the compose file that was deployed.
+    """
+    deployment_config.services[0].healthcheck = HealthCheck(http_path="/health")
+    remote_machine.containers[SERVICE_SLUG] = {"Health": "unhealthy"}
+    remote_machine.logs[SERVICE_SLUG] = "GET /health 500"
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    details = raised.value.details
+    assert EXIT_CODES[raised.value.code] == 4
+    assert list(details["failed_services"]) == [SERVICE_SLUG]
+    assert details["logs"] == {SERVICE_SLUG: "GET /health 500"}
+    health = {container["service"]: container["health"] for container in details["containers"]}
+    assert health[SERVICE_SLUG] == "unhealthy"
+    assert json.loads(json.dumps(details)) == details
+    assert remote_machine.last_deploy["compose"].rstrip() in _deploy_prompts(agent)[-1]
+    assert not (ctx.deployments_path / "environments" / "prod" / "state.yml").exists()
+
+
+def test_a_configuration_fault_is_diagnosed_and_nothing_is_repaired(
+    strategy, deployment_config, environment, agent, remote_machine, ctx
+):
+    """
+    Phase 2 acceptance criterion 12: when the model puts the fault in the configuration, the
+    failure carries its reason and where the fix belongs, and nothing is written or deployed
+    again: the one deploy stands, the working directory's compose file is the one it deployed,
+    and the configuration is as it was. With no environment created yet, the hint points at env
+    create, run again once the fix is made.
+    """
+    deployment_config.services[0].healthcheck = HealthCheck(http_path="/health")
+    remote_machine.containers[SERVICE_SLUG] = {"Health": "unhealthy"}
+    _judge(
+        agent,
+        [
+            DeployValidation(
+                is_successful=False,
+                reason="api: GET /health is a 404; set its healthcheck http_path to /healthz",
+                fix_in="config",
+            )
+        ],
+    )
+    config_before = deployment_config.model_dump(mode="json")
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    details = raised.value.details
+    assert details["fix_in"] == "config"
+    assert details["reason"] == (
+        "api: GET /health is a 404; set its healthcheck http_path to /healthz"
+    )
+    assert len(remote_machine.deploys) == 1
+    assert (
+        _working_compose(ctx).read_text(encoding="utf-8") == remote_machine.last_deploy["compose"]
+    )
+    assert deployment_config.model_dump(mode="json") == config_before
+    assert not (ctx.deployments_path / "deployments.yml").exists()
+    assert "opsmith env create --name prod" in (raised.value.hint or "")
+
+
+def test_an_application_fault_after_a_release_points_at_release_without_redeploying(
+    strategy, deployment_config, environment, agent, remote_machine
+):
+    """
+    Phase 2 acceptance criterion 13: when the model finds the application at fault, the release
+    fails as DEPLOY_UNHEALTHY with its reason and fix_in, having deployed once, and the hint
+    names the release to run once the application is fixed.
+    """
+    strategy.deploy(deployment_config, environment)
+    deploys = len(remote_machine.deploys)
+    _judge(
+        agent,
+        [
+            DeployValidation(
+                is_successful=False,
+                reason="the api raises KeyError on every request",
+                fix_in="application",
+            )
+        ],
+    )
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.release(deployment_config, environment)
+
+    assert raised.value.details["reason"] == "the api raises KeyError on every request"
+    assert raised.value.details["fix_in"] == "application"
+    assert len(remote_machine.deploys) == deploys + 1
+    assert "opsmith release --env prod" in (raised.value.hint or "")
+
+
+def test_the_health_wait_lasts_as_long_as_the_slowest_healthcheck_can_take(
+    strategy, deployment_config, environment, remote_machine
+):
+    """
+    The wait is bounded by the deployed file's healthchecks: a service checked every 100 seconds
+    with five retries needs its start period and six intervals and timeouts to reach a verdict.
+    """
+    deployment_config.services[0].healthcheck = HealthCheck(
+        http_path="/health", interval_s=100, timeout_s=5, retries=5, start_period_s=30
+    )
+
+    strategy.deploy(deployment_config, environment)
+
+    assert remote_machine.health_checks[-1]["health_wait_min_s"] == 60
+    assert remote_machine.health_checks[-1]["health_wait_max_s"] == 30 + 6 * (100 + 5)
+
+
+def test_a_model_that_cannot_be_reached_does_not_hide_a_failure_the_facts_show(
+    strategy, deployment_config, environment, agent, remote_machine
+):
+    """
+    When the facts have already failed the deploy, the model is asked only why. If it cannot
+    answer, the deploy still fails as DEPLOY_UNHEALTHY with the facts' own reason, rather than
+    as an internal error that would hide which service failed.
+    """
+    remote_machine.containers[SERVICE_SLUG] = {"State": "exited", "ExitCode": 1}
+    answer_by_shape = agent.run_sync.side_effect
+
+    def run_sync(prompt, output_type=None, **kwargs):
+        if output_type is DeployValidation:
+            raise RuntimeError("the model is unavailable")
+        return answer_by_shape(prompt, output_type=output_type, **kwargs)
+
+    agent.run_sync.side_effect = run_sync
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    assert list(raised.value.details["failed_services"]) == [SERVICE_SLUG]
+    assert raised.value.details["fix_in"] is None

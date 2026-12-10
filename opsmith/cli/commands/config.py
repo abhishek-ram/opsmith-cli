@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Optional
 
 import typer
-import yaml
 
 from opsmith.cli.state import CliState
 from opsmith.core.config import (
+    config_document_text,
     config_json_schema,
     load_config_file,
     schema_to_markdown,
@@ -115,7 +115,6 @@ def show(
     """Print the deployment configuration, as Opsmith reads it."""
     state: CliState = ctx.obj
     config = load_config_file(_config_path(state, file))
-    document = config.model_dump(mode="json")
 
-    state.renderer.render_document(yaml.dump(document, indent=2, sort_keys=False))
-    return reported(state.context, ConfigShowResult(config=document))
+    state.renderer.render_document(config_document_text(config))
+    return reported(state.context, ConfigShowResult(config=config.model_dump(mode="json")))

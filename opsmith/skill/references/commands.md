@@ -334,7 +334,7 @@ Reconcile a deployed environment with the configuration as it now stands.
 | `INTERACTION_CANCELLED` | 3 | A person was asked something and declined to answer. |
 | `MISSING_ANSWER` | 3 | A run with nobody at the keyboard reached a question it has no answer for. |
 | `ANSIBLE_FAILED` | 4 | An ansible playbook exited non-zero. |
-| `DEPLOY_UNHEALTHY` | 4 | The deployment completed but the application did not come up healthy. |
+| `DEPLOY_UNHEALTHY` | 4 | The deployment completed but did not come up healthy, or one of its init jobs failed. |
 | `DOCKER_FAILED` | 4 | A docker command exited non-zero. |
 | `EDIT_REQUIRED` | 4 | A document failed validation, the model could not fix it, and nobody can be asked to. |
 | `TERRAFORM_FAILED` | 4 | A terraform command exited non-zero. |
@@ -774,13 +774,13 @@ One of: `postgresql`, `mysql`, `mongodb`, `redis`, `rabbitmq`, `kafka`, `elastic
 
 ## InitJob
 
-A one-off command run in the service's image before it starts.
+A one-off command, such as a migration, run once a deploy's stack is up.
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `name` | string | yes |  | The job's name. |
 | `command` | string[] | yes |  | The command to run. |
-| `when` | string | no | `every_release` | Whether it runs on the first deploy only or on every release. |
+| `when` | string | no | `every_release` | every_release runs on env create, release and update. first_deploy runs on env create only, once per machine, so a first_deploy job added after the environment was created never runs. |
 
 ## Notice
 
@@ -881,7 +881,7 @@ Describes a single service to be deployed.
 | `entrypoint` | string[] | null | no | `None` | The container's entrypoint, replacing the image's. |
 | `healthcheck` | HealthCheck | null | no | `None` | How to tell the container is healthy. |
 | `resources` | Resources | null | no | `None` | What one instance of the service needs at light load. |
-| `init_jobs` | InitJob[] | no |  | One-off commands run before the service starts. |
+| `init_jobs` | InitJob[] | no |  | One-off commands run once the stack is up and before the deploy is judged, in the order they are listed. A failing job fails the deploy. |
 | `depends_on` | string[] | no |  | The service slugs and infrastructure instances this service starts after. |
 
 ## ServiceTypeEnum

@@ -194,6 +194,22 @@ def container_services(config: DeploymentConfig) -> List[ServiceInfo]:
     ]
 
 
+def init_jobs_for(config: DeploymentConfig, kinds: Set[str]) -> List[Tuple[str, InitJob]]:
+    """
+    Lists the init jobs of some kinds, in the order the configuration declares them.
+
+    :param config: What the repository deploys.
+    :param kinds: Which ``when`` values to include: ``first_deploy``, ``every_release`` or both.
+    :return: Each job, with the slug of the service it runs in.
+    """
+    return [
+        (service.name_slug, job)
+        for service in container_services(config)
+        for job in service.init_jobs
+        if job.when in kinds
+    ]
+
+
 def route_name(service: ServiceInfo, index: int) -> str:
     """
     :param service: A service with routes.
@@ -463,11 +479,7 @@ class ComposeRenderer:
             secret_keys=sorted(derived_secrets & set(env_file)),
             files=files,
             file_sources=file_sources,
-            init_jobs=[
-                (service.name_slug, job)
-                for service in container_services(config)
-                for job in service.init_jobs
-            ],
+            init_jobs=init_jobs_for(config, {"first_deploy", "every_release"}),
         )
 
     def _base(self, config: DeploymentConfig) -> Dict[str, Any]:
@@ -959,6 +971,27 @@ def _interpolated_names(value: Any) -> Set[str]:
         if escaped is None:
             names.add(braced or bare)
     return names
+
+
+def compose_services(compose_yaml: str) -> Dict[str, Dict[str, Any]]:
+    """
+    Reads the services a compose file defines.
+
+    :param compose_yaml: The compose file.
+    :return: Each service's definition, by its name, in the order the file lists them. Empty for a
+        file that cannot be read.
+    """
+    try:
+        document = yaml.safe_load(compose_yaml) or {}
+    except yaml.YAMLError:
+        return {}
+    if not isinstance(document, dict) or not isinstance(document.get("services"), dict):
+        return {}
+
+    return {
+        str(name): entry if isinstance(entry, dict) else {}
+        for name, entry in document["services"].items()
+    }
 
 
 def services_reading(compose_yaml: str, keys: Iterable[str]) -> List[str]:

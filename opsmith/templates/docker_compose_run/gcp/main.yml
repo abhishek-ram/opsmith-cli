@@ -10,8 +10,10 @@
     # an IAP tunnel for as long as the command takes. A tunnel that drops while a poll is in
     # flight costs that poll, which ansible retries; it does not cost the command, which carries
     # on. The ssh connection does not replay an execution, so nothing here can start it twice.
+    # The label keeps the proxy from routing requests to the one-off container, which carries
+    # the service's own labels and would otherwise share its traffic for as long as it runs.
     - name: Run docker compose run
-      ansible.builtin.shell: "docker compose run --rm {{ service_name_slug }} {{ command_to_run }}"
+      ansible.builtin.shell: "docker compose run --rm --label traefik.enable=false {{ service_name_slug }} {{ command_to_run }}"
       args:
         chdir: "/home/{{ ansible_user }}/app"
       register: command_output

@@ -276,3 +276,77 @@ def test_starting_a_run_command_on_aws_is_never_retried():
     task = _run_task("aws")
 
     assert task["vars"]["ansible_aws_ssm_retries"] == 0
+
+
+def _health_playbook(provider: str) -> dict:
+    """
+    Reads a provider's packaged health playbook.
+
+    :param provider: The template directory's provider name.
+    :return: Its one play, as ansible would load it.
+    """
+    playbook_path = PACKAGE_TEMPLATES_DIR / "docker_compose_health" / provider / "main.yml"
+    return yaml.safe_load(playbook_path.read_text(encoding="utf-8"))[0]
+
+
+@pytest.mark.parametrize("provider", ["aws", "gcp"])
+def test_the_health_wait_polls_with_short_reads_and_never_fails_the_playbook(provider: str):
+    """
+    The health wait is a loop of short ``docker compose ps`` reads rather than one long remote
+    script, because the SSM connection replays an execution that outlives its timeout. Running
+    out of polls is not the playbook's failure: a failing playbook hands back no markers, and
+    the facts gathered after the wait are what a deploy is judged on.
+    """
+    tasks = _health_playbook(provider)["tasks"]
+    poll = next(task for task in tasks if "until" in task)
+
+    assert poll["ansible.builtin.command"] == "docker compose ps --all --format json"
+    assert poll["ignore_errors"] is True
+    assert "retries" in poll and "delay" in poll
+    assert all(
+        task.get("failed_when") is False
+        for task in tasks
+        if task is not poll
+        and ("ansible.builtin.command" in task or "ansible.builtin.shell" in task)
+    )
+
+
+def test_the_health_playbook_is_the_same_for_every_provider():
+    """
+    Waiting for health and reading the stack back is the same on any machine with Docker; only
+    how ansible reaches the machine differs, and that is the inventory's business.
+    """
+    aws = (PACKAGE_TEMPLATES_DIR / "docker_compose_health" / "aws" / "main.yml").read_text()
+    gcp = (PACKAGE_TEMPLATES_DIR / "docker_compose_health" / "gcp" / "main.yml").read_text()
+
+    assert aws == gcp
+
+
+@pytest.mark.parametrize("provider", ["aws", "gcp"])
+def test_the_health_playbook_reads_restart_counts_without_the_containers_environment(
+    provider: str,
+):
+    """
+    ``docker inspect`` is formatted down to each container's name and restart count. The whole
+    inspection carries every value of the .env, which must never come back through a marker.
+    """
+    tasks = _health_playbook(provider)["tasks"]
+    inspect = next(
+        task for task in tasks if "docker inspect" in str(task.get("ansible.builtin.shell"))
+    )
+
+    assert (
+        "--format '{% raw %}{{.Name}} {{.RestartCount}}{% endraw %}'"
+        in inspect["ansible.builtin.shell"]
+    )
+
+
+@pytest.mark.parametrize("provider", ["aws", "gcp"])
+def test_a_one_off_container_is_kept_away_from_the_proxy(provider: str):
+    """
+    A one-off container carries its service's labels, so the proxy would route a share of the
+    service's requests to an init job for as long as it ran. The run playbook labels it out.
+    """
+    task = _run_task(provider)
+
+    assert "--label traefik.enable=false" in task["ansible.builtin.shell"]

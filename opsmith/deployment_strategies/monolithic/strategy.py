@@ -3,6 +3,7 @@ import binascii
 import functools
 import json
 import os
+import shlex
 import shutil
 import stat
 import time
@@ -10,10 +11,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Type
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from opsmith.cloud_providers.base import BaseCloudProvider, MachineType, MachineTypeList
 from opsmith.core.answers import read_env_file
+from opsmith.core.config import config_document_text
 from opsmith.core.errors import (
     AnsibleFailed,
     DeployUnhealthy,
@@ -55,15 +57,27 @@ from opsmith.deployment_strategies.monolithic.compose import (
     ComposeBundle,
     ComposeRenderer,
     compose_drops,
+    compose_services,
     container_services,
     env_file_text,
+    init_jobs_for,
     required_answers,
     services_reading,
 )
-from opsmith.prompts import (
-    DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE,
-    MONOLITHIC_MACHINE_REQUIREMENTS_PROMPT_TEMPLATE,
+from opsmith.deployment_strategies.monolithic.validation import (
+    HEALTH_WAIT_MIN_S,
+    ComposeFacts,
+    DeployCommand,
+    DeployValidation,
+    build_prompt,
+    failed_services,
+    floor_reason,
+    health_wait_seconds,
+    hint_for,
+    parse_compose_facts,
+    unhealthy_details,
 )
+from opsmith.prompts import MONOLITHIC_MACHINE_REQUIREMENTS_PROMPT_TEMPLATE
 from opsmith.types import (
     DeploymentConfig,
     DeploymentEnvironment,
@@ -72,6 +86,7 @@ from opsmith.types import (
     FileMount,
     FrontendCDNState,
     InfrastructureDependency,
+    InitJob,
     MonolithicDeploymentState,
     ServiceInfo,
     ServiceTypeEnum,
@@ -104,17 +119,6 @@ def _changed_fields(current: Dict[str, Any], deployed: Dict[str, Any]) -> List[s
     """
     return sorted(
         field for field in set(current) | set(deployed) if current.get(field) != deployed.get(field)
-    )
-
-
-class DockerComposeLogValidation(BaseModel):
-    """The result of validating the logs from a docker-compose deployment."""
-
-    is_successful: bool = Field(
-        ..., description="Whether the deployment is considered successful based on container logs."
-    )
-    reason: Optional[str] = Field(
-        None, description="If not successful, an explanation of what went wrong."
     )
 
 
@@ -778,7 +782,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         traefik_yml_content: Optional[str] = None,
         compose_files: Optional[List[Dict[str, str]]] = None,
         env_only: bool = False,
-    ) -> str:
+    ) -> None:
         """
         Deploys the working directory's compose file, with an env file, to the machine.
 
@@ -792,7 +796,6 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             kept as it is rather than replaced by the working directory's, nothing is pulled, and
             Compose recreates only the containers whose resolved configuration changed - those
             that read a changed value - instead of every one.
-        :return: The containers' logs once the stack is up.
         :raises AnsibleFailed: The playbook failed.
         """
         self.events.step(STEP_COMPOSE, "Deploying docker-compose stack to the VM")
@@ -826,32 +829,323 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         if compose_files is not None:
             extra_vars["compose_files"] = compose_files
 
-        outputs = ansible_runner.run_playbook("main.yml", extra_vars=extra_vars)
-        logs_b64 = outputs.get("docker_logs", "")
-        if logs_b64:
-            return base64.b64decode(logs_b64.encode("ascii")).decode("utf-8")
-        return ""
+        ansible_runner.run_playbook("main.yml", extra_vars=extra_vars)
 
-    def _deploy_once(
+    def _run_one_off(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        environment_state: MonolithicDeploymentState,
+        service_name_slug: str,
+        command: str,
+    ) -> Tuple[int, str, str]:
+        """
+        Runs one command in a new container of a service, through the run playbook.
+
+        The playbook hands the command's exit status and the tails of its two streams back through
+        markers, and fails only when it could not run the command at all.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment the command runs in.
+        :param environment_state: Its state, for the machine. An ``env create`` passes the state
+            it is building, since nothing is saved until the deploy has succeeded.
+        :param service_name_slug: The service whose container runs it.
+        :param command: The command, as one shell string.
+        :return: Its exit status, and the tails of what it wrote to stdout and stderr.
+        :raises AnsibleFailed: The playbook could not run the command.
+        """
+        virtual_machine = environment_state.require_virtual_machine()
+        run_command_path = (
+            self.deployments_path / "environments" / environment.name / "docker_compose_run"
+        )
+        ansible_runner = self.provisioners.ansible(run_command_path, step=STEP_RUN)
+        ansible_runner.copy_template(
+            "docker_compose_run", environment.cloud_provider_instance.name()
+        )
+
+        extra_vars = {
+            "app_name": deployment_config.app_name_slug,
+            "environment_name": environment.name,
+            "service_name_slug": service_name_slug,
+            "command_to_run": command,
+            "ansible_user": virtual_machine.user,
+            **virtual_machine.model_dump(mode="json"),
+            **environment.cloud_provider_instance.provider_detail_dump,
+        }
+        outputs = ansible_runner.run_playbook("main.yml", extra_vars=extra_vars)
+
+        return (
+            _reported_exit_code(outputs),
+            _decode_stream(outputs.get("stdout")),
+            _decode_stream(outputs.get("stderr")),
+        )
+
+    def _run_init_job(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        environment_state: MonolithicDeploymentState,
+        service_name_slug: str,
+        job: InitJob,
+        command: DeployCommand,
+    ):
+        """
+        Runs one init job, and stops the run when it fails.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being deployed.
+        :param environment_state: Its state, for the machine.
+        :param service_name_slug: The service the job runs in.
+        :param job: The job.
+        :param command: The command that is deploying, for the hint when the job fails.
+        :raises DeployUnhealthy: The job exited non-zero.
+        """
+        command_line = shlex.join(job.command)
+        self.events.step(
+            STEP_RUN,
+            f"Running init job '{job.name}' on '{service_name_slug}': {command_line}",
+            service=service_name_slug,
+            job=job.name,
+        )
+        exit_code, stdout_tail, stderr_tail = self._run_one_off(
+            deployment_config, environment, environment_state, service_name_slug, command_line
+        )
+        if exit_code == 0:
+            self.events.log(STEP_RUN, f"Init job '{job.name}' finished.")
+            return
+
+        last_lines = (stderr_tail.strip() or stdout_tail.strip()).splitlines()[-1:]
+        reason = f"init job '{job.name}' on {service_name_slug} exited with code {exit_code}"
+        if last_lines:
+            reason += f": {last_lines[0]}"
+        raise DeployUnhealthy(
+            f"The deployment of '{environment.name}' did not come up: {reason}",
+            hint=hint_for(None, command, environment.name),
+            details={
+                "environment": environment.name,
+                "reason": reason,
+                "fix_in": None,
+                "init_job": {
+                    "name": job.name,
+                    "service": service_name_slug,
+                    "command": list(job.command),
+                    "exit_code": exit_code,
+                    "stdout_tail": stdout_tail,
+                    "stderr_tail": stderr_tail,
+                },
+            },
+        )
+
+    def _run_init_jobs(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        environment_state: MonolithicDeploymentState,
+        init_jobs: List[Tuple[str, InitJob]],
+        deployed_compose: str,
+        command: DeployCommand,
+    ):
+        """
+        Runs the init jobs of a deploy, in order, once the stack is up and before it is judged.
+
+        They run before the judgment because a job is usually a migration, and an application
+        whose healthcheck reads its own tables cannot pass it until the migration has run. A
+        ``first_deploy`` job that succeeded is recorded in the step ledger under the machine's
+        instance id, so an ``env create`` run again after a later step failed does not run a seed
+        twice, while a new machine runs it afresh. A job whose service the deployed compose file
+        does not define - ``release`` deploys a file that may be older than the configuration -
+        is skipped with a warning.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being deployed.
+        :param environment_state: Its state, for the machine.
+        :param init_jobs: The jobs to run, each with the slug of its service.
+        :param deployed_compose: The compose file that was deployed.
+        :param command: The command that is deploying.
+        :raises DeployUnhealthy: A job failed. The jobs after it do not run.
+        """
+        if not init_jobs:
+            return
+
+        defined = compose_services(deployed_compose)
+        instance_id = environment_state.require_virtual_machine().instance_id
+        for service_name_slug, job in init_jobs:
+            if service_name_slug not in defined:
+                self.events.warning(
+                    STEP_RUN,
+                    (
+                        f"Skipped init job '{job.name}': the deployed compose file has no service"
+                        f" '{service_name_slug}'. Run 'opsmith update' to deploy it."
+                    ),
+                    service=service_name_slug,
+                    job=job.name,
+                )
+                continue
+
+            if job.when != "first_deploy":
+                self._run_init_job(
+                    deployment_config,
+                    environment,
+                    environment_state,
+                    service_name_slug,
+                    job,
+                    command,
+                )
+                continue
+
+            with self.steps.once(
+                f"init_job.{instance_id}.{service_name_slug}.{job.name}"
+            ) as should_run:
+                if should_run:
+                    self._run_init_job(
+                        deployment_config,
+                        environment,
+                        environment_state,
+                        service_name_slug,
+                        job,
+                        command,
+                    )
+                else:
+                    self.events.log(
+                        STEP_RUN,
+                        f"Init job '{job.name}' already ran on this machine; skipped.",
+                        service=service_name_slug,
+                        job=job.name,
+                    )
+
+    def _wait_for_health(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        environment_state: MonolithicDeploymentState,
+        deployed_compose: str,
+    ) -> ComposeFacts:
+        """
+        Waits for the stack's healthchecks, and gathers what Docker then says about it.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being deployed.
+        :param environment_state: Its state, for the machine.
+        :param deployed_compose: The compose file that was deployed, whose healthchecks bound the
+            wait.
+        :return: Each container's state, health, exit code and restart count, and each service's
+            last log lines.
+        :raises AnsibleFailed: The playbook failed.
+        """
+        virtual_machine = environment_state.require_virtual_machine()
+        health_path = (
+            self.deployments_path / "environments" / environment.name / "docker_compose_health"
+        )
+        ansible_runner = self.provisioners.ansible(health_path, step=STEP_COMPOSE)
+        ansible_runner.copy_template(
+            "docker_compose_health", environment.cloud_provider_instance.name()
+        )
+
+        deadline = health_wait_seconds(deployed_compose)
+        extra_vars = {
+            "app_name": deployment_config.app_name_slug,
+            "environment_name": environment.name,
+            "ansible_user": virtual_machine.user,
+            "health_wait_min_s": HEALTH_WAIT_MIN_S,
+            "health_wait_max_s": deadline,
+            **virtual_machine.model_dump(mode="json"),
+            **environment.cloud_provider_instance.provider_detail_dump,
+        }
+        with self.events.waiting(
+            STEP_COMPOSE, f"Waiting up to {deadline}s for the services to come up..."
+        ):
+            outputs = ansible_runner.run_playbook("main.yml", extra_vars=extra_vars)
+        return parse_compose_facts(outputs)
+
+    def _judge(
+        self,
+        deployment_config: DeploymentConfig,
+        facts: ComposeFacts,
+        failed: Dict[str, str],
+        deployed_compose: str,
+        command: DeployCommand,
+        rendered: bool,
+    ) -> DeployValidation:
+        """
+        Asks the model whether the deploy came up, and where the fix belongs when it did not.
+
+        When the floor has already failed the deploy, the model is asked for the diagnosis alone,
+        and a model that cannot be reached leaves the floor's own verdict standing rather than
+        hiding it behind an error of its own.
+
+        :param deployment_config: What the repository deploys.
+        :param facts: What the health playbook gathered.
+        :param failed: The services the floor failed, and why.
+        :param deployed_compose: The compose file that was deployed.
+        :param command: The command that deployed.
+        :param rendered: Whether that file was rendered from the configuration.
+        :return: The model's judgment.
+        """
+        prompt = build_prompt(
+            facts,
+            failed,
+            deployed_compose,
+            config_document_text(deployment_config),
+            command,
+            rendered,
+        )
+        with self.events.waiting(STEP_COMPOSE, "Judging the deployment with the LLM..."):
+            if not failed:
+                response = self.agent.run_sync(
+                    prompt, output_type=DeployValidation, deps=self.agent_deps
+                )
+                return response.output
+
+            # The one place a model error is not the run's error: the facts have already decided.
+            try:
+                response = self.agent.run_sync(
+                    prompt, output_type=DeployValidation, deps=self.agent_deps
+                )
+            except Exception as err:
+                self.events.warning(
+                    STEP_COMPOSE, f"The model could not diagnose the failure: {err}"
+                )
+                return DeployValidation(is_successful=False)
+            return response.output
+
+    def _deploy_and_judge(
         self,
         deployment_config: DeploymentConfig,
         environment: DeploymentEnvironment,
         environment_state: MonolithicDeploymentState,
         env_file_content: str,
-        traefik_yml_content: Optional[str],
-        compose_files: Optional[List[Dict[str, str]]],
+        *,
+        command: DeployCommand,
+        deployed_compose: str,
+        init_jobs: Optional[List[Tuple[str, InitJob]]] = None,
+        traefik_yml_content: Optional[str] = None,
+        compose_files: Optional[List[Dict[str, str]]] = None,
         env_only: bool = False,
-    ) -> Tuple[bool, Optional[str]]:
+    ):
         """
-        Deploys the stack and judges whether it came up.
+        Deploys the stack, runs its init jobs, and stops the run if it does not come up.
 
-        The model judges from the containers' logs. A playbook that failed outright has nothing
-        for it to judge, so its output is the reason, and the model is not asked.
+        The order is ``compose up``, the init jobs, the health wait, then the judgment: the facts
+        first, as a floor no judgment can lift, then the model. When the deploy failed, the model
+        says why and where the fix belongs, and that is where it stops: nothing is written - not
+        the configuration, and not the compose file, which the next ``update`` would render over.
 
-        :return: Whether the stack came up, and what went wrong when it did not.
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being deployed.
+        :param environment_state: Its state, for the machine.
+        :param env_file_content: The env file's text.
+        :param command: The command that is deploying, which decides what the hint says next.
+        :param deployed_compose: The compose file being deployed: the working directory's, or the
+            machine's when only the env file changes.
+        :param init_jobs: The init jobs to run once the stack is up, each with its service's slug.
+        :param traefik_yml_content: The proxy's config, or None to keep the machine's.
+        :param compose_files: The files the services mount, or None to keep the machine's.
+        :param env_only: Whether only the env file changes, keeping the machine's compose file and
+            recreating only what reads a changed value. See :meth:`_deploy_docker_compose`.
+        :raises DeployUnhealthy: An init job failed, or the stack did not come up.
         """
         try:
-            logs = self._deploy_docker_compose(
+            self._deploy_docker_compose(
                 deployment_config,
                 environment,
                 environment_state,
@@ -860,64 +1154,48 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 compose_files,
                 env_only=env_only,
             )
-        except AnsibleFailed as err:
-            return False, f"{err.message}\n{err.details.get('output_tail', '')}".strip()
-
-        with self.events.waiting(STEP_COMPOSE, "Validating deployment logs with LLM..."):
-            prompt = DOCKER_COMPOSE_LOG_VALIDATION_PROMPT_TEMPLATE.format(container_logs=logs)
-            response = self.agent.run_sync(
-                prompt, output_type=DockerComposeLogValidation, deps=self.agent_deps
+            self._run_init_jobs(
+                deployment_config,
+                environment,
+                environment_state,
+                init_jobs or [],
+                deployed_compose,
+                command,
             )
-        return response.output.is_successful, response.output.reason
+            facts = self._wait_for_health(
+                deployment_config, environment, environment_state, deployed_compose
+            )
+        except AnsibleFailed as err:
+            # A playbook that failed outright has nothing for the model to judge: its output is
+            # the reason.
+            reason = f"{err.message}\n{err.details.get('output_tail', '')}".strip()
+            raise DeployUnhealthy(
+                f"The deployment of '{environment.name}' did not come up: {reason}",
+                hint=hint_for(None, command, environment.name),
+                details={"environment": environment.name, "reason": reason, "fix_in": None},
+            ) from err
 
-    def _deploy_and_judge(
-        self,
-        deployment_config: DeploymentConfig,
-        environment: DeploymentEnvironment,
-        environment_state: MonolithicDeploymentState,
-        env_file_content: str,
-        traefik_yml_content: Optional[str] = None,
-        compose_files: Optional[List[Dict[str, str]]] = None,
-        env_only: bool = False,
-    ):
-        """
-        Deploys the working directory's compose file and stops the run if it does not come up.
-
-        Nothing is regenerated, and nobody is handed the file to edit, at a terminal or not: the
-        next ``update`` renders it from the configuration again, so an edit would last only until
-        then, and be dropped without a word. What is at fault is fixed where it lives - the
-        configuration, the application or a Dockerfile - and the command run again.
-
-        :param deployment_config: What the repository deploys.
-        :param environment: The environment being deployed.
-        :param environment_state: Its state, for the machine.
-        :param env_file_content: The env file's text.
-        :param traefik_yml_content: The proxy's config, or None to keep the machine's.
-        :param compose_files: The files the services mount, or None to keep the machine's.
-        :param env_only: Whether only the env file changes, keeping the machine's compose file and
-            recreating only what reads a changed value. See :meth:`_deploy_docker_compose`.
-        :raises DeployUnhealthy: The stack did not come up.
-        """
-        is_successful, reason = self._deploy_once(
-            deployment_config,
-            environment,
-            environment_state,
-            env_file_content,
-            traefik_yml_content,
-            compose_files,
-            env_only=env_only,
+        failed = failed_services(facts, compose_services(deployed_compose))
+        rendered = (
+            command in ("env create", "update")
+            or environment_state.compose_renderer_version is not None
         )
-        if is_successful:
-            self.events.log(STEP_COMPOSE, "Docker compose deployment was successful.")
+        validation = self._judge(
+            deployment_config, facts, failed, deployed_compose, command, rendered
+        )
+        if not failed and validation.is_successful:
+            self.events.log(STEP_COMPOSE, "Every service came up.")
             return
 
+        reason = (
+            validation.reason
+            or floor_reason(failed)
+            or "The model judged that the deployment did not come up, without saying why."
+        )
         raise DeployUnhealthy(
             f"The deployment of '{environment.name}' did not come up: {reason}",
-            hint=(
-                "Fix what the reason names - the configuration, the application or a"
-                " Dockerfile - then run the command again."
-            ),
-            details={"environment": environment.name, "reason": reason},
+            hint=hint_for(validation.fix_in, command, environment.name),
+            details=unhealthy_details(environment.name, reason, validation.fix_in, facts, failed),
         )
 
     @staticmethod
@@ -1549,6 +1827,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 environment,
                 env_state,
                 env_file_text(bundle.env_file),
+                command="env create",
+                deployed_compose=bundle.compose_yaml,
+                init_jobs=init_jobs_for(deployment_config, {"first_deploy", "every_release"}),
                 traefik_yml_content=bundle.traefik_yaml,
                 compose_files=compose_files,
             )
@@ -1708,7 +1989,15 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
                 # The proxy's config and the mounted files are left as the machine has them: they
                 # are rendered, and a release renders nothing.
-                self._deploy_and_judge(deployment_config, environment, env_state, env_file_content)
+                self._deploy_and_judge(
+                    deployment_config,
+                    environment,
+                    env_state,
+                    env_file_content,
+                    command="release",
+                    deployed_compose=docker_compose_path.read_text(encoding="utf-8"),
+                    init_jobs=init_jobs_for(deployment_config, {"every_release"}),
+                )
                 self.events.log(STEP_COMPOSE, "Release deployed successfully.")
 
                 validated = True
@@ -1831,7 +2120,13 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             services=recreated,
         )
         self._deploy_and_judge(
-            deployment_config, environment, env_state, env_file_content, env_only=True
+            deployment_config,
+            environment,
+            env_state,
+            env_file_content,
+            command="env vars",
+            deployed_compose=machine_compose,
+            env_only=True,
         )
         self.events.log(STEP_COMPOSE, "The new values are deployed.")
 
@@ -2071,31 +2366,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 hint="Run 'opsmith deploy' for this environment first.",
             )
 
-        ansible_user = env_state.virtual_machine.user
-
-        run_command_path = (
-            self.deployments_path / "environments" / environment.name / "docker_compose_run"
+        exit_code, stdout_tail, stderr_tail = self._run_one_off(
+            deployment_config, environment, env_state, service_name_slug, command
         )
-        ansible_runner = self.provisioners.ansible(run_command_path, step=STEP_RUN)
-        ansible_runner.copy_template(
-            "docker_compose_run", environment.cloud_provider_instance.name()
-        )
-
-        extra_vars = {
-            "app_name": deployment_config.app_name_slug,
-            "environment_name": environment.name,
-            "service_name_slug": service_name_slug,
-            "command_to_run": command,
-            "ansible_user": ansible_user,
-            **env_state.virtual_machine.model_dump(mode="json"),
-            **environment.cloud_provider_instance.provider_detail_dump,
-        }
-        outputs = ansible_runner.run_playbook(
-            "main.yml",
-            extra_vars=extra_vars,
-        )
-
-        exit_code = _reported_exit_code(outputs)
         if exit_code != 0:
             self.events.warning(STEP_RUN, f"The command exited with code {exit_code}.")
 
@@ -2105,8 +2378,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             target=env_state.virtual_machine.public_ip,
             command=command,
             exit_code=exit_code,
-            stdout_tail=_decode_stream(outputs.get("stdout")),
-            stderr_tail=_decode_stream(outputs.get("stderr")),
+            stdout_tail=stdout_tail,
+            stderr_tail=stderr_tail,
         )
 
     def update(
@@ -2323,6 +2596,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 environment,
                 env_state,
                 env_file_text(bundle.env_file),
+                command="update",
+                deployed_compose=bundle.compose_yaml,
+                init_jobs=init_jobs_for(deployment_config, {"every_release"}),
                 traefik_yml_content=bundle.traefik_yaml,
                 compose_files=compose_files,
             )
