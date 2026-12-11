@@ -54,14 +54,24 @@ Then create it, passing what the plan asked for:
 
 ```shell
 opsmith env create --name dev --provider AWS --region us-east-1 --strategy Monolithic \
-  --domain api=api.example.com --domain-email you@example.com
+  --domain api=api.example.com --domain-email you@example.com \
+  --workload-scale small --availability single
 ```
 
-This provisions real infrastructure and takes minutes. Progress streams on stderr. It will stop at
-least once:
+`--workload-scale` is how many people use it on a busy day and `--availability` whether it must
+keep serving if a machine fails; ask the user rather than guessing. This provisions real
+infrastructure and takes minutes. Progress streams on stderr. It will stop at least once:
 
 - **Exit 3** — an answer is missing. `error.details.key` names it. Add `--answer <key>=<value>`
   and run the whole command again; everything already answered is remembered.
+- **Exit 3 on `env.capacity.confirm`** — the capacity plan, before anything is created.
+  `error.details.plan` holds the machine and its hourly price, the replicas of each service, the
+  storage it assumed and what it assumed about load. Show the user; then run again with
+  `--answer env.capacity.confirm=true`, or with `--instance-type` set to one of
+  `error.details.plan.alternatives`. The estimate is remembered, so running again costs no second
+  model call.
+- **Exit 2 with `CAPACITY_UNSATISFIABLE`** — nothing the region offers is large enough.
+  `error.details` says what was needed and the largest type there is.
 - **Exit 8** — a DNS record has to exist before TLS can be issued. `error.details` gives the exact
   record. The user creates it; then run the same command again.
 
@@ -109,6 +119,20 @@ one the environment already holds is kept. To add one, declare it in `deployment
 ```shell
 opsmith update --env dev --env-var SENTRY_DSN=https://key@sentry.example.com/1
 ```
+
+When the services, the infrastructure or the workload changed, `update` plans the capacity again
+and stops at `env.capacity.confirm` with the new plan. It deploys the new replicas, but leaves the
+machine as it is; when the plan wants another one, `result.next_steps` says to resize:
+
+```shell
+opsmith update --env dev --workload-scale medium --answer env.capacity.confirm=true
+opsmith env resize --env dev
+```
+
+`env resize` stops and starts the machine as the planned type, keeping its disk and its address,
+and its services are down meanwhile - so it stops at `env.capacity.confirm`, which defaults to no.
+Ask the user before answering it. A type of the other architecture is refused: a machine cannot
+change architecture in place.
 
 ## Changing a value that is set
 

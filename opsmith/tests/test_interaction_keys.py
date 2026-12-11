@@ -38,8 +38,8 @@ EXEMPT_DIRECTORIES: Set[str] = {"tests"}
 #: two can disagree, which is what the test below exists to stop.
 DECLARED_AND_ASKED_BY_HAND: Dict[str, Set[str]] = {
     "core/operations.py": {"env.cloud_provider", "env.name", "env.strategy"},
+    "core/capacity.py": {"env.capacity.confirm"},
     "deployment_strategies/monolithic/strategy.py": {
-        "env.instance_type",
         "envvar.<*>",
         "build_env.<*>.<*>",
     },

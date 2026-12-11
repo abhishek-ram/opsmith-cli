@@ -266,5 +266,26 @@ resource "aws_instance" "app_server" {
   tags = merge(local.common_tags, {
     Name = "${var.app_name}-${var.environment}-monolithic-server"
   })
+
+  # The AMI parameter moves to a newer image over time, and a changed AMI replaces the instance -
+  # and with it the disk every volume lives on. The machine keeps the image it was created from;
+  # a change of instance type is made in place, by stopping and starting it.
+  lifecycle {
+    ignore_changes = [ami]
+  }
+}
+
+# A reserved address, so the machine keeps its IP - and its DNS records stay right - when it is
+# stopped and started to change its type. It costs what the auto-assigned address did while the
+# machine runs. The domain is left to the provider: every allocation is in a VPC now, and naming
+# it would need a newer provider than an existing project may have locked.
+resource "aws_eip" "app_server" {
+  instance = aws_instance.app_server.id
+
+  depends_on = [aws_internet_gateway.gw]
+
+  tags = merge(local.common_tags, {
+    Name = "${var.app_name}-${var.environment}-ip"
+  })
 }
 

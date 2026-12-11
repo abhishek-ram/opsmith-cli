@@ -10,21 +10,35 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Type
 
-import yaml
 from pydantic import BaseModel, ValidationError
 
-from opsmith.cloud_providers.base import BaseCloudProvider, MachineType, MachineTypeList
+from opsmith.cloud_providers.base import (
+    BaseCloudProvider,
+    CpuArchitectureEnum,
+    MachineType,
+    MachineTypeList,
+)
 from opsmith.core.answers import read_env_file
+from opsmith.core.capacity import (
+    CONFIRM_MESSAGE,
+    capacity_confirm_question,
+    confirm_capacity,
+    forget_estimates,
+    plan_and_confirm,
+    replan_reasons,
+)
 from opsmith.core.config import config_document_text
 from opsmith.core.errors import (
     AnsibleFailed,
+    CapacityUnsatisfiable,
     DeployUnhealthy,
+    InteractionCancelled,
     InvalidArgument,
     InvalidConfig,
-    LlmGaveUp,
     UnknownEnvironment,
 )
 from opsmith.core.events import (
+    STEP_CAPACITY,
     STEP_COMPOSE,
     STEP_DESTROY,
     STEP_DNS,
@@ -41,6 +55,7 @@ from opsmith.core.results import (
     DestroyResult,
     DnsRecord,
     EnvCreateResult,
+    EnvResizeResult,
     EnvStatusResult,
     EnvVarsResult,
     ReleaseResult,
@@ -50,6 +65,7 @@ from opsmith.core.results import (
     UpdateResult,
 )
 from opsmith.deployment_strategies.base import BaseDeploymentStrategy
+from opsmith.deployment_strategies.monolithic.capacity import plan_machine
 from opsmith.deployment_strategies.monolithic.compose import (
     COMPOSE_RENDERER_VERSION,
     FILES_DIR,
@@ -57,6 +73,7 @@ from opsmith.deployment_strategies.monolithic.compose import (
     ComposeBundle,
     ComposeRenderer,
     compose_drops,
+    compose_replicas,
     compose_services,
     container_services,
     env_file_text,
@@ -77,8 +94,10 @@ from opsmith.deployment_strategies.monolithic.validation import (
     parse_compose_facts,
     unhealthy_details,
 )
-from opsmith.prompts import MONOLITHIC_MACHINE_REQUIREMENTS_PROMPT_TEMPLATE
 from opsmith.types import (
+    CapacityEstimate,
+    CapacityPlan,
+    CapacityRecord,
     DeploymentConfig,
     DeploymentEnvironment,
     DomainInfo,
@@ -259,27 +278,23 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         """
         Declares what this strategy asks on top of what making an environment asks anyway.
 
-        The three are the machine to run on, the runtime value of every environment variable the
-        services declare, and the build-time value of every one a frontend declares. None of them
-        is asked from here - each is asked inline at the point in the deploy that needs it - so
-        these declarations exist to be reported by ``opsmith env plan`` and are checked against
-        the call sites by the test suite.
+        The three are the runtime value of every environment variable the services declare, the
+        agreement to the capacity plan, and the build-time value of every one a frontend
+        declares, in the order a deploy reaches them. None of them is asked from here - each is
+        asked inline at the point in the deploy that needs it - so these declarations exist to be
+        reported by ``opsmith env plan`` and are checked against the call sites by the test suite.
+        The machine type is never asked: the plan chooses it, and ``--instance-type`` overrides.
 
-        :return: The instance type, the runtime variables and the frontend build variables.
+        :return: The runtime variables, the capacity plan and the frontend build variables.
         """
         return [
-            Question(
-                key="env.instance_type",
-                message="Select an instance type for the new environment",
-                primitive="select",
-                asked_by=cls.name(),
-            ),
             Question(
                 key="envvar.<KEY>",
                 message="Enter value for a runtime environment variable",
                 asked_by=cls.name(),
                 for_each=cls.runtime_variables,
             ),
+            capacity_confirm_question(cls.name(), when=cls.plans_capacity),
             Question(
                 key="build_env.<slug>.<KEY>",
                 message="Enter a frontend's build-time environment variable",
@@ -287,6 +302,15 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 for_each=cls.build_variables,
             ),
         ]
+
+    @staticmethod
+    def plans_capacity(resolution: Resolution) -> bool:
+        """
+        :param resolution: What is known, for the configuration.
+        :return: Whether a deploy plans capacity: only when something runs on the machine.
+        """
+        config = resolution.deployment_config
+        return config is not None and bool(config.services_that_run())
 
     @staticmethod
     def runtime_variables(resolution: Resolution) -> List[Variant]:
@@ -1175,7 +1199,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 details={"environment": environment.name, "reason": reason, "fix_in": None},
             ) from err
 
-        failed = failed_services(facts, compose_services(deployed_compose))
+        failed = failed_services(
+            facts, compose_services(deployed_compose), compose_replicas(deployed_compose)
+        )
         rendered = (
             command in ("env create", "update")
             or environment_state.compose_renderer_version is not None
@@ -1202,6 +1228,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
     def _detect_configuration_changes(
         current_config: DeploymentConfig,
         deployed_state: MonolithicDeploymentState,
+        environment: Optional[DeploymentEnvironment] = None,
     ) -> Tuple[bool, Dict[str, List]]:
         """
         Detects changes between the current configuration and the deployed snapshots.
@@ -1217,8 +1244,13 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         a change to what the renderer writes reaches the environment on its next update even
         though its configuration did not change.
 
+        The capacity is counted as changed when the plan has to be made again - see
+        :func:`~opsmith.core.capacity.replan_reasons` - which needs the environment, for its
+        workload; without one it never is.
+
         :param current_config: The configuration as it now stands.
         :param deployed_state: The environment's state, holding what was last deployed.
+        :param environment: The environment, for its workload.
         :return: Whether anything changed, and the changes by kind. ``fields_modified`` names each
             changed field as ``services.<slug>.<field>`` or ``infra.<instance>.<field>``; it
             explains the ``*_modified`` entries rather than deciding whether there are changes.
@@ -1231,6 +1263,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "infra_removed": [],
             "infra_modified": [],
             "compose_modified": [],
+            "capacity_modified": [],
             "fields_modified": [],
         }
 
@@ -1290,6 +1323,11 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         ):
             changes["compose_modified"].append("docker-compose.yml")
 
+        if environment is not None:
+            changes["capacity_modified"] = replan_reasons(
+                current_config, environment, deployed_state.capacity_plan
+            )
+
         has_changes = any(
             changes[kind]
             for kind in (
@@ -1300,6 +1338,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 "infra_removed",
                 "infra_modified",
                 "compose_modified",
+                "capacity_modified",
             )
         )
 
@@ -1323,7 +1362,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :param environment: The environment being released to.
         :param env_state: Its state, holding what was last deployed.
         """
-        has_changes, changes = self._detect_configuration_changes(deployment_config, env_state)
+        has_changes, changes = self._detect_configuration_changes(
+            deployment_config, env_state, environment
+        )
         if not has_changes:
             return
 
@@ -1579,43 +1620,147 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         return outputs
 
-    def _select_virtual_machine_type(
+    def plan_capacity(
         self,
         deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        estimate: CapacityEstimate,
+        machine_types: MachineTypeList,
+    ) -> CapacityPlan:
+        """
+        Plans the one machine every container of the environment runs on.
+
+        The arithmetic is :func:`~opsmith.deployment_strategies.monolithic.capacity.plan_machine`;
+        what this adds is the machine type somebody named with ``--instance-type``, which overrides
+        the planned one.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment, for its workload.
+        :param estimate: What the workload needs.
+        :param machine_types: The machines on offer, in the provider's order of preference.
+        :return: The plan, with one machine.
+        :raises CapacityUnsatisfiable: Nothing on offer meets the plan.
+        :raises InvalidArgument: The named type is not offered, or the images cannot run on it.
+        """
+        found, instance_type = self.interact.supplied("env.instance_type")
+        return plan_machine(
+            deployment_config,
+            environment,
+            estimate,
+            machine_types,
+            deployment_config.allowed_architectures(),
+            instance_type=str(instance_type) if found and instance_type else None,
+        )
+
+    def _plan_environment(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
         cloud_provider: BaseCloudProvider,
-    ) -> MachineType:
-        """Selects a virtual machine type for a new deployment environment."""
-        with self.events.waiting(STEP_VM, "Fetching available instance types"):
-            machine_type_list = cloud_provider.get_instance_types()
+        *,
+        previous: Optional[CapacityRecord] = None,
+        architecture: Optional[CpuArchitectureEnum] = None,
+    ) -> Optional[CapacityRecord]:
+        """
+        Plans the environment's capacity against what the provider offers, and has it agreed to.
 
-        services_yaml = yaml.dump([s.model_dump(mode="json") for s in deployment_config.services])
-        infra_deps_yaml = yaml.dump(
-            [i.model_dump(mode="json") for i in deployment_config.infra_deps]
-        )
-        machine_types_yaml = yaml.dump(machine_type_list.model_dump(mode="json"))
+        :param deployment_config: What the repository deploys: the whole configuration, since the
+            estimate's baseline resources are written into it.
+        :param environment: The environment being planned.
+        :param cloud_provider: Its provider, for the machines on offer.
+        :param previous: The plan the environment was deployed with, when there is one.
+        :param architecture: The architecture the machine already has, which a plan for an
+            existing machine has to keep: no machine changes architecture in place.
+        :return: The agreed plan, or None when it was declined.
+        :raises CapacityUnsatisfiable: Nothing on offer meets the plan, or the machine's
+            architecture can no longer run the configuration's images.
+        """
+        machine_types = self._machine_catalog(cloud_provider)
 
-        prompt = MONOLITHIC_MACHINE_REQUIREMENTS_PROMPT_TEMPLATE.format(
-            services_yaml=services_yaml,
-            infra_deps_yaml=infra_deps_yaml,
-            machine_types_yaml=machine_types_yaml,
-        )
-
-        with self.events.waiting(STEP_VM, "Waiting for LLM to select machine types"):
-            response = self.agent.run_sync(
-                prompt, output_type=MachineTypeList, deps=self.agent_deps
+        if architecture is not None:
+            if architecture not in deployment_config.allowed_architectures():
+                raise CapacityUnsatisfiable(
+                    f"The machine of '{environment.name}' is {architecture.value}, and an image"
+                    " the configuration runs is not published for it.",
+                    hint=(
+                        "A machine cannot change architecture in place. Run the image on the"
+                        " machine's platform, or create a new environment for this configuration."
+                    ),
+                    details={
+                        "environment": environment.name,
+                        "architecture": architecture.value,
+                        "architectures": [
+                            allowed.value for allowed in deployment_config.allowed_architectures()
+                        ],
+                    },
+                )
+            machine_types = MachineTypeList(
+                machines=[
+                    machine
+                    for machine in machine_types.machines
+                    if machine.architecture == architecture
+                ]
             )
 
-        suggested_machine_types = response.output
-        choices = suggested_machine_types.as_options()
+        return plan_and_confirm(
+            self.ctx,
+            self,
+            deployment_config,
+            environment,
+            machine_types,
+            previous=previous,
+        )
 
-        if not choices:
-            raise LlmGaveUp(
-                "No suitable instance types found.",
-                hint="The model returned no machine type matching the detected services.",
-            )
+    def _declined_plan(self, environment: DeploymentEnvironment) -> InteractionCancelled:
+        """
+        The stop for a capacity plan nobody agreed to on ``env create``.
 
-        return self.interact.select(
-            "env.instance_type", "Select an instance type for the new environment", choices
+        :param environment: The environment being created.
+        :return: The error to raise, whose hint says how to choose another machine.
+        """
+        return InteractionCancelled(
+            "env.capacity.confirm",
+            CONFIRM_MESSAGE,
+            hint=(
+                f"Run 'opsmith env create --name {environment.name}' again and agree to the plan,"
+                " choose another machine with --instance-type, or plan for another workload with"
+                " --workload-scale and --availability."
+            ),
+        )
+
+    def _notify_planned_resize(
+        self,
+        environment: DeploymentEnvironment,
+        virtual_machine: VirtualMachineState,
+        capacity: CapacityRecord,
+    ):
+        """
+        Says when a new plan wants a different machine than the one the environment runs on,
+        which ``update`` never changes by itself.
+
+        :param environment: The environment.
+        :param virtual_machine: The machine it runs on.
+        :param capacity: The new plan.
+        """
+        planned = capacity.plan.machines[0]
+        if planned.instance_type == virtual_machine.instance_type:
+            return
+
+        self.interact.notify(
+            (
+                f"The capacity plan puts '{environment.name}' on {planned.instance_type}"
+                f" ({planned.cpu} vCPUs, {planned.ram_gb:g} GB); it runs on"
+                f" {virtual_machine.instance_type} ({virtual_machine.cpu} vCPUs,"
+                f" {virtual_machine.ram_gb:g} GB). The machine is changed only when you resize it."
+            ),
+            details={
+                "instance_type": virtual_machine.instance_type,
+                "planned_instance_type": planned.instance_type,
+                "next_steps": [
+                    f"Run 'opsmith env resize --env {environment.name}' to move it to"
+                    f" {planned.instance_type}."
+                ],
+            },
         )
 
     def _wait_for_dns_records(
@@ -1753,6 +1898,17 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             answers = self._collect_answers(deployment_config, machine_env={})
 
         env_state = MonolithicDeploymentState()
+        machine_type: Optional[MachineType] = None
+        if other_services:
+            # Planned before anything is created - the frontends included - so a plan that fits
+            # no machine, or one nobody agrees to, stops the run having spent nothing.
+            self.events.step(STEP_CAPACITY, f"Planning capacity on {cloud_provider.name()}...")
+            capacity = self._plan_environment(deployment_config, environment, cloud_provider)
+            if capacity is None:
+                raise self._declined_plan(environment)
+            env_state.capacity_plan = capacity
+            machine_type = capacity.plan.machines[0].machine_type()
+
         if frontend_services:
             self.events.step(STEP_FRONTEND, "Deploying frontend services...")
             domains_map = {d.service_name_slug: d for d in environment.domains}
@@ -1769,21 +1925,14 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                     deployment_config, environment, domain_info, cloud_provider, service, env_state
                 )
 
-        if other_services:
-            # The machine is chosen before anything is built, because its architecture is the one
-            # the images are built for. Choosing creates nothing, so a build that fails still
-            # leaves no machine behind.
-            self.events.step(STEP_VM, f"Selecting instance type on {cloud_provider.name()}...")
-            selected_machine_type = self._select_virtual_machine_type(
-                self._backend_config(deployment_config), cloud_provider
-            )
-            instance_type = selected_machine_type.name
-
-            instance_arch = selected_machine_type.architecture
+        if machine_type is not None:
+            # The images are built for the planned machine's architecture, before the machine
+            # exists, so a build that fails leaves no machine behind.
+            instance_arch = machine_type.architecture
             self.events.log(
                 STEP_VM,
-                f"Selected instance type: {instance_type} ({instance_arch.value})",
-                instance_type=instance_type,
+                f"Planned instance type: {machine_type.name} ({instance_arch.value})",
+                instance_type=machine_type.name,
                 architecture=instance_arch.value,
             )
 
@@ -1802,7 +1951,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             virtual_machine_state = self._create_virtual_machine(
                 self._backend_config(deployment_config),
                 environment,
-                selected_machine_type,
+                machine_type,
                 cloud_provider,
             )
 
@@ -1845,6 +1994,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         self._save_deployment_state(
             env_state, deployment_config, env_state_path, rendered=bool(other_services)
         )
+        # The plan is in the state now, so the estimate it came from is not needed to resume.
+        forget_estimates(self.ctx)
 
         return EnvCreateResult(
             environment=environment.name,
@@ -2136,6 +2287,228 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             services_recreated=recreated,
         )
 
+    def resize(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        instance_type: Optional[str],
+    ) -> EnvResizeResult:
+        """
+        Moves the environment's machine to another type of the same architecture.
+
+        The type is the one named, or the one the stored capacity plan chose. Terraform changes
+        the machine in place - it is stopped, changed and started, keeping its disk and with it
+        every volume - and the stack, which Docker restarts with the machine, is waited on and
+        judged like any deploy. A machine cannot change architecture in place, since its disk
+        holds an operating system built for one, so that is refused; so is any change Terraform
+        would make by replacing the machine, which would lose the disk.
+
+        The order keeps it resumable: the machine's files are fetched before anything changes, the
+        DNS records are waited on before the state records the new machine, and the state is
+        written before the deploy is judged, so a run that stops anywhere is run again as it was.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment to resize.
+        :param instance_type: The type to move to, or None for the one the stored plan chose.
+        :return: What was changed, or why nothing was.
+        :raises UnknownEnvironment: The environment has no machine, or no Terraform state for it.
+        :raises InvalidArgument: There is no type to move to, the provider does not offer it, it
+            is of another architecture, or Terraform would replace the machine.
+        :raises DeployUnhealthy: The stack did not come back up.
+        """
+        env_state_path = self._get_env_state_path(environment.name)
+        env_state = MonolithicDeploymentState.load(env_state_path)
+        virtual_machine = env_state.require_virtual_machine()
+        cloud_provider = environment.cloud_provider_instance
+
+        target_name = instance_type
+        if not target_name and env_state.capacity_plan is not None:
+            target_name = env_state.capacity_plan.plan.machines[0].instance_type
+        if not target_name:
+            raise InvalidArgument(
+                f"There is no planned machine type to resize '{environment.name}' to.",
+                hint=(
+                    f"Name one with 'opsmith env resize --env {environment.name} --instance-type"
+                    f" TYPE', or plan one with 'opsmith update --env {environment.name}"
+                    " --workload-scale SCALE'."
+                ),
+                details={"environment": environment.name},
+            )
+
+        if target_name == virtual_machine.instance_type:
+            self.events.log(
+                STEP_VM, f"'{environment.name}' already runs on {target_name}. Nothing to do."
+            )
+            return EnvResizeResult(
+                environment=environment.name,
+                applied=False,
+                reason=f"The machine is already {target_name}.",
+                resources=self._collect_resources(environment, env_state),
+            )
+
+        catalog = self._machine_catalog(cloud_provider)
+        target = catalog.named(target_name)
+        if target is None:
+            raise InvalidArgument(
+                f"The instance type '{target_name}' is not offered in this region.",
+                hint="Name an instance type the provider offers in the environment's region.",
+                details={"environment": environment.name, "instance_type": target_name},
+            )
+        if target.architecture != virtual_machine.architecture:
+            raise InvalidArgument(
+                f"{target.name} is {target.architecture.value}, and the machine of"
+                f" '{environment.name}' is {virtual_machine.architecture.value}. A machine cannot"
+                " change architecture in place: its disk holds an operating system built for one.",
+                hint=(
+                    f"Choose a {virtual_machine.architecture.value} type, or create a new"
+                    f" environment on {target.architecture.value} and move the data to it."
+                ),
+                details={
+                    "environment": environment.name,
+                    "instance_type": target.name,
+                    "architecture": target.architecture.value,
+                    "machine_architecture": virtual_machine.architecture.value,
+                },
+            )
+
+        if env_state.capacity_plan is not None:
+            planned = env_state.capacity_plan.plan.machines[0]
+            if not target.fits(planned.required_cpu, planned.required_ram_gb):
+                self.events.warning(
+                    STEP_VM,
+                    f"{target.name} has {target.cpu} vCPUs and {target.ram_gb:g} GB of RAM; the"
+                    f" capacity plan needs {planned.required_cpu} vCPUs and"
+                    f" {planned.required_ram_gb:g} GB.",
+                )
+
+        self.events.step(
+            STEP_VM,
+            (
+                f"Resizing '{environment.name}' from {virtual_machine.instance_type}"
+                f" ({virtual_machine.cpu} vCPUs, {virtual_machine.ram_gb:g} GB) to {target.name}"
+                f" ({target.cpu} vCPUs, {target.ram_gb:g} GB). The machine is stopped and started"
+                " again, so its services are down for a few minutes."
+            ),
+            instance_type=virtual_machine.instance_type,
+            target_instance_type=target.name,
+        )
+        confirmed = confirm_capacity(
+            self.ctx,
+            f"Resize '{environment.name}' to {target.name}? Its services are down while the"
+            " machine restarts.",
+            details={
+                "environment": environment.name,
+                "instance_type": virtual_machine.instance_type,
+                "target_instance_type": target.name,
+            },
+            default=False,
+        )
+        if not confirmed:
+            self.events.warning(STEP_VM, "Resize cancelled: it was not agreed to.")
+            return EnvResizeResult(
+                environment=environment.name,
+                applied=False,
+                reason="The resize was not confirmed.",
+                resources=self._collect_resources(environment, env_state),
+            )
+
+        vm_path = self._virtual_machine_path(environment)
+        if not (vm_path / "terraform.tfstate").exists():
+            raise UnknownEnvironment(
+                f"There is no Terraform state for the machine of '{environment.name}' at"
+                f" {vm_path}.",
+                hint=(
+                    "Run the resize from the checkout the environment was created from: its"
+                    " machine's Terraform state is kept under .opsmith/environments/."
+                ),
+                details={"environment": environment.name, "path": str(vm_path)},
+            )
+
+        # Fetched before anything changes, so a machine that cannot be reached stops the run with
+        # nothing changed - and the files are what is deployed again once it is back.
+        self._bind_answers(environment)
+        existing_env_content, machine_compose = self._fetch_remote_deployment_files(
+            deployment_config,
+            environment,
+            virtual_machine,
+            [
+                f"/home/{virtual_machine.user}/app/.env",
+                f"/home/{virtual_machine.user}/app/docker-compose.yml",
+            ],
+        )
+
+        tf = self.provisioners.terraform(vm_path, step=STEP_VM)
+        tf.copy_template("virtual_machine", cloud_provider.name())
+        variables = self._virtual_machine_variables(deployment_config, environment, target)
+        changes = tf.plan(variables, env_vars=cloud_provider.provider_detail_dump)
+        replaced = [change.address for change in changes.deletions()]
+        if replaced:
+            raise InvalidArgument(
+                f"Resizing '{environment.name}' would replace {', '.join(replaced)}, which would"
+                " lose the data on the machine's disk. Nothing was changed.",
+                hint=(
+                    "Report this to Opsmith with these details: the machine's Terraform has"
+                    " changed in a way that cannot be applied in place."
+                ),
+                details={"environment": environment.name, "replaced": replaced},
+            )
+
+        with self.events.waiting(STEP_VM, f"Changing the machine to {target.name}"):
+            tf.apply_plan()
+        outputs = tf.get_output()
+        resized = VirtualMachineState(
+            ram_gb=target.ram_gb,
+            cpu=target.cpu,
+            instance_type=target.name,
+            architecture=target.architecture,
+            **outputs,
+        )
+        with self.events.waiting(STEP_VM, "Waiting 15 seconds for the machine to start..."):
+            time.sleep(15)
+
+        if resized.public_ip != virtual_machine.public_ip:
+            # The address changes only when a machine created before addresses were reserved
+            # gets one. Its records were remembered as done for the old address, so they are
+            # forgotten and waited on again.
+            self.events.warning(
+                STEP_DNS,
+                f"The machine's address changed from {virtual_machine.public_ip} to"
+                f" {resized.public_ip}; its DNS records have to point at the new one.",
+            )
+            records = [
+                {"type": "A", "name": domain.domain_name, "value": resized.public_ip}
+                for domain in environment.get_domains_for_services(
+                    self._get_backend_services(deployment_config)
+                )
+            ]
+            for record in records:
+                self.answers.forget(f"dns.{_dns_record_slug(record)}")
+            self._wait_for_dns_records(records)
+
+        # Recorded before the stack is judged: the machine has changed whatever the judgment
+        # says. The configuration snapshots are left as they are - nothing was rendered - so the
+        # next update still sees every change it would have.
+        env_state.virtual_machine = resized
+        env_state.save(env_state_path)
+
+        self._deploy_and_judge(
+            deployment_config,
+            environment,
+            env_state,
+            existing_env_content,
+            command="env resize",
+            deployed_compose=machine_compose,
+            env_only=True,
+        )
+        self.events.log(STEP_VM, f"'{environment.name}' now runs on {target.name}.")
+
+        return EnvResizeResult(
+            environment=environment.name,
+            applied=True,
+            resources=self._collect_resources(environment, env_state),
+            dns_records=list(self.requested_dns_records),
+        )
+
     def destroy(
         self,
         deployment_config: DeploymentConfig,
@@ -2416,7 +2789,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_state = MonolithicDeploymentState.load(env_state_path)
 
         # Detect changes
-        has_changes, changes = self._detect_configuration_changes(deployment_config, env_state)
+        has_changes, changes = self._detect_configuration_changes(
+            deployment_config, env_state, environment
+        )
 
         if not has_changes:
             self.events.log(STEP_SETUP, "No configuration changes detected. Nothing to update.")
@@ -2439,6 +2814,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "infra_removed": "Infrastructure removed",
             "infra_modified": "Infrastructure modified",
             "compose_modified": "Compose file",
+            "capacity_modified": "Capacity plan inputs",
             "fields_modified": "Fields modified",
         }
         for change_key, label in change_labels.items():
@@ -2473,6 +2849,33 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         cloud_provider = environment.cloud_provider_instance
         other_services = self._get_backend_services(deployment_config)
         virtual_machine = env_state.virtual_machine
+
+        # Planned again before anything is fetched or built, so declining changes nothing. The
+        # machine itself is never changed here: a new type is applied by 'env resize'.
+        if changes["capacity_modified"] and other_services and virtual_machine:
+            self.events.step(
+                STEP_CAPACITY,
+                f"Planning capacity again: the {' and the '.join(changes['capacity_modified'])}"
+                " changed.",
+            )
+            capacity = self._plan_environment(
+                deployment_config,
+                environment,
+                cloud_provider,
+                previous=env_state.capacity_plan,
+                architecture=virtual_machine.architecture,
+            )
+            if capacity is None:
+                self.events.warning(STEP_CAPACITY, "Update cancelled: the plan was not agreed to.")
+                return UpdateResult(
+                    environment=environment.name,
+                    applied=False,
+                    reason="The capacity plan was not confirmed.",
+                    changes=changes,
+                    urls=self._collect_urls(deployment_config, environment, env_state),
+                )
+            env_state.capacity_plan = capacity
+            self._notify_planned_resize(environment, virtual_machine, capacity)
 
         # The stack is rendered, and checked, before anything is built or uploaded, so an update
         # that stops here - for a value nobody gave, or a first render nobody confirmed - has
@@ -2609,6 +3012,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         self._save_deployment_state(
             env_state, deployment_config, env_state_path, rendered=bool(other_services)
         )
+        forget_estimates(self.ctx)
 
         return UpdateResult(
             environment=environment.name,

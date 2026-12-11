@@ -76,6 +76,17 @@ class UnknownService(OpsmithError):
     code: ClassVar[str] = "UNKNOWN_SERVICE"
 
 
+class CapacityUnsatisfiable(OpsmithError):
+    """No machine the cloud offers can meet the capacity plan.
+
+    It is raised while planning, before anything is created, and shares the usage band because it
+    is fixed by changing what was asked for: a smaller workload scale, smaller service resources,
+    or a machine type chosen by hand.
+    """
+
+    code: ClassVar[str] = "CAPACITY_UNSATISFIABLE"
+
+
 # --- exit code 3: the run needs an answer it does not have --------------------------------
 
 
@@ -88,16 +99,26 @@ class InteractionCancelled(OpsmithError):
 
     code: ClassVar[str] = "INTERACTION_CANCELLED"
 
-    def __init__(self, key: str, message: str):
+    def __init__(
+        self,
+        key: str,
+        message: str,
+        *,
+        hint: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ):
         """
         :param key: The interaction key that went unanswered.
         :param message: The question that was asked, so the report says what was cancelled.
+        :param hint: What to do instead, when the caller knows better than "answer it".
+        :param details: More context for a driver, merged over the key and the question.
         """
         self.key = key
         super().__init__(
             message=f"Cancelled at '{key}': {message}",
-            hint="Run the command again and answer the question, or supply the answer up front.",
-            details={"key": key, "question": message},
+            hint=hint
+            or "Run the command again and answer the question, or supply the answer up front.",
+            details={"key": key, "question": message, **(details or {})},
         )
 
 
@@ -338,6 +359,7 @@ EXIT_CODES: Dict[str, int] = {
     "INVALID_ARGUMENT": 2,
     "UNKNOWN_ENVIRONMENT": 2,
     "UNKNOWN_SERVICE": 2,
+    "CAPACITY_UNSATISFIABLE": 2,
     "INTERACTION_CANCELLED": 3,
     "MISSING_ANSWER": 3,
     "TERRAFORM_FAILED": 4,
@@ -355,6 +377,5 @@ EXIT_CODES: Dict[str, int] = {
 EDIT_REQUIRED sits in the external-tool band because that is where the migration plan puts a fix
 editor that cannot be opened, even though the band is otherwise about terraform, ansible and
 docker: a document that will not validate and cannot be edited is the same kind of stop. Codes
-owned by later phases (UNKNOWN_RECIPE, TEMPLATE_*, CAPACITY_UNSATISFIABLE, STATE_*) are not
-declared yet.
+owned by later phases (UNKNOWN_RECIPE, TEMPLATE_*, STATE_*) are not declared yet.
 """

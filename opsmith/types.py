@@ -1,6 +1,6 @@
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Type, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Type, Union
 
 import yaml
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
@@ -10,6 +10,7 @@ from opsmith.cloud_providers.base import (
     BaseCloudProvider,
     BaseCloudProviderDetail,
     CpuArchitectureEnum,
+    MachineType,
 )
 from opsmith.core.errors import InvalidConfig, UnknownEnvironment
 from opsmith.core.upgrade import (
@@ -404,6 +405,267 @@ class DomainInfo(BaseModel):
     domain_name: str = Field(..., description="The domain name for the service.")
 
 
+#: Hours in an average month, for turning an hourly price into a monthly one.
+HOURS_PER_MONTH = 730
+
+#: The workload scales, smallest first. Each is defined by how many people use the application on a
+#: busy day, which is what :data:`opsmith.core.capacity.SCALE_PEOPLE` spells out.
+WorkloadScale = Literal["small", "medium", "large", "xlarge"]
+
+#: Whether the environment may go briefly down. ``single`` accepts downtime during deploys and
+#: restarts; ``high`` must keep serving if a machine fails.
+Availability = Literal["single", "high"]
+
+
+class WorkloadProfile(BaseModel):
+    """
+    What an environment is expected to serve. Per environment, because staging and production
+    differ.
+
+    It holds only what a person stated. A field left empty is never filled in: the capacity
+    estimate assumes a figure for it, and the plan shows that assumption instead.
+    """
+
+    scale: WorkloadScale = Field(
+        "small",
+        description=(
+            "How many people use the application on a busy day: small is up to 100, medium about"
+            " 1,000, large about 10,000, xlarge 100,000 or more."
+        ),
+    )
+    availability: Availability = Field(
+        "single",
+        description=(
+            "single: brief downtime during deploys and restarts is fine. high: the environment"
+            " must keep serving if a machine fails."
+        ),
+    )
+    peak_requests_per_second: Optional[float] = Field(
+        None,
+        gt=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The request rate at the busiest moment, across every route. For load that comes from"
+            " machines - webhooks, API clients - rather than from people."
+        ),
+    )
+
+
+class ServiceCapacity(BaseModel):
+    """What one service needs to serve the workload, as the capacity estimate judged it."""
+
+    slug: str = Field(..., description="The slug of the service.")
+    replicas: int = Field(
+        ..., ge=1, description="How many instances of the service to run for this workload."
+    )
+    cpu: float = Field(..., gt=0, description="The CPU each instance needs, in cores.")
+    ram_gb: float = Field(..., gt=0, description="The RAM each instance needs, in GB.")
+    storage_gb: Optional[float] = Field(
+        None,
+        ge=0,
+        description=(
+            "The storage the service's volumes need, in GB. Only for a service with volumes;"
+            " null for any other."
+        ),
+    )
+    bound_by: Literal["cpu", "memory", "io"] = Field(
+        ..., description="What limits the service first as load grows."
+    )
+    rationale: str = Field(..., description="Why these figures, in one or two sentences.")
+
+
+class InfraCapacity(BaseModel):
+    """What one infrastructure instance needs to serve the workload."""
+
+    instance: str = Field(..., description="The name of the infrastructure instance.")
+    cpu: float = Field(..., gt=0, description="The CPU it needs, in cores.")
+    ram_gb: float = Field(..., gt=0, description="The RAM it needs, in GB.")
+    storage_gb: float = Field(
+        ...,
+        ge=0,
+        description="The storage the data it holds will need over the first year, in GB.",
+    )
+    rationale: str = Field(..., description="Why these figures, in one or two sentences.")
+
+
+class CapacityEstimate(BaseModel):
+    """
+    The model's estimate of what the workload needs, service by service and instance by
+    instance. It names no machine: turning it into machines is the strategy's decision, which is
+    what lets every strategy receive the same estimate.
+    """
+
+    services: List[ServiceCapacity] = Field(
+        ..., description="One entry for every service listed in the input."
+    )
+    infra: List[InfraCapacity] = Field(
+        ..., description="One entry for every infrastructure instance listed in the input."
+    )
+    baseline_resources: Dict[str, Resources] = Field(
+        default_factory=dict,
+        description=(
+            "What one instance of each service listed as having no resources needs at light"
+            " load, keyed by the service's slug."
+        ),
+    )
+    assumed_peak_requests_per_second: Optional[float] = Field(
+        None,
+        gt=0,
+        description=(
+            "The peak request rate this estimate assumed, when the workload does not give one."
+        ),
+    )
+    assumptions: str = Field(
+        "",
+        description=(
+            "What the estimate assumed about anything the workload does not state, in plain"
+            " sentences."
+        ),
+    )
+
+
+class MachinePlan(BaseModel):
+    """A group of identical machines in a capacity plan."""
+
+    role: str = Field(
+        ..., description="What the machines are for: 'app' for monolithic, a pool name otherwise."
+    )
+    instance_type: str = Field(..., description="The instance type of each machine.")
+    architecture: CpuArchitectureEnum = Field(..., description="Its CPU architecture.")
+    count: int = Field(1, ge=1, description="How many of them.")
+    cpu: int = Field(..., description="The virtual CPUs of one machine.")
+    ram_gb: float = Field(..., description="The RAM of one machine, in GB.")
+    required_cpu: int = Field(..., description="The CPU the plan needs from one machine.")
+    required_ram_gb: float = Field(..., description="The RAM the plan needs from one machine.")
+    hourly_price: Optional[float] = Field(
+        None, description="The on-demand price of one machine per hour, in USD, when known."
+    )
+
+    @classmethod
+    def from_machine_type(
+        cls,
+        machine: MachineType,
+        *,
+        role: str,
+        required_cpu: int,
+        required_ram_gb: float,
+        count: int = 1,
+    ) -> "MachinePlan":
+        """
+        Plans machines of a type the provider offers.
+
+        :param machine: The type, from the provider's catalog.
+        :param role: What the machines are for.
+        :param required_cpu: The CPU the plan needs from one machine.
+        :param required_ram_gb: The RAM the plan needs from one machine.
+        :param count: How many of them.
+        :return: The plan for them, carrying the type's size and price.
+        """
+        return cls(
+            role=role,
+            instance_type=machine.name,
+            architecture=machine.architecture,
+            count=count,
+            cpu=machine.cpu,
+            ram_gb=machine.ram_gb,
+            required_cpu=required_cpu,
+            required_ram_gb=required_ram_gb,
+            hourly_price=machine.hourly_price,
+        )
+
+    @property
+    def monthly_price(self) -> Optional[float]:
+        """:return: What the machines cost a month together, in USD, when the price is known."""
+        if self.hourly_price is None:
+            return None
+        return self.hourly_price * HOURS_PER_MONTH * self.count
+
+    @property
+    def summary(self) -> str:
+        """The machines in a line: how many, of what type and size, and what they cost."""
+        line = (
+            f"{self.count} x {self.instance_type} ({self.cpu} vCPUs, {self.ram_gb} GB RAM,"
+            f" {self.architecture.value})"
+        )
+        if self.monthly_price is not None:
+            line += f", about ${self.monthly_price:.2f} a month"
+        return line
+
+    def machine_type(self) -> MachineType:
+        """:return: The type these machines are, as a provisioning step takes it."""
+        return MachineType(
+            name=self.instance_type,
+            cpu=self.cpu,
+            ram_gb=self.ram_gb,
+            architecture=self.architecture,
+            hourly_price=self.hourly_price,
+        )
+
+
+class CapacityPlan(BaseModel):
+    """A strategy's plan for meeting a capacity estimate."""
+
+    services: Dict[str, ServiceCapacity] = Field(
+        default_factory=dict,
+        description="The estimate per service, as the strategy adjusted it, keyed by slug.",
+    )
+    infra: Dict[str, InfraCapacity] = Field(
+        default_factory=dict, description="The estimate per infrastructure instance."
+    )
+    machines: List[MachinePlan] = Field(default_factory=list, description="The machines to run.")
+    warnings: List[str] = Field(default_factory=list, description="What to know before agreeing.")
+    unsupported: List[str] = Field(
+        default_factory=list, description="Requirements this strategy cannot meet."
+    )
+    alternatives: List[MachinePlan] = Field(
+        default_factory=list, description="Larger machines that would also do."
+    )
+
+    def changes_since(self, previous: "CapacityPlan") -> List[str]:
+        """
+        Says what this plan changes about one an environment was deployed with.
+
+        :param previous: The plan the environment was deployed with.
+        :return: One line per change: a machine type, or a service's replicas.
+        """
+        changes: List[str] = []
+
+        before = {machine.role: machine for machine in previous.machines}
+        for machine in self.machines:
+            old = before.get(machine.role)
+            if old is None:
+                changes.append(f"{machine.role} machines: {machine.summary}")
+            elif (old.instance_type, old.count) != (machine.instance_type, machine.count):
+                changes.append(
+                    f"{machine.role} machines: {old.count} x {old.instance_type} ->"
+                    f" {machine.count} x {machine.instance_type}"
+                )
+
+        for slug, capacity in self.services.items():
+            old_capacity = previous.services.get(slug)
+            old_replicas = old_capacity.replicas if old_capacity is not None else 0
+            if old_replicas != capacity.replicas:
+                changes.append(f"{slug}: {old_replicas} -> {capacity.replicas} replicas")
+
+        return changes
+
+
+class CapacityRecord(BaseModel):
+    """A confirmed capacity plan, kept in an environment's state with what it was derived from."""
+
+    plan: CapacityPlan = Field(..., description="The plan that was confirmed.")
+    workload: WorkloadProfile = Field(
+        default_factory=WorkloadProfile, description="The workload it was planned for."
+    )
+    assumed_peak_requests_per_second: Optional[float] = Field(
+        None, description="The peak request rate the estimate assumed, when none was given."
+    )
+    assumptions: str = Field("", description="What the estimate assumed, in its own words.")
+    inputs_digest: str = Field(
+        ..., description="A digest of the estimate's inputs, to tell when it has to be redone."
+    )
+
+
 class DeploymentEnvironment(BaseModel):
     """Describes a deployment environment."""
 
@@ -418,6 +680,10 @@ class DeploymentEnvironment(BaseModel):
     )
     domains: List[DomainInfo] = Field(
         default_factory=list, description="A list of domain configurations for services."
+    )
+    workload: WorkloadProfile = Field(
+        default_factory=WorkloadProfile,
+        description="What the environment is expected to serve, which its capacity is planned for.",
     )
 
     def get_domains_for_services(self, services: List[ServiceInfo]) -> List[DomainInfo]:
@@ -533,6 +799,59 @@ class DeploymentConfig(ServiceList):
                     configs[env_var.key] = env_var
         return configs
 
+    def services_that_run(self) -> List[ServiceInfo]:
+        """
+        The services that run as a process somewhere, which are what capacity is planned for.
+
+        A static site is built and served as files, whatever the strategy, so it needs no
+        capacity.
+
+        :return: Every service that is not a static site.
+        """
+        return [
+            service
+            for service in self.services
+            if service.service_type != ServiceTypeEnum.STATIC_SITE
+        ]
+
+    def allowed_architectures(self) -> List[CpuArchitectureEnum]:
+        """
+        The CPU architectures a machine running these services may have.
+
+        An image that is built is built for whichever architecture the machine has, so it
+        constrains nothing. A published image runs only on the platforms it is published for, so
+        the machine can have an architecture only if every published image lists its platform.
+
+        :return: The architectures every published image runs on. Empty when there is none.
+        """
+        image_sources = [
+            service.source
+            for service in self.services_that_run()
+            if isinstance(service.source, ImageSource)
+        ]
+        return [
+            architecture
+            for architecture in CpuArchitectureEnum
+            if all(architecture.docker_platform in source.platforms for source in image_sources)
+        ]
+
+    def apply_baseline_resources(self, baseline: Mapping[str, Resources]) -> List[str]:
+        """
+        Writes a capacity estimate's baseline into every service that had none, so it is not
+        asked for again. A service whose ``resources`` were set - by a person, a recipe or an
+        earlier estimate - is left exactly as it is.
+
+        :param baseline: What one instance of each service needs at light load, by slug.
+        :return: The slugs of the services written to.
+        """
+        written = []
+        for service in self.services:
+            resources = baseline.get(service.name_slug)
+            if service.resources is None and resources is not None:
+                service.resources = resources
+                written.append(service.name_slug)
+        return written
+
     @classmethod
     def load(cls: Type["DeploymentConfig"], deployments_path: Path) -> Optional["DeploymentConfig"]:
         """Loads the deployment configuration from a YAML file."""
@@ -647,6 +966,13 @@ class MonolithicDeploymentState(BaseModel):
         description=(
             "The version of the compose renderer the deployed stack was rendered by. None for an"
             " environment whose stack the model wrote, before the renderer existed."
+        ),
+    )
+    capacity_plan: Optional[CapacityRecord] = Field(
+        None,
+        description=(
+            "The capacity plan the environment was deployed with, and the workload it was derived"
+            " from. None for an environment created before capacity planning existed."
         ),
     )
 

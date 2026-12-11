@@ -59,6 +59,8 @@ TRANSIENT_KEYS: Set[str] = {
     "run.service",
     "run.command",
     "config.upgrade",
+    # A capacity plan is agreed to as it stands; a stored "yes" would agree to the next one too.
+    "env.capacity.confirm",
 } | DESTRUCTIVE_KEYS
 
 #: Prefix of the environment variable that answers a key.
@@ -390,6 +392,24 @@ class AnswerStore:
             self._plain[key] = value
 
         if self.bound:
+            self.save()
+
+    def forget(self, key: str):
+        """
+        Drops an answer, so the question is asked - or waited on - again.
+
+        For an answer that has stopped being true: a DNS record that was created for one address
+        is remembered as done, and has to be done again once the machine's address changes.
+
+        :param key: The interaction key whose answer no longer holds.
+        """
+        found = False
+        for layer in (self._remote, self._cache, self._plain):
+            if key in layer:
+                del layer[key]
+                found = True
+
+        if found and self.bound:
             self.save()
 
     def adopt_env_file(self, content: str):

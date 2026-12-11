@@ -16,7 +16,7 @@ import binascii
 import json
 import math
 import re
-from typing import Any, Dict, Iterable, List, Literal, Optional
+from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional
 
 from pydantic import BaseModel, Field
 
@@ -27,7 +27,7 @@ from opsmith.prompts import DEPLOY_VALIDATION_PROMPT_TEMPLATE
 FixLocation = Literal["application", "dockerfile", "config", "env_value", "opsmith"]
 
 #: The commands that deploy the stack, which decide what a failure's hint tells to run next.
-DeployCommand = Literal["env create", "update", "release", "env vars"]
+DeployCommand = Literal["env create", "update", "release", "env vars", "env resize"]
 
 #: The shortest health wait, so that a service without a healthcheck has had time to crash.
 HEALTH_WAIT_MIN_S = 60
@@ -227,7 +227,11 @@ def _why_failed(container: ContainerFact) -> Optional[str]:
     return None
 
 
-def failed_services(facts: ComposeFacts, expected_services: Iterable[str]) -> Dict[str, str]:
+def failed_services(
+    facts: ComposeFacts,
+    expected_services: Iterable[str],
+    replicas: Optional[Mapping[str, int]] = None,
+) -> Dict[str, str]:
     """
     The floor: the services the facts alone show to have failed.
 
@@ -238,19 +242,25 @@ def failed_services(facts: ComposeFacts, expected_services: Iterable[str]) -> Di
     :param facts: What the health playbook gathered.
     :param expected_services: The services the deployed compose file defines. One with no
         container at all has failed too.
+    :param replicas: How many containers each service should have, by name, when the compose
+        file runs more than one of some. A service with fewer has failed.
     :return: Each failed service and why, in the order they were found.
     """
     failed: Dict[str, str] = {}
-    seen = set()
+    counts: Dict[str, int] = {}
     for container in facts.containers:
-        seen.add(container.service)
+        counts[container.service] = counts.get(container.service, 0) + 1
         why = _why_failed(container)
         if why is not None and container.service not in failed:
             failed[container.service] = why
 
     for service in expected_services:
-        if service not in seen:
+        found = counts.get(service, 0)
+        wanted = (replicas or {}).get(service, 1)
+        if found == 0:
             failed[service] = "has no container"
+        elif found < wanted and service not in failed:
+            failed[service] = f"has {found} of {wanted} containers"
 
     return failed
 
@@ -387,6 +397,11 @@ def build_prompt(
             "Only the env file changed in this deployment, and only the containers that read a"
             " changed value were recreated. The others keep the restart counts they had before."
         )
+    if command == "env resize":
+        notes.append(
+            "The machine was just stopped, changed to another type and started again, so every"
+            " container has restarted once; a single restart is expected and is not a failure."
+        )
     if not rendered:
         notes.append(
             "This compose file was written before Opsmith rendered compose files from the"
@@ -417,8 +432,9 @@ def hint_for(fix_in: Optional[FixLocation], command: DeployCommand, environment:
     """
     Says what to do after a deploy that did not come up.
 
-    After ``release`` or ``env vars`` the environment exists, so the command that follows depends
-    on where the fix is: a configuration fix needs ``update``, since ``release`` renders nothing.
+    After ``release``, ``env vars`` or ``env resize`` the environment exists, so the command that
+    follows depends on where the fix is: a configuration fix needs ``update``, since ``release``
+    renders nothing.
     After ``env create`` there is no environment yet and after ``update`` nothing was saved, so
     either is simply run again, and finds the fix.
 
@@ -427,7 +443,9 @@ def hint_for(fix_in: Optional[FixLocation], command: DeployCommand, environment:
     :param environment: The environment it deployed.
     :return: The hint.
     """
-    again = _command_line(command, environment)
+    # A resize that did not come up has already changed the machine; running it again changes
+    # nothing, so what follows it is what follows any deploy of an existing environment.
+    again = _command_line("release" if command == "env resize" else command, environment)
     rerun = again if command in ("env create", "update") else None
 
     if fix_in == "config":

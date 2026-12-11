@@ -336,7 +336,8 @@ def test_the_plan_asks_in_the_order_a_creation_asks(
 ):
     """
     A plan is read top to bottom by somebody about to live through it, so the provider's own
-    questions come straight after the provider, and the strategy's last.
+    questions come straight after the provider, the workload after the domains, and the
+    strategy's last - its agreement to the capacity plan among them.
     """
     result = plan(
         ctx,
@@ -352,7 +353,14 @@ def test_the_plan_asks_in_the_order_a_creation_asks(
     # The provider and the strategy were supplied, so they are not in the list; what is left
     # still runs provider-first, then the environment itself, then what the strategy needs.
     assert keys[:3] == ["env.region", "env.name", "env.domain_email"]
-    assert keys.index("env.instance_type") > keys.index(f"env.domain.{WEB_SLUG}")
+    assert (
+        keys.index(f"env.domain.{WEB_SLUG}")
+        < keys.index("env.workload.scale")
+        < keys.index("env.workload.availability")
+        < keys.index("env.capacity.confirm")
+    )
+    # The machine type is the plan's to choose, so it is never a question.
+    assert "env.instance_type" not in keys
 
 
 def test_a_question_already_answered_is_reported_as_known_not_as_needed(
@@ -570,7 +578,9 @@ def test_the_written_answers_file_is_one_the_run_accepts(
                 "envvar.DATABASE_URL": "postgres://db",
                 "envvar.SECRET_KEY": "s3cret",
                 "envvar.LOG_LEVEL": "debug",
-                "env.instance_type": "small",
+                "env.workload.scale": "small",
+                "env.workload.availability": "single",
+                "env.capacity.confirm": "yes",
             }
         ),
         write_answers=destination,
@@ -609,7 +619,15 @@ def test_the_written_answers_file_holds_the_defaults_and_comments_out_the_rest(
     body = destination.read_text()
     written = yaml.safe_load(body) or {}
 
-    assert written == {"env.region": "us-test-1", "envvar.LOG_LEVEL": "info"}
+    # A question with a default is written with it, the plan's agreement included: a harness
+    # that hands the file back unchanged has accepted every default, as --accept-defaults would.
+    assert written == {
+        "env.region": "us-test-1",
+        "envvar.LOG_LEVEL": "info",
+        "env.workload.scale": "small",
+        "env.workload.availability": "single",
+        "env.capacity.confirm": "True",
+    }
     assert "# envvar.SECRET_KEY:" in body
     assert f"# env.domain.{API_SLUG}:" in body
 

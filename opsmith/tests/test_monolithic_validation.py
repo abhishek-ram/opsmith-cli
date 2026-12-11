@@ -303,3 +303,26 @@ def test_a_failures_details_carry_the_failed_services_logs_and_are_plain_json():
     assert failed_by_floor["failed_services"] == {"api": "exited with code 1"}
     assert failed_by_model["logs"] == {"api": "boom", "db": "ready"}
     assert json.loads(json.dumps(failed_by_floor)) == failed_by_floor
+
+
+def test_a_service_with_fewer_containers_than_it_runs_has_failed():
+    """
+    A service the plan runs twice with one container up is not serving what was planned, even
+    though the one container is healthy; one with all its containers up has not failed.
+    """
+    one_of_two = _facts(
+        ContainerFact(service="api", name="app-api-1", state="running"),
+        ContainerFact(service="worker", name="app-worker-1", state="running"),
+        ContainerFact(service="worker", name="app-worker-2", state="running"),
+    )
+
+    failed = failed_services(one_of_two, ["api", "worker"], {"api": 2, "worker": 2})
+
+    assert failed == {"api": "has 1 of 2 containers"}
+
+
+def test_after_a_resize_the_hint_points_at_a_release_never_at_the_resize():
+    """The machine has already changed, so running the resize again would change nothing."""
+    assert "opsmith release --env prod" in hint_for("application", "env resize", "prod")
+    assert "opsmith update --env prod" in hint_for("config", "env resize", "prod")
+    assert "env resize" not in hint_for(None, "env resize", "prod")

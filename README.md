@@ -239,10 +239,12 @@ opsmith env list                          # what environments this repository de
 opsmith env plan --provider AWS --strategy Monolithic   # what creating one will ask for
 opsmith env status --env dev              # what one of them is running
 opsmith env create --name dev --provider AWS --region us-east-1 --strategy Monolithic \
-  --domain api=api.example.com --domain-email me@example.com
+  --domain api=api.example.com --domain-email me@example.com \
+  --workload-scale small --availability single
 
 opsmith release --env dev                 # build the last commit and deploy it
 opsmith update  --env dev                 # reconcile a deployed environment with the config
+opsmith env resize --env dev              # move to the machine the capacity plan chose
 opsmith run     --env dev --service api -- ls -la
 opsmith --answer delete.confirm=DELETE destroy --env dev
 ```
@@ -396,6 +398,17 @@ Key features of the Monolithic strategy include:
 
 This strategy is a great starting point for getting your application running in the cloud quickly with minimal complexity.
 
+Creating an environment asks how many people use it on a busy day - up to 100, about 1,000, about
+10,000, or 100,000 and more - and whether it must keep serving if a machine fails. From that the
+model estimates what each service and database needs, and Opsmith picks the cheapest machine that
+fits, from the prices your cloud lists. You see the plan, with what it assumed and what it costs
+an hour, and agree to it before anything is created; `--instance-type` picks another machine. One
+machine cannot keep serving when it fails, so high availability is reported as unsupported.
+
+When the services or the workload change, `update` plans again and runs the new number of
+replicas, but leaves the machine alone. `opsmith env resize` changes it in place: the machine is
+stopped and started as the new type, keeping its disk, its data and its address.
+
 `env create` and `update` render the compose stack from `deployments.yml`. A database password is
 generated once per environment and kept, outside the repository and in the `.env` file on the VM.
 An env var with no `value` is asked for when the VM's `.env` has no value for it yet, and
@@ -475,6 +488,11 @@ To add a new cloud provider, you need to:
 
 1.  Create a Python class that inherits from `opsmith.cloud_providers.base.BaseCloudProvider` and implements its abstract methods (`name`, `description`, `get_detail_model`, `detect_account`, `build_detail`, `get_instance_types`).
 
+    `get_instance_types` lists the machines on offer in your order of preference: a capacity plan
+    that cannot tell two of them apart by price takes the first. To let it compare prices,
+    implement `get_instance_prices`, which returns each type's hourly on-demand price; without it
+    the plan takes the smallest type that fits.
+
     Reaching an account is three separate things, because only the first two can happen before a
     person is involved. `detect_account` checks that the account can be reached and reads the
     facts that are not a matter of choice — an account id, the path to a helper — and must not
@@ -530,6 +548,14 @@ Similarly, you can add a new deployment strategy by:
     plan` can report it before a run starts. It is not a promise to ask only those, and nothing
     is ever asked on your behalf — you still ask inline. A strategy that declares nothing is
     reported as a partial plan and behaves exactly as it always did.
+
+    To size what it runs, implement `plan_capacity`. It is handed the model's `CapacityEstimate` -
+    replicas, CPU, RAM and storage per service and database, worked out from the environment's
+    workload without reference to any machine - and the machines on offer, and returns a
+    `CapacityPlan`: one `MachinePlan` per pool, a pool of nodes or a single VM alike.
+    `opsmith.core.capacity.plan_and_confirm` runs the estimate and asks for the confirmation, so a
+    strategy only does the arithmetic. `resize` backs `opsmith env resize`. Both, like
+    `set_env_vars`, refuse until implemented.
 2.  Packaging your new strategy class.
 3.  In your package's `pyproject.toml`, add an entry point under the `[project.entry-points."opsmith.deployment_strategies"]` group.
 

@@ -1,4 +1,4 @@
-"""`opsmith env list|plan|create|status|vars`: the environments a repository declares.
+"""`opsmith env list|plan|create|status|vars|resize`: the environments a repository declares.
 
 ``list``, ``plan`` and ``status`` read the repository and nothing else - no terraform, no docker -
 so they declare no external tools and answer on a machine that has none installed. ``plan`` will
@@ -6,7 +6,8 @@ so they declare no external tools and answer on a machine that has none installe
 so that failing to do so costs it nothing but the listing. ``create`` is the headless way to make
 an environment, which the interactive menu cannot be. ``vars`` changes the values a deployed
 environment holds; it reaches the machine, but builds nothing, so it needs neither docker nor
-terraform either.
+terraform either. ``resize`` changes the machine an environment runs on, which is terraform's
+alone.
 """
 
 from pathlib import Path
@@ -24,6 +25,7 @@ from opsmith.core.results import (
     EnvCreateResult,
     EnvListResult,
     EnvPlanResult,
+    EnvResizeResult,
     EnvStatusResult,
     EnvVarsResult,
     PlannedQuestion,
@@ -203,7 +205,22 @@ def plan(
     ),
     zone: Optional[str] = typer.Option(None, "--zone", help="The GCP zone to deploy into."),
     instance_type: Optional[str] = typer.Option(
-        None, "--instance-type", help="The instance type to create, instead of the one suggested."
+        None,
+        "--instance-type",
+        help="A machine type to create, instead of the one the capacity plan chooses.",
+    ),
+    workload_scale: Optional[str] = typer.Option(
+        None,
+        "--workload-scale",
+        help=(
+            "How many people use it on a busy day: small (up to 100), medium (about 1,000), large"
+            " (about 10,000) or xlarge (100,000 or more)."
+        ),
+    ),
+    availability: Optional[str] = typer.Option(
+        None,
+        "--availability",
+        help="single (brief downtime is fine) or high (must keep serving if a machine fails).",
     ),
     domain: Optional[List[str]] = typer.Option(
         None, "--domain", help="A service's domain, as slug=host. Repeatable.", metavar="SLUG=HOST"
@@ -239,6 +256,8 @@ def plan(
             "--project-id": project_id,
             "--zone": zone,
             "--instance-type": instance_type,
+            "--workload-scale": workload_scale,
+            "--availability": availability,
             "--domain-email": domain_email,
         },
         domains=domain,
@@ -302,7 +321,22 @@ def create(
     ),
     zone: Optional[str] = typer.Option(None, "--zone", help="The GCP zone to deploy into."),
     instance_type: Optional[str] = typer.Option(
-        None, "--instance-type", help="The instance type to create, instead of the one suggested."
+        None,
+        "--instance-type",
+        help="A machine type to create, instead of the one the capacity plan chooses.",
+    ),
+    workload_scale: Optional[str] = typer.Option(
+        None,
+        "--workload-scale",
+        help=(
+            "How many people use it on a busy day: small (up to 100), medium (about 1,000), large"
+            " (about 10,000) or xlarge (100,000 or more)."
+        ),
+    ),
+    availability: Optional[str] = typer.Option(
+        None,
+        "--availability",
+        help="single (brief downtime is fine) or high (must keep serving if a machine fails).",
     ),
     domain: Optional[List[str]] = typer.Option(
         None, "--domain", help="A service's domain, as slug=host. Repeatable.", metavar="SLUG=HOST"
@@ -337,6 +371,8 @@ def create(
             "--project-id": project_id,
             "--zone": zone,
             "--instance-type": instance_type,
+            "--workload-scale": workload_scale,
+            "--availability": availability,
             "--domain-email": domain_email,
         },
         domains=domain,
@@ -366,3 +402,24 @@ def env_vars(
     return operations.set_env_vars(
         state.context, deployment_config, env, given=flags.given_env_var_keys(state)
     )
+
+
+@requires("terraform")
+def resize(
+    ctx: typer.Context,
+    env: str = typer.Option(..., "--env", help="The environment to resize."),
+    instance_type: Optional[str] = typer.Option(
+        None,
+        "--instance-type",
+        help=(
+            "The machine type to move to, of the machine's architecture. Without it, the one the"
+            " capacity plan chose."
+        ),
+    ),
+) -> EnvResizeResult:
+    """Move an environment to the machine its capacity plan chose, or to another type."""
+    state: CliState = ctx.obj
+    flags.supply(state, scalars={"--instance-type": instance_type})
+
+    deployment_config = operations.load_config(state.context)
+    return operations.resize_environment(state.context, deployment_config, env)

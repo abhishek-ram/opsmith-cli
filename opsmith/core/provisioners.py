@@ -11,7 +11,10 @@ from typing import Any, Dict, Mapping, Optional, Protocol
 
 from opsmith.core.events import STEP_PROVISION, EventSink
 from opsmith.infra_provisioners.ansible_provisioner import AnsibleProvisioner
-from opsmith.infra_provisioners.terraform_provisioner import TerraformProvisioner
+from opsmith.infra_provisioners.terraform_provisioner import (
+    PlannedChangeList,
+    TerraformProvisioner,
+)
 
 #: The templates shipped with the package. The factory holds it so a provisioner does not have to
 #: work out where it lives, and so a test can point the whole run at a different tree.
@@ -37,6 +40,12 @@ class TerraformRunner(Protocol):
     def destroy(
         self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
     ): ...
+
+    def plan(
+        self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
+    ) -> PlannedChangeList: ...
+
+    def apply_plan(self): ...
 
     def get_output(self) -> Dict[str, Any]: ...
 

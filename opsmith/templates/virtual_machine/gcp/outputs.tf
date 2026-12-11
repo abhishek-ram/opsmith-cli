@@ -1,6 +1,6 @@
 output "public_ip" {
-  description = "The public IP address of the GCE instance."
-  value       = google_compute_instance.vm.network_interface[0].access_config[0].nat_ip
+  description = "The public IP address of the GCE instance: its reserved address."
+  value       = google_compute_address.vm.address
 }
 
 output "private_ip" {

@@ -139,6 +139,16 @@ resource "google_project_iam_member" "monitoring_writer" {
 }
 
 ############################
+# Reserved address
+############################
+# The machine keeps its IP - and its DNS records stay right - when it is stopped and started to
+# change its type. It costs what the ephemeral address did while the machine runs.
+resource "google_compute_address" "vm" {
+  name   = "${var.app_name}-${var.environment}-ip"
+  region = var.region
+}
+
+############################
 # Compute Instance (Private by default)
 ############################
 resource "google_compute_instance" "vm" {
@@ -159,7 +169,8 @@ resource "google_compute_instance" "vm" {
   boot_disk {
     auto_delete = true
     initialize_params {
-      image  = "debian-cloud/debian-12"
+      # A boot image is built for one architecture, so an ARM machine boots the ARM build.
+      image  = var.instance_arch == "arm64" ? "debian-cloud/debian-12-arm64" : "debian-cloud/debian-12"
       size   = var.boot_disk_size_gb
       type   = var.boot_disk_type
     }
@@ -170,7 +181,7 @@ resource "google_compute_instance" "vm" {
     subnetwork = google_compute_subnetwork.vpc_subnetwork.id
 
     access_config {
-      // Ephemeral IP
+      nat_ip = google_compute_address.vm.address
     }
   }
 

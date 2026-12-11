@@ -1,6 +1,18 @@
+import json
 import shutil
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Iterator, List, Literal, Mapping, Type
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Tuple,
+    Type,
+)
 
 import boto3
 import botocore.session
@@ -15,7 +27,7 @@ from opsmith.cloud_providers.base import (
     MachineType,
     MachineTypeList,
 )
-from opsmith.core.errors import CloudCredentialsError, OpsmithError
+from opsmith.core.errors import CloudCredentialsError, CloudPermission, OpsmithError
 from opsmith.core.events import STEP_VM, EventSink
 from opsmith.core.interaction import Choice
 from opsmith.core.questions import Question, Resolution
@@ -27,6 +39,91 @@ if TYPE_CHECKING:
 AWS_CREDENTIALS_HELP = (
     "https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-quickstart.html"
 )
+
+
+#: The instance families a machine is chosen from, in the order they are preferred when two are
+#: the same size and the price cannot tell them apart: burstable first, since a small application
+#: idles most of the time, then general purpose, then compute optimised, newest first within each.
+#: Only EBS-backed families: a ``d`` variant's local disk is lost when the machine stops, which a
+#: resize does.
+INSTANCE_FAMILIES = [
+    "t4g",
+    "t3",
+    "m7g",
+    "m7i",
+    "m6g",
+    "m6i",
+    "m5",
+    "c8g",
+    "c7g",
+    "c6g",
+    "c5",
+    "c5a",
+    "c8gn",
+    "c7gn",
+    "c6gn",
+]
+
+#: The region the AWS Price List API is called in. It answers for every region from a few
+#: endpoints only, and this one is the one every account can reach.
+PRICING_API_REGION = "us-east-1"
+
+#: What an on-demand Linux machine is, to the Price List API: shared tenancy, no pre-installed
+#: software, and the capacity actually used rather than a reservation.
+PRICING_FILTERS = {
+    "operatingSystem": "Linux",
+    "tenancy": "Shared",
+    "preInstalledSw": "NA",
+    "capacitystatus": "Used",
+}
+
+
+def family_rank(instance_type: str) -> int:
+    """
+    :param instance_type: An instance type, such as ``t4g.medium``.
+    :return: Where its family comes in :data:`INSTANCE_FAMILIES`; last when it is not there.
+    """
+    family = instance_type.split(".")[0]
+    if family in INSTANCE_FAMILIES:
+        return INSTANCE_FAMILIES.index(family)
+    return len(INSTANCE_FAMILIES)
+
+
+def on_demand_price(price_list_item: str) -> Optional[Tuple[str, float]]:
+    """
+    Reads the hourly on-demand price out of one item of a Price List API response.
+
+    Each item is a JSON document of its own: the product, with its attributes, and its terms, of
+    which the on-demand one carries a price per unit for each of its price dimensions.
+
+    :param price_list_item: One entry of ``PriceList``.
+    :return: The instance type and its price in USD an hour, or None when the item has no
+        positive hourly price - a reservation, or a product priced some other way.
+    """
+    try:
+        product = json.loads(price_list_item)
+    except (TypeError, ValueError):
+        return None
+
+    instance_type = ((product.get("product") or {}).get("attributes") or {}).get("instanceType")
+    if not instance_type:
+        return None
+
+    prices = []
+    for term in ((product.get("terms") or {}).get("OnDemand") or {}).values():
+        for dimension in (term.get("priceDimensions") or {}).values():
+            if not str(dimension.get("unit", "")).lower().startswith("hr"):
+                continue
+            try:
+                price = float((dimension.get("pricePerUnit") or {}).get("USD", ""))
+            except ValueError:
+                continue
+            if price > 0:
+                prices.append(price)
+
+    if not prices:
+        return None
+    return str(instance_type), min(prices)
 
 
 @contextmanager
@@ -132,29 +229,13 @@ class AWSProvider(BaseCloudProvider[AWSAccountInfo, AWSCloudDetail]):
 
     def get_instance_types(self) -> MachineTypeList:
         """
-        Retrieves a list of available instance types for the given region using heuristics.
+        Lists the current-generation instance types of :data:`INSTANCE_FAMILIES` the region offers.
+
+        :return: The machines, in family order and smallest first within a family, which is the
+            order a plan prefers them in when it cannot tell them apart by price.
         """
         ec2_client = boto3.client("ec2", region_name=self.provider_detail.region)
-
-        # Prioritize newer generation, general-purpose and compute-optimized instance families
-        instance_families = [
-            "t4g",
-            "t3",
-            "m7g",
-            "m7i",
-            "m6g",
-            "m6i",
-            "m5",
-            "c5",
-            "c5a",
-            "c6g",
-            "c6gn",
-            "c7g",
-            "c7gn",
-            "c8g",
-            "c8gn",
-        ]
-        instance_type_patterns = [f"{family}.*" for family in instance_families]
+        instance_type_patterns = [f"{family}.*" for family in INSTANCE_FAMILIES]
 
         paginator = ec2_client.get_paginator("describe_instance_types")
         pages = paginator.paginate(
@@ -190,8 +271,51 @@ class AWSProvider(BaseCloudProvider[AWSAccountInfo, AWSCloudDetail]):
                             architecture=instance_arch,
                         )
                     )
-        sorted_machines = sorted(all_instances, key=lambda m: (m.cpu, m.ram_gb))
+        sorted_machines = sorted(
+            all_instances, key=lambda m: (family_rank(m.name), m.ram_gb, m.cpu)
+        )
         return MachineTypeList(machines=sorted_machines)
+
+    def get_instance_prices(self, machine_types: MachineTypeList) -> Dict[str, float]:
+        """
+        Reads the on-demand Linux price of each machine type in the environment's region from the
+        AWS Price List API.
+
+        :param machine_types: The machines to price.
+        :return: The price in USD an hour, by instance type. A type the API does not price is
+            left out.
+        :raises CloudPermission: AWS would not answer, which is usually a missing
+            ``pricing:GetProducts`` permission. The plan then chooses by size.
+        """
+        wanted = {machine.name for machine in machine_types.machines}
+        filters = [
+            {"Type": "TERM_MATCH", "Field": "regionCode", "Value": self.provider_detail.region}
+        ] + [
+            {"Type": "TERM_MATCH", "Field": field, "Value": value}
+            for field, value in PRICING_FILTERS.items()
+        ]
+
+        prices: Dict[str, float] = {}
+        try:
+            pricing_client = boto3.client("pricing", region_name=PRICING_API_REGION)
+            paginator = pricing_client.get_paginator("get_products")
+            for page in paginator.paginate(ServiceCode="AmazonEC2", Filters=filters):
+                for item in page.get("PriceList", []):
+                    priced = on_demand_price(item)
+                    if priced is None or priced[0] not in wanted:
+                        continue
+                    instance_type, price = priced
+                    prices[instance_type] = min(price, prices.get(instance_type, price))
+        except (NoCredentialsError, ClientError) as error:
+            raise CloudPermission(
+                f"AWS did not return instance prices: {error}",
+                hint=(
+                    "Allow 'pricing:GetProducts' to the credentials Opsmith runs with to have the"
+                    " cheapest machine chosen; without it the smallest one that fits is."
+                ),
+                details={"region": self.provider_detail.region},
+            )
+        return prices
 
     @classmethod
     def detect_account(cls, ctx: "OpsmithContext") -> AWSAccountInfo:

@@ -345,3 +345,18 @@ def test_the_sources_are_consulted_in_the_order_the_command_line_implies():
     assert sources.supplied("c") == (True, "from answers file", SOURCE_ANSWERS_FILE)
     assert sources.supplied("d") == (True, "from the environment", SOURCE_ENVIRONMENT)
     assert sources.supplied("e") == (False, None, "")
+
+
+def test_forgetting_an_answer_takes_it_off_the_disk_too(store: AnswerStore, state_dir: Path):
+    """
+    A resize that moves the machine's address has to wait for its DNS records again, so the
+    answer that said they were done is forgotten - by the next run as well as this one.
+    """
+    store.record("dns.api-example-test", True)
+
+    store.forget("dns.api-example-test")
+
+    assert store.get("dns.api-example-test") is None
+    fresh = AnswerStore(state_dir)
+    fresh.use_environment("prod")
+    assert fresh.get("dns.api-example-test") is None

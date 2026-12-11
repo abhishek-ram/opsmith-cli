@@ -23,6 +23,7 @@ from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import AnsibleFailed, InteractionCancelled, OpsmithError
 from opsmith.core.events import Event, EventSink
 from opsmith.core.interaction import Notice, next_steps_of
+from opsmith.infra_provisioners.terraform_provisioner import PlannedChangeList
 from opsmith.settings import settings
 
 
@@ -378,15 +379,34 @@ class FakeTerraformProvisioner(FakeProvisioner):
         step: str,
         call_log: List[Dict[str, Any]],
         outputs: Dict[str, Any],
+        planned: Optional[PlannedChangeList] = None,
     ):
         super().__init__(working_dir, step, call_log)
         self.outputs = outputs
+        self.planned = planned or PlannedChangeList()
+
+    def _write_state(self):
+        """Leaves a state file behind, as a real apply does, for a step that checks for one."""
+        (self.working_dir / "terraform.tfstate").write_text("{}", encoding="utf-8")
 
     def init_and_apply(
         self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
     ):
         """Records the variables that would have been applied."""
         self._record("apply", variables=dict(variables), env_vars=dict(env_vars or {}))
+        self._write_state()
+
+    def plan(
+        self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
+    ) -> PlannedChangeList:
+        """Records the variables planned with, and returns the changes scripted for here."""
+        self._record("plan", variables=dict(variables), env_vars=dict(env_vars or {}))
+        return self.planned.model_copy(deep=True)
+
+    def apply_plan(self):
+        """Records that the saved plan would have been applied."""
+        self._record("apply_plan")
+        self._write_state()
 
     def destroy(self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None):
         """Records the variables that would have been destroyed with."""
@@ -460,14 +480,18 @@ class FakeProvisionerFactory:
         terraform_outputs: Optional[Dict[str, Dict[str, Any]]] = None,
         ansible_outputs: Optional[Dict[str, PlaybookOutputs]] = None,
         ansible_failures: Optional[Dict[str, Exception]] = None,
+        terraform_plans: Optional[Dict[str, PlannedChangeList]] = None,
     ):
         """
         :param terraform_outputs: Outputs keyed by the last path segment of the working directory.
         :param ansible_outputs: Playbook outputs keyed the same way, or a function of the extra
             vars that returns them.
         :param ansible_failures: Errors to raise from ``run_playbook``, keyed the same way.
+        :param terraform_plans: The changes a ``plan`` reports, keyed the same way. None, by
+            default: the change is made in place.
         """
         self.terraform_outputs = terraform_outputs or {}
+        self.terraform_plans: Dict[str, PlannedChangeList] = terraform_plans or {}
         self.ansible_outputs: Dict[str, PlaybookOutputs] = ansible_outputs or {}
         self.ansible_failures: Dict[str, Exception] = ansible_failures or {}
         self.calls: List[Dict[str, Any]] = []
@@ -479,6 +503,7 @@ class FakeProvisionerFactory:
             step=step,
             call_log=self.calls,
             outputs=self._outputs_for(self.terraform_outputs, working_dir),
+            planned=self._outputs_for(self.terraform_plans, working_dir) or None,
         )
 
     def ansible(self, working_dir: Path, step: str = "provision") -> FakeAnsibleProvisioner:
@@ -551,9 +576,10 @@ class FakeMachine:
     deploy, then an update or a release that reads back exactly what the deploy left - rather
     than a scripted answer that agrees with nothing the run actually did.
 
-    The health playbook reads the stack back the way Docker would report it: one container per
-    service of the compose file the machine holds, running, and healthy when the service has a
-    healthcheck. A test scripts anything else per service through ``containers`` and ``logs``.
+    The health playbook reads the stack back the way Docker would report it: as many containers
+    of each service as the compose file the machine holds asks for (``deploy.replicas``, one by
+    default), running, and healthy when the service has a healthcheck. A test scripts anything
+    else per service through ``containers``, ``replicas_running`` and ``logs``.
     """
 
     def __init__(
@@ -561,6 +587,7 @@ class FakeMachine:
         files: Optional[Dict[str, str]] = None,
         containers: Optional[Dict[str, Dict[str, Any]]] = None,
         logs: Optional[Dict[str, str]] = None,
+        replicas_running: Optional[Dict[str, int]] = None,
     ):
         """
         :param files: What is on the machine already, by absolute path.
@@ -568,10 +595,13 @@ class FakeMachine:
             running default: ``State``, ``Health``, ``ExitCode``, ``RestartCount``, or
             ``None`` for a service with no container at all.
         :param logs: What each service logged, by service. A service not named logs one line.
+        :param replicas_running: How many containers of a service are actually running, by
+            service, when that is fewer than the compose file asks for.
         """
         self.files: Dict[str, str] = dict(files or {})
         self.containers: Dict[str, Optional[Dict[str, Any]]] = dict(containers or {})
         self.logs: Dict[str, str] = dict(logs or {})
+        self.replicas_running: Dict[str, int] = dict(replicas_running or {})
         self.deploys: List[Dict[str, Any]] = []
         self.health_checks: List[Dict[str, Any]] = []
 
@@ -642,18 +672,20 @@ class FakeMachine:
         for service, entry in services.items():
             if service in self.containers and self.containers[service] is None:
                 continue
-            name = f"app-{service}-1"
-            row: Dict[str, Any] = {
-                "Service": service,
-                "Name": name,
-                "State": "running",
-                "Health": "healthy" if (entry or {}).get("healthcheck") else "",
-                "ExitCode": 0,
-                "Labels": "com.docker.compose.project=app",
-            }
-            row.update(self.containers.get(service) or {})
-            restarts.append(f"/{name} {row.pop('RestartCount', 0)}")
-            rows.append(json.dumps(row))
+            wanted = ((entry or {}).get("deploy") or {}).get("replicas", 1)
+            for index in range(1, self.replicas_running.get(service, wanted) + 1):
+                name = f"app-{service}-{index}"
+                row: Dict[str, Any] = {
+                    "Service": service,
+                    "Name": name,
+                    "State": "running",
+                    "Health": "healthy" if (entry or {}).get("healthcheck") else "",
+                    "ExitCode": 0,
+                    "Labels": "com.docker.compose.project=app",
+                }
+                row.update(self.containers.get(service) or {})
+                restarts.append(f"/{name} {row.pop('RestartCount', 0)}")
+                rows.append(json.dumps(row))
 
         logs = {service: self.logs.get(service, f"{service} | started") for service in services}
 

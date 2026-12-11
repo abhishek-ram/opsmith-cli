@@ -67,10 +67,12 @@ __all__ = [
     "TRAEFIK_DEFAULT_READ_TIMEOUT_S",
     "compose_drops",
     "compose_healthcheck",
+    "compose_replicas",
     "container_services",
     "dump_compose",
     "env_file_text",
     "infra_snippet_variables",
+    "planned_replicas",
     "required_answers",
     "route_name",
     "services_reading",
@@ -208,6 +210,27 @@ def init_jobs_for(config: DeploymentConfig, kinds: Set[str]) -> List[Tuple[str, 
         for job in service.init_jobs
         if job.when in kinds
     ]
+
+
+def planned_replicas(service: ServiceInfo, env_state: MonolithicDeploymentState) -> int:
+    """
+    How many containers of a service the environment's capacity plan runs.
+
+    One when there is no plan - an environment created before capacity planning - or when the
+    plan does not name the service, and always one for a service with volumes, whatever a plan
+    says: two containers writing one volume is how data gets corrupted.
+
+    :param service: A container service.
+    :param env_state: The environment's state, for its capacity plan.
+    :return: The replicas, at least one.
+    """
+    if service.volumes or env_state.capacity_plan is None:
+        return 1
+
+    capacity = env_state.capacity_plan.plan.services.get(service.name_slug)
+    if capacity is None:
+        return 1
+    return max(1, capacity.replicas)
 
 
 def route_name(service: ServiceInfo, index: int) -> str:
@@ -418,8 +441,9 @@ class ComposeRenderer:
 
         :param config: What the repository deploys.
         :param environment: The environment, for its name, its domains and its ACME email.
-        :param env_state: The environment's state, for the machine's architecture. An environment
-            with no machine yet is rendered for x86_64.
+        :param env_state: The environment's state, for the machine's architecture and the replicas
+            its capacity plan runs. An environment with no machine yet is rendered for x86_64,
+            and one with no plan runs one container of each service.
         :param images: The image of each service built from the repository, by slug.
         :param answers: Every value already generated or given, by ``.env`` key.
         :return: The compose file, the proxy's config, the env file and the files to mount.
@@ -456,7 +480,11 @@ class ComposeRenderer:
         domains = {domain.service_name_slug: domain.domain_name for domain in environment.domains}
         for service in container_services(config):
             services[service.name_slug] = self._container_entry(
-                service, domains.get(service.name_slug), images, logging
+                service,
+                domains.get(service.name_slug),
+                images,
+                logging,
+                planned_replicas(service, env_state),
             )
 
         volumes: Dict[str, Any] = {}
@@ -512,12 +540,15 @@ class ComposeRenderer:
         domain: Optional[str],
         images: Mapping[str, str],
         logging: Dict[str, Any],
+        replicas: int = 1,
     ) -> Dict[str, Any]:
         """
         :param service: A container service.
         :param domain: Its domain in this environment, when it has routes.
         :param images: The image of each built service, by slug.
         :param logging: The logging options every service shares.
+        :param replicas: How many containers of it to run. One is Compose's own default, so it
+            is not written, and a stack with no plan renders exactly as it did before plans.
         :return: The service's compose service, from the container template.
         """
         if service.source.kind == "image":
@@ -569,6 +600,7 @@ class ComposeRenderer:
             "depends_on": list(service.depends_on),
             "logging": copy.deepcopy(logging),
             "routes": routes,
+            "replicas": replicas,
         }
         text = self.templates.get_template(CONTAINER_TEMPLATE).render(**variables)
         return yaml.safe_load(text)[service.name_slug]
@@ -992,6 +1024,22 @@ def compose_services(compose_yaml: str) -> Dict[str, Dict[str, Any]]:
         str(name): entry if isinstance(entry, dict) else {}
         for name, entry in document["services"].items()
     }
+
+
+def compose_replicas(compose_yaml: str) -> Dict[str, int]:
+    """
+    Reads how many containers of each service a compose file runs.
+
+    :param compose_yaml: The compose file.
+    :return: The replicas of each service, by its name: ``deploy.replicas`` where the file sets
+        it, and one otherwise, which is Compose's own default.
+    """
+    replicas: Dict[str, int] = {}
+    for name, entry in compose_services(compose_yaml).items():
+        deploy = entry.get("deploy")
+        count = deploy.get("replicas") if isinstance(deploy, dict) else None
+        replicas[name] = count if isinstance(count, int) and count > 0 else 1
+    return replicas
 
 
 def services_reading(compose_yaml: str, keys: Iterable[str]) -> List[str]:

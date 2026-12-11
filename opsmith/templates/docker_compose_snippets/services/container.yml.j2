@@ -14,6 +14,8 @@
     healthcheck: the compose healthcheck mapping, or nothing.
     depends_on: the services and infrastructure instances it starts after.
     logging: the logging options every service shares.
+    replicas: how many containers of it the capacity plan runs. Written only when more than one,
+      since one is Compose's default; Traefik balances a route across all of them.
     routes: one per route, each with
       name: the router and service name, <slug>-r<index>. The router listens on HTTPS only:
         traefik.yml redirects every plain HTTP request on the web entrypoint, so a route needs no
@@ -27,6 +29,9 @@
 {{ slug | tojson }}:
   image: {{ image | tojson }}
   restart: always
+{%- if replicas and replicas > 1 %}
+  deploy: {{ {"replicas": replicas} | tojson }}
+{%- endif %}
 {%- if command %}
   command: {{ command | tojson }}
 {%- endif %}

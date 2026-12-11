@@ -48,19 +48,8 @@ GENERIC_FLAGS = {"--answer", "--accept-defaults", "--accept-detected", "--wait-t
 #: must not be in the code; asserting both is what stops this test passing because a 0f flag
 #: quietly disappeared alongside them.
 LATER_PHASES = {
-    "--workload-tier",  # phase 2
-    "--workload",  # phase 2
     "--state",  # phase 4
     "--input",  # phase 5
-}
-
-#: The one row whose keys and flags cannot be paired off, because it declares three keys and two
-#: flags plus a note that the third is answered generically. It is a phase 2 row, so nothing here
-#: depends on reading it.
-UNPAIRABLE_ROW_KEYS = {
-    "env.workload.tier",
-    "env.workload.description",
-    "env.workload.<*>",
 }
 
 #: Pairs that must be found, so a parser that matched nothing could not make this pass.
@@ -117,16 +106,13 @@ def _declared_pairs() -> Dict[str, str]:
     line at all.
 
     :return: The key each flag answers, by flag.
-    :raises AssertionError: A row names keys and flags in numbers that cannot be paired and is not
-        the one row known to do so.
+    :raises AssertionError: A row names keys and flags in numbers that cannot be paired.
     """
     pairs: Dict[str, str] = {}
     for keys, flags in _table_rows():
         if not flags:
             continue
-        if len(keys) != len(flags):
-            assert set(keys) == UNPAIRABLE_ROW_KEYS, f"cannot pair {keys} with {flags}"
-            continue
+        assert len(keys) == len(flags), f"cannot pair {keys} with {flags}"
         pairs.update(zip(flags, keys))
     return pairs
 
@@ -168,8 +154,8 @@ def test_the_table_is_actually_being_read():
 
     assert EXPECTED_PAIRS <= found, f"missing: {sorted(EXPECTED_PAIRS - found)}"
 
-    # Read from the rows rather than from the pairs, because two of these are on the one row the
-    # pairing deliberately skips.
+    # Read from the rows rather than from the pairs, so a later-phase flag is found wherever its
+    # row puts it.
     in_the_table = {flag for _, flags in _table_rows() for flag in flags}
     assert LATER_PHASES <= in_the_table, f"left the table: {sorted(LATER_PHASES - in_the_table)}"
 

@@ -39,6 +39,7 @@ Describes a deployment environment.
 | `strategy` | string | yes |  | The deployment strategy for this environment. |
 | `domain_email` | string | null | no | `None` | The email for SSL certificate registration with services like Let's Encrypt. |
 | `domains` | DomainInfo[] | no |  | A list of domain configurations for services. |
+| `workload` | WorkloadProfile | no |  | What the environment is expected to serve, which its capacity is planned for. |
 
 ## DomainInfo
 
@@ -192,3 +193,17 @@ A named volume mounted into the container.
 | `name` | string | yes |  | The volume name: lower-case letters, digits and underscores; unique. |
 | `path` | string | yes |  | The absolute path inside the container. |
 | `backup` | boolean | no | `False` | Whether the volume is backed up. |
+
+## WorkloadProfile
+
+What an environment is expected to serve. Per environment, because staging and production
+differ.
+
+It holds only what a person stated. A field left empty is never filled in: the capacity
+estimate assumes a figure for it, and the plan shows that assumption instead.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `scale` | string | no | `small` | How many people use the application on a busy day: small is up to 100, medium about 1,000, large about 10,000, xlarge 100,000 or more. |
+| `availability` | string | no | `single` | single: brief downtime during deploys and restarts is fine. high: the environment must keep serving if a machine fails. |
+| `peak_requests_per_second` | number | null | no | `None` | The request rate at the busiest moment, across every route. For load that comes from machines - webhooks, API clients - rather than from people. |

@@ -45,8 +45,8 @@ def test_every_error_class_has_an_exit_code():
 def test_exit_codes_match_the_cli_contract():
     """
     Asserts the code-to-exit-code map is exactly the table in the migration plan, for the
-    codes declared so far. The recipe, template, capacity and remote state codes belong to
-    later phases and are not here yet.
+    codes declared so far. The recipe, template and remote state codes belong to later phases
+    and are not here yet.
     """
     assert EXIT_CODES == {
         "INTERNAL": 1,
@@ -54,6 +54,7 @@ def test_exit_codes_match_the_cli_contract():
         "INVALID_ARGUMENT": 2,
         "UNKNOWN_ENVIRONMENT": 2,
         "UNKNOWN_SERVICE": 2,
+        "CAPACITY_UNSATISFIABLE": 2,
         "INTERACTION_CANCELLED": 3,
         "MISSING_ANSWER": 3,
         "TERRAFORM_FAILED": 4,

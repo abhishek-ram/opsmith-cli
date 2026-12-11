@@ -34,6 +34,8 @@ FLAG_KEYS: Dict[str, str] = {
     "--project-id": "env.project_id",
     "--zone": "env.zone",
     "--instance-type": "env.instance_type",
+    "--workload-scale": "env.workload.scale",
+    "--availability": "env.workload.availability",
     "--domain-email": "env.domain_email",
     "--domain": "env.domain.<slug>",
     "--env-var": "envvar.<KEY>",

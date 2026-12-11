@@ -568,6 +568,7 @@ env_app.command("plan")(handle_errors(env_commands.plan))
 env_app.command("create")(handle_errors(env_commands.create))
 env_app.command("status")(handle_errors(env_commands.status))
 env_app.command("vars")(handle_errors(env_commands.env_vars))
+env_app.command("resize")(handle_errors(env_commands.resize))
 app.add_typer(env_app, name="env")
 
 dockerfile_app.command("validate")(handle_errors(validate_commands.validate_dockerfile))

@@ -118,7 +118,7 @@ Deploy the application to a specified environment.
 
 **Needs:** `docker`, `terraform`.
 
-**Result:** one of: [`EnvCreateResult`](#envcreateresult), [`ReleaseResult`](#releaseresult), [`UpdateResult`](#updateresult), [`EnvVarsResult`](#envvarsresult), [`RunResult`](#runresult), [`DestroyResult`](#destroyresult).
+**Result:** one of: [`EnvCreateResult`](#envcreateresult), [`ReleaseResult`](#releaseresult), [`UpdateResult`](#updateresult), [`EnvVarsResult`](#envvarsresult), [`EnvResizeResult`](#envresizeresult), [`RunResult`](#runresult), [`DestroyResult`](#destroyresult).
 
 **This command exits with the status of the command it ran**, after writing a successful envelope. Read `ok` in the envelope before reading the exit code.
 
@@ -163,7 +163,9 @@ Create a deployment environment, and deploy it unless told not to.
 | `--strategy` | str | — | The deployment strategy, such as Monolithic. |
 | `--project-id` | str | — | The GCP project to deploy into. |
 | `--zone` | str | — | The GCP zone to deploy into. |
-| `--instance-type` | str | — | The instance type to create, instead of the one suggested. |
+| `--instance-type` | str | — | A machine type to create, instead of the one the capacity plan chooses. |
+| `--workload-scale` | str | — | How many people use it on a busy day: small (up to 100), medium (about 1,000), large (about 10,000) or xlarge (100,000 or more). |
+| `--availability` | str | — | single (brief downtime is fine) or high (must keep serving if a machine fails). |
 | `--domain` | str, repeatable | — | A service's domain, as slug=host. Repeatable. |
 | `--domain-email` | str | — | The email SSL certificates are registered with. |
 | `--env-var` | str, repeatable | — | A runtime value, as KEY=VALUE. Repeatable. |
@@ -194,12 +196,27 @@ Report every answer creating an environment will need, without creating anything
 | `--strategy` | str | — | The deployment strategy, such as Monolithic. |
 | `--project-id` | str | — | The GCP project to deploy into. |
 | `--zone` | str | — | The GCP zone to deploy into. |
-| `--instance-type` | str | — | The instance type to create, instead of the one suggested. |
+| `--instance-type` | str | — | A machine type to create, instead of the one the capacity plan chooses. |
+| `--workload-scale` | str | — | How many people use it on a busy day: small (up to 100), medium (about 1,000), large (about 10,000) or xlarge (100,000 or more). |
+| `--availability` | str | — | single (brief downtime is fine) or high (must keep serving if a machine fails). |
 | `--domain` | str, repeatable | — | A service's domain, as slug=host. Repeatable. |
 | `--domain-email` | str | — | The email SSL certificates are registered with. |
 | `--env-var` | str, repeatable | — | A runtime value, as KEY=VALUE. Repeatable. |
 | `--build-env` | str, repeatable | — | A frontend's build-time value, as slug:KEY=VALUE. Repeatable. |
 | `--write-answers` | path | — | Write an answers skeleton to this file, to fill in and pass back with --answers. |
+
+### opsmith env resize
+
+Move an environment to the machine its capacity plan chose, or to another type.
+
+**Needs:** `terraform`.
+
+**Result:** [`EnvResizeResult`](#envresizeresult).
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `--env` | str | required | The environment to resize. |
+| `--instance-type` | str | — | The machine type to move to, of the machine's architecture. Without it, the one the capacity plan chose. |
 
 ### opsmith env status
 
@@ -307,6 +324,8 @@ Reconcile a deployed environment with the configuration as it now stands.
 | `--domain` | str, repeatable | — | A service's domain, as slug=host. Repeatable. |
 | `--domain-email` | str | — | The email SSL certificates are registered with. |
 | `--env-var` | str, repeatable | — | A runtime value, as KEY=VALUE. Repeatable. |
+| `--workload-scale` | str | — | Change how many people use it on a busy day: small, medium, large or xlarge. The capacity is planned again. |
+| `--availability` | str | — | Change how available it must be: single or high. The capacity is planned again. |
 
 ## Exit codes
 
@@ -314,7 +333,7 @@ Reconcile a deployed environment with the configuration as it now stands.
 |---|---|
 | 0 | success |
 | 1 | `INTERNAL` |
-| 2 | `INVALID_ARGUMENT`, `INVALID_CONFIG`, `UNKNOWN_ENVIRONMENT`, `UNKNOWN_SERVICE` |
+| 2 | `CAPACITY_UNSATISFIABLE`, `INVALID_ARGUMENT`, `INVALID_CONFIG`, `UNKNOWN_ENVIRONMENT`, `UNKNOWN_SERVICE` |
 | 3 | `INTERACTION_CANCELLED`, `MISSING_ANSWER` |
 | 4 | `ANSIBLE_FAILED`, `DEPLOY_UNHEALTHY`, `DOCKER_FAILED`, `EDIT_REQUIRED`, `TERRAFORM_FAILED` |
 | 5 | `CLOUD_CREDENTIALS`, `CLOUD_PERMISSION` |
@@ -325,6 +344,7 @@ Reconcile a deployed environment with the configuration as it now stands.
 
 | Code | Exit | Means |
 |---|---|---|
+| `CAPACITY_UNSATISFIABLE` | 2 | No machine the cloud offers can meet the capacity plan. |
 | `INVALID_ARGUMENT` | 2 | An argument, option or environment variable holds a value Opsmith cannot use. |
 | `INVALID_ARGUMENT` | 2 | The source directory is not inside a git repository. |
 | `INVALID_ARGUMENT` | 2 | git is not installed, or is not on the PATH. |
@@ -480,6 +500,20 @@ reports what it can and says the list is partial rather than claiming to be comp
 | `blocked_on` | string[] | no |  | The keys to answer first, before the rest of the list can be worked out. |
 | `partial_reasons` | string[] | no |  | Why the list is not complete, in plain text. |
 | `answers_file` | string | null | no | `None` | Where the answers skeleton was written, when one was asked for. |
+
+## EnvResizeResult
+
+What `opsmith env resize` changed, or why it changed nothing.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `notices` | Notice[] | no |  | What the run told the user while it worked. |
+| `next_steps` | string[] | no |  | What the user or the driver should do next. |
+| `environment` | string | yes |  | The environment that was resized. |
+| `applied` | boolean | yes |  | Whether the machines were changed. |
+| `reason` | string | null | no | `None` | Why nothing was changed, when nothing was. |
+| `resources` | Resource[] | no |  | The infrastructure the environment runs on, as it is after the resize. |
+| `dns_records` | DnsRecord[] | no |  | The DNS records the run asked somebody to create, when the machine's address changed. |
 
 ## EnvStatusResult
 

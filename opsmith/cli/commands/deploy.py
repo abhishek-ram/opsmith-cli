@@ -23,6 +23,7 @@ from opsmith.core.interaction import Choice
 from opsmith.core.results import (
     DestroyResult,
     EnvCreateResult,
+    EnvResizeResult,
     EnvVarsResult,
     ReleaseResult,
     RunResult,
@@ -30,13 +31,13 @@ from opsmith.core.results import (
 )
 
 #: What the menu can be asked to do with an environment that already exists.
-ACTIONS = ["release", "update", "env vars", "run", "delete", "exit"]
+ACTIONS = ["release", "update", "env vars", "env resize", "run", "delete", "exit"]
 
 #: What a run with nobody at the keyboard is told when it stops on the menu's first question.
 HEADLESS_HINT = (
     "'deploy' is an interactive menu. Use 'opsmith env create --name <name> --provider <provider>"
-    " --strategy <strategy>' to create an environment, or 'opsmith release|update|env vars|run|"
-    "destroy --env <name>' to act on one."
+    " --strategy <strategy>' to create an environment, or 'opsmith release|update|env vars|"
+    "env resize|run|destroy --env <name>' to act on one."
 )
 
 
@@ -44,7 +45,14 @@ HEADLESS_HINT = (
 def deploy(
     ctx: typer.Context,
 ) -> Union[
-    EnvCreateResult, ReleaseResult, UpdateResult, EnvVarsResult, RunResult, DestroyResult, None
+    EnvCreateResult,
+    ReleaseResult,
+    UpdateResult,
+    EnvVarsResult,
+    EnvResizeResult,
+    RunResult,
+    DestroyResult,
+    None,
 ]:
     """Deploy the application to a specified environment."""
     state: CliState = ctx.obj
@@ -62,6 +70,7 @@ def deploy(
             "release",
             "update",
             "env vars",
+            "env resize",
             "run",
             "destroy",
         ]
@@ -87,6 +96,8 @@ def deploy(
         return operations.update(context, deployment_config, selected)
     if action == "env vars":
         return operations.set_env_vars(context, deployment_config, selected)
+    if action == "env resize":
+        return operations.resize_environment(context, deployment_config, selected)
     if action == "run":
         return operations.run_command(context, deployment_config, selected)
     return operations.destroy_environment(context, deployment_config, selected)

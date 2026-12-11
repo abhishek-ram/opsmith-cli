@@ -181,9 +181,11 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `env.strategy` | `env create` | `--strategy` |
 | `env.region` | provider | `--region` |
 | `env.project_id`, `env.zone` | GCP provider | `--project-id`, `--zone` |
-| `env.instance_type` | monolithic | `--instance-type` |
-| `env.workload.tier`, `env.workload.description`, `env.workload.<field>` | `env create`, `update` (phase 2) | `--workload-tier`, `--workload`, generic `--answer` |
-| `env.capacity.confirm` | `env create`, `update`, `env resize` (phase 2) | `--answer env.capacity.confirm=true` |
+| `env.instance_type` | never asked: read when supplied by `env create`, in place of the type the capacity plan chooses, and by `env resize` | `--instance-type` |
+| `env.workload.scale` | `env create`; read when supplied by `update` | `--workload-scale` |
+| `env.workload.availability` | `env create`; read when supplied by `update` | `--availability` |
+| `env.workload.<field>` | never asked: read when supplied by `env create` and `update` | generic `--answer` |
+| `env.capacity.confirm` | `env create`, `update`, `env resize` | `--answer env.capacity.confirm=true` |
 | `env.domain_email` | `env create`, `update` | `--domain-email` |
 | `env.domain.<slug>` | `env create`, `update` | `--domain slug=host` |
 | `env.state_backend` | `env create` (phase 4) | `--state cloud\|local` |

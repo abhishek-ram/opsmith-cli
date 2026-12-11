@@ -1,10 +1,25 @@
+import re
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Iterator, List, Literal, Mapping, Optional, Type
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Tuple,
+    Type,
+)
 
 import google.auth
 from google.auth.credentials import Credentials
-from google.auth.exceptions import DefaultCredentialsError
+from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from google.cloud import compute_v1
+from googleapiclient import discovery
+from googleapiclient.errors import HttpError
 from pydantic import Field
 
 from opsmith.cloud_providers.base import (
@@ -15,7 +30,12 @@ from opsmith.cloud_providers.base import (
     MachineType,
     MachineTypeList,
 )
-from opsmith.core.errors import CloudCredentialsError, OpsmithError
+from opsmith.core.errors import (
+    CloudCredentialsError,
+    CloudPermission,
+    InvalidArgument,
+    OpsmithError,
+)
 from opsmith.core.events import STEP_VM, EventSink
 from opsmith.core.interaction import Choice
 from opsmith.core.questions import Question, Resolution
@@ -25,6 +45,101 @@ if TYPE_CHECKING:
 
 #: Where a reader is sent when GCP will not answer.
 GCP_CREDENTIALS_HELP = "https://cloud.google.com/docs/authentication/provide-credentials-adc"
+
+
+#: The machine families a machine is chosen from, in the order they are preferred when two are the
+#: same size and the price cannot tell them apart. Every one boots from a persistent disk, which
+#: the virtual machine template creates; the newer families that take only Hyperdisk (c4, n4,
+#: c4a) are left out for that reason, and the accelerator families because nothing here uses one.
+MACHINE_FAMILIES = ["e2", "t2a", "t2d", "n2d", "n2"]
+
+#: The families whose machines are ARM. Every other one is x86_64.
+ARM_FAMILIES = {"t2a"}
+
+#: Compute Engine, in the Cloud Billing Catalog API.
+COMPUTE_ENGINE_SERVICE = "services/6F81-5844-456A"
+
+#: The name of each family's on-demand core and RAM SKUs, as the catalog describes them:
+#: ``E2 Instance Core running in Americas``, ``T2A Arm Instance Ram running in Belgium``. A
+#: custom, sole-tenant or spot SKU is described differently and does not match.
+SKU_DESCRIPTION = re.compile(
+    r"^(?P<family>E2|N2D|N2|T2D|T2A)(?: AMD| Arm)? Instance (?P<resource>Core|Ram) running in "
+)
+
+#: The share of a core each shared-core machine is billed for. It reports two vCPUs, which it
+#: may burst to, but it is billed for this.
+SHARED_CORE_FRACTION = {"e2-micro": 0.25, "e2-small": 0.5, "e2-medium": 1.0}
+
+
+def family_of(machine_type: str) -> str:
+    """
+    :param machine_type: A machine type, such as ``e2-standard-2``.
+    :return: Its family, such as ``e2``.
+    """
+    return machine_type.split("-")[0]
+
+
+def unit_price(sku: Dict[str, Any]) -> Optional[float]:
+    """
+    Reads the price of one unit of a catalog SKU: the last tier's, which is the rate that applies
+    once any free tier is used up.
+
+    :param sku: One SKU, as the catalog lists it.
+    :return: The price in the currency it was listed in, or None when it carries none.
+    """
+    pricing_info = sku.get("pricingInfo") or []
+    if not pricing_info:
+        return None
+    tiers = (pricing_info[0].get("pricingExpression") or {}).get("tieredRates") or []
+    if not tiers:
+        return None
+    price = tiers[-1].get("unitPrice") or {}
+    return int(price.get("units") or 0) + int(price.get("nanos") or 0) / 1_000_000_000
+
+
+def family_rates(skus: Iterable[Dict[str, Any]], region: str) -> Dict[str, Dict[str, float]]:
+    """
+    Picks each family's on-demand price for one core and one GB of RAM in a region out of the
+    Compute Engine catalog.
+
+    :param skus: The catalog's SKUs.
+    :param region: The region the machines run in.
+    :return: The hourly ``core`` and ``ram`` price of each family, by lower-case family.
+    """
+    rates: Dict[str, Dict[str, float]] = {}
+    for sku in skus:
+        category = sku.get("category") or {}
+        if category.get("usageType") != "OnDemand" or region not in (
+            sku.get("serviceRegions") or []
+        ):
+            continue
+        match = SKU_DESCRIPTION.match(sku.get("description") or "")
+        if match is None:
+            continue
+        price = unit_price(sku)
+        if price is None:
+            continue
+        resource = "core" if match.group("resource") == "Core" else "ram"
+        rates.setdefault(match.group("family").lower(), {})[resource] = price
+    return rates
+
+
+def machine_price(
+    machine: MachineType, rates: Dict[str, Dict[str, float]]
+) -> Optional[Tuple[str, float]]:
+    """
+    Prices one machine as Compute Engine bills it: its vCPUs at the family's core rate plus its
+    RAM at the family's RAM rate.
+
+    :param machine: The machine.
+    :param rates: Each family's rates, as :func:`family_rates` gives them.
+    :return: The machine's name and price an hour, or None when its family is not priced.
+    """
+    family = rates.get(family_of(machine.name)) or {}
+    if "core" not in family or "ram" not in family:
+        return None
+    cores = SHARED_CORE_FRACTION.get(machine.name, machine.cpu)
+    return machine.name, round(cores * family["core"] + machine.ram_gb * family["ram"], 6)
 
 
 @contextmanager
@@ -193,7 +308,11 @@ class GCPProvider(BaseCloudProvider[GCPAccountInfo, GCPCloudDetail]):
 
     def get_instance_types(self) -> MachineTypeList:
         """
-        Retrieves a list of available instance types for the given zone using the GCP API.
+        Lists the machine types of :data:`MACHINE_FAMILIES` the environment's zone offers.
+
+        :return: The machines, in family order and smallest first within a family, which is the
+            order a plan prefers them in when it cannot tell them apart by price.
+        :raises InvalidArgument: The zone offers none of them.
         """
         client = compute_v1.MachineTypesClient(credentials=self.get_credentials())
         project_id = self.provider_detail.project_id
@@ -204,13 +323,12 @@ class GCPProvider(BaseCloudProvider[GCPAccountInfo, GCPCloudDetail]):
 
         all_machines = []
         for mtype in pager:
-            if mtype.deprecated:
+            family = family_of(mtype.name)
+            if mtype.deprecated or family not in MACHINE_FAMILIES:
                 continue
 
-            # Filter for general-purpose, newer generation instance families
             arch = CpuArchitectureEnum.X86_64
-            # Adding arm64 (t2a) support to be consistent with AWS provider
-            if mtype.name.startswith(("t2a-", "c4a-")):
+            if family in ARM_FAMILIES:
                 arch = CpuArchitectureEnum.ARM64
 
             all_machines.append(
@@ -223,10 +341,60 @@ class GCPProvider(BaseCloudProvider[GCPAccountInfo, GCPCloudDetail]):
             )
 
         if not all_machines:
-            raise ValueError(f"Could not find any instance types in zone {zone}.")
+            raise InvalidArgument(
+                f"Zone '{zone}' offers none of the machine families Opsmith deploys to.",
+                hint=(
+                    f"Create the environment in another zone. Opsmith deploys to the"
+                    f" {', '.join(MACHINE_FAMILIES)} families."
+                ),
+                details={"zone": zone, "families": MACHINE_FAMILIES},
+            )
 
-        sorted_machines = sorted(all_machines, key=lambda m: (m.cpu, m.ram_gb))
+        sorted_machines = sorted(
+            all_machines,
+            key=lambda m: (MACHINE_FAMILIES.index(family_of(m.name)), m.ram_gb, m.cpu),
+        )
         return MachineTypeList(machines=sorted_machines)
+
+    def get_instance_prices(self, machine_types: MachineTypeList) -> Dict[str, float]:
+        """
+        Prices each machine type from the Cloud Billing Catalog API's on-demand core and RAM
+        rates for the environment's region.
+
+        :param machine_types: The machines to price.
+        :return: The price in USD an hour, by machine type. A type whose family the catalog does
+            not price is left out.
+        :raises CloudPermission: The catalog would not answer, which is usually the Cloud
+            Billing API not being enabled for the project. The plan then chooses by size.
+        """
+        region = self.provider_detail.region
+        try:
+            billing = discovery.build(
+                "cloudbilling", "v1", credentials=self.get_credentials(), cache_discovery=False
+            )
+            skus: List[Dict[str, Any]] = []
+            request = billing.services().skus().list(parent=COMPUTE_ENGINE_SERVICE)
+            while request is not None:
+                response = request.execute()
+                skus.extend(response.get("skus", []))
+                request = billing.services().skus().list_next(request, response)
+        except (HttpError, GoogleAuthError) as error:
+            raise CloudPermission(
+                f"GCP did not return machine prices: {error}",
+                hint=(
+                    "Enable cloudbilling.googleapis.com for the project to have the cheapest"
+                    " machine chosen; without it the smallest one that fits is."
+                ),
+                details={"region": region},
+            )
+
+        rates = family_rates(skus, region)
+        prices: Dict[str, float] = {}
+        for machine in machine_types.machines:
+            priced = machine_price(machine, rates)
+            if priced is not None:
+                prices[priced[0]] = priced[1]
+        return prices
 
     @classmethod
     def detect_account(cls, ctx: "OpsmithContext") -> GCPAccountInfo:

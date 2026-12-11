@@ -28,11 +28,14 @@ from opsmith.deployment_strategies.monolithic.compose import (
     ComposeBundle,
     ComposeRenderer,
     compose_drops,
+    compose_replicas,
     env_file_text,
     required_answers,
     services_reading,
 )
 from opsmith.types import (
+    CapacityPlan,
+    CapacityRecord,
     DependencyTypeEnum,
     DeploymentConfig,
     DeploymentEnvironment,
@@ -46,10 +49,12 @@ from opsmith.types import (
     InitJob,
     MonolithicDeploymentState,
     Route,
+    ServiceCapacity,
     ServiceInfo,
     ServiceTypeEnum,
     VirtualMachineState,
     VolumeMount,
+    WorkloadProfile,
 )
 
 GOLDEN_DIR = Path(__file__).parent / "golden" / "compose"
@@ -878,3 +883,46 @@ def test_a_service_loading_the_env_file_reads_every_key():
 def test_a_file_that_cannot_be_read_names_no_service():
     """Nothing in it can be shown to read the key."""
     assert services_reading("services: [unclosed", ["STRIPE_KEY"]) == []
+
+
+def _planned(replicas: Dict[str, int]) -> MonolithicDeploymentState:
+    """:return: The main case's state, with a capacity plan running these replicas."""
+    state = _state()
+    state.capacity_plan = CapacityRecord(
+        plan=CapacityPlan(
+            services={
+                slug: ServiceCapacity(
+                    slug=slug, replicas=count, cpu=0.5, ram_gb=0.5, bound_by="cpu", rationale="."
+                )
+                for slug, count in replicas.items()
+            }
+        ),
+        workload=WorkloadProfile(),
+        inputs_digest="digest",
+    )
+    return state
+
+
+def test_a_service_the_plan_runs_more_than_once_is_rendered_with_its_replicas():
+    """
+    More than one replica is Compose's deploy.replicas, which Traefik balances a route across;
+    one is Compose's own default and is not written, which is why the golden stacks are
+    unchanged by plans.
+    """
+    bundle = _render(_main_config(), state=_planned({"api": 3, "worker": 1}))
+
+    services = yaml.safe_load(bundle.compose_yaml)["services"]
+    assert services["api"]["deploy"] == {"replicas": 3}
+    assert "deploy" not in services["worker"]
+    replicas = compose_replicas(bundle.compose_yaml)
+    assert (replicas["api"], replicas["worker"], replicas["postgresql"]) == (3, 1, 1)
+
+
+def test_a_service_with_volumes_runs_once_whatever_the_plan_says():
+    """Two containers writing one named volume corrupt it, so the renderer never asks for two."""
+    config = _main_config()
+    config.services[0].volumes = [VolumeMount(name="uploads", path="/app/uploads")]
+
+    bundle = _render(config, state=_planned({"api": 3}))
+
+    assert "deploy" not in yaml.safe_load(bundle.compose_yaml)["services"]["api"]

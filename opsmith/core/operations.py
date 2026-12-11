@@ -23,6 +23,11 @@ import yaml
 from opsmith.cloud_providers import CLOUD_PROVIDER_REGISTRY
 from opsmith.cloud_providers.base import BaseCloudProvider, BaseCloudProviderDetail
 from opsmith.core.answers import DELETE_CONFIRMATION, AnswerSources
+from opsmith.core.capacity import (
+    apply_supplied_workload,
+    collect_workload,
+    workload_questions,
+)
 from opsmith.core.config import (
     ConfigIssue,
     confirm_config_upgrade,
@@ -61,6 +66,7 @@ from opsmith.core.results import (
     EnvironmentSummary,
     EnvListResult,
     EnvPlanResult,
+    EnvResizeResult,
     EnvStatusResult,
     EnvVarsResult,
     InitResult,
@@ -692,31 +698,36 @@ def environment_questions(
 
     :param deployment_config: What the repository deploys.
     :param environment: The environment being created, when it is already in the configuration.
-    :return: The provider, name, strategy and domain questions, in the order they are asked.
+    :return: The provider, name, strategy, domain and workload questions, in the order they are
+        asked.
     """
-    return [
-        Question(
-            key="env.cloud_provider",
-            message="Select the cloud provider for deployment",
-            primitive="select",
-            asked_by="env create",
-            choices=lambda _: CLOUD_PROVIDER_REGISTRY.choices,
-        ),
-        Question(
-            key="env.name",
-            message="Enter the new environment name",
-            asked_by="env create",
-            validate=must_not_be_blank,
-        ),
-        Question(
-            key="env.strategy",
-            message="Select a deployment strategy for the new environment",
-            primitive="select",
-            asked_by="env create",
-            default=environment.strategy if environment else None,
-            choices=lambda _: DEPLOYMENT_STRATEGY_REGISTRY.choices,
-        ),
-    ] + domain_questions(deployment_config, environment)
+    return (
+        [
+            Question(
+                key="env.cloud_provider",
+                message="Select the cloud provider for deployment",
+                primitive="select",
+                asked_by="env create",
+                choices=lambda _: CLOUD_PROVIDER_REGISTRY.choices,
+            ),
+            Question(
+                key="env.name",
+                message="Enter the new environment name",
+                asked_by="env create",
+                validate=must_not_be_blank,
+            ),
+            Question(
+                key="env.strategy",
+                message="Select a deployment strategy for the new environment",
+                primitive="select",
+                asked_by="env create",
+                default=environment.strategy if environment else None,
+                choices=lambda _: DEPLOYMENT_STRATEGY_REGISTRY.choices,
+            ),
+        ]
+        + domain_questions(deployment_config, environment)
+        + workload_questions(deployment_config, environment)
+    )
 
 
 def collect_domain_configuration(
@@ -799,6 +810,9 @@ def create_environment(
     that stopped part way, so this picks it up rather than refusing the name: every answer it
     already gave is in the store, and every step it already finished is in the ledger.
 
+    The workload - how many people use it on a busy day, and how available it must be - is asked
+    last, since it is what the strategy plans the environment's capacity for.
+
     :param ctx: The run's context.
     :param deployment_config: What the repository deploys.
     :param deploy: Whether to deploy the environment, or only write it to the configuration.
@@ -844,11 +858,13 @@ def create_environment(
     )
 
     domain_email, domains = collect_domain_configuration(ctx, deployment_config, existing)
+    workload = collect_workload(ctx, deployment_config, existing)
     if existing is not None:
         existing.cloud_provider = cloud_details
         existing.strategy = selected_strategy
         existing.domains.extend(domains)
         existing.domain_email = domain_email
+        existing.workload = workload
         environment = existing
     else:
         environment = DeploymentEnvironment(
@@ -857,6 +873,7 @@ def create_environment(
             strategy=selected_strategy,
             domains=domains,
             domain_email=domain_email,
+            workload=workload,
         )
         deployment_config.environments.append(environment)
 
@@ -1094,12 +1111,15 @@ def update(
 
     Any domain a newly added service needs is collected first and saved, so the update runs
     against a complete configuration rather than one it would have to ask about half way through.
+    The workload is never asked here: a value given with ``--workload-scale``, ``--availability``
+    or ``--answer env.workload.<field>=`` is the change, and is saved with the domains.
 
     :param ctx: The run's context.
     :param deployment_config: What the repository deploys.
     :param environment_name: The environment being updated.
     :return: What changed, or why nothing did.
     :raises UnknownEnvironment: The configuration declares no such environment.
+    :raises InvalidArgument: A workload value given is not one the field accepts.
     """
     environment = deployment_config.get_environment(environment_name)
     confirm_config_upgrade(ctx, deployment_config)
@@ -1108,6 +1128,14 @@ def update(
     domain_email, domains = collect_domain_configuration(ctx, deployment_config, environment)
     environment.domains.extend(domains)
     environment.domain_email = domain_email
+
+    environment.workload, workload_changed = apply_supplied_workload(ctx, environment.workload)
+    if workload_changed:
+        ctx.events.log(
+            STEP_CONFIG,
+            f"Workload of '{environment_name}' changed: {', '.join(workload_changed)}.",
+            fields=workload_changed,
+        )
 
     config_path = deployment_config.save(ctx.deployments_path)
     ctx.events.log(STEP_CONFIG, f"Domain configuration updated in: {config_path}")
@@ -1223,6 +1251,36 @@ def set_env_vars(
 
     result = strategy_for(ctx, environment).set_env_vars(deployment_config, environment, values)
     ctx.events.log(STEP_SETUP, f"Env values of '{environment_name}' environment updated.")
+    return reported(ctx, result)
+
+
+def resize_environment(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, environment_name: str
+) -> EnvResizeResult:
+    """
+    Moves a deployed environment to the machines its capacity plan chose, or to a type named
+    with ``--instance-type``.
+
+    ``update`` re-plans but never changes a machine, because changing one restarts it; it points
+    here instead, so a resize is always asked for.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment_name: The environment to resize.
+    :return: What was changed, or why nothing was.
+    :raises UnknownEnvironment: The configuration declares no such environment, or it was never
+        deployed.
+    :raises InvalidArgument: There is no type to move to, or it cannot be moved to in place.
+    """
+    environment = deployment_config.get_environment(environment_name)
+    bind_environment(ctx, environment_name)
+
+    found, instance_type = ctx.interact.supplied("env.instance_type")
+    result = strategy_for(ctx, environment).resize(
+        deployment_config,
+        environment,
+        str(instance_type) if found and instance_type else None,
+    )
     return reported(ctx, result)
 
 
@@ -1359,6 +1417,7 @@ __all__ = [
     "plan_environment",
     "release",
     "reported",
+    "resize_environment",
     "run_command",
     "run_setup",
     "select_environment",

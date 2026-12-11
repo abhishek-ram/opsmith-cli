@@ -404,6 +404,25 @@ class EnvVarsResult(OperationResult):
     )
 
 
+class EnvResizeResult(OperationResult):
+    """What ``opsmith env resize`` changed, or why it changed nothing."""
+
+    environment: str = Field(..., description="The environment that was resized.")
+    applied: bool = Field(..., description="Whether the machines were changed.")
+    reason: Optional[str] = Field(None, description="Why nothing was changed, when nothing was.")
+    resources: List[Resource] = Field(
+        default_factory=list,
+        description="The infrastructure the environment runs on, as it is after the resize.",
+    )
+    dns_records: List[DnsRecord] = Field(
+        default_factory=list,
+        description=(
+            "The DNS records the run asked somebody to create, when the machine's address"
+            " changed."
+        ),
+    )
+
+
 class RunResult(OperationResult):
     """What a command run on a deployed service did.
 
@@ -548,6 +567,7 @@ __all__ = [
     "EnvCreateResult",
     "EnvListResult",
     "EnvPlanResult",
+    "EnvResizeResult",
     "EnvStatusResult",
     "EnvVarsResult",
     "EnvironmentSummary",

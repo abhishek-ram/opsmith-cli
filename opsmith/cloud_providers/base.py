@@ -9,6 +9,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Tuple,
     Type,
     TypeVar,
 )
@@ -44,6 +45,11 @@ class CpuArchitectureEnum(str, Enum):
         return "linux/amd64"
 
 
+#: How far a machine's RAM may fall short of a requirement and still meet it, so floating-point
+#: noise in a sum never asks for a machine one size up.
+RAM_TOLERANCE_GB = 1e-6
+
+
 class MachineType(BaseModel):
     """Describes a machine type."""
 
@@ -51,39 +57,48 @@ class MachineType(BaseModel):
     cpu: int = Field(..., description="The number of virtual CPU cores.")
     ram_gb: float = Field(..., description="The amount of RAM in gigabytes.")
     architecture: CpuArchitectureEnum = Field(..., description="The CPU architecture.")
-    is_recommended: bool = Field(
-        False, description="Whether this is the recommended instance type."
+    hourly_price: Optional[float] = Field(
+        None,
+        description=(
+            "The on-demand price of one machine per hour, in USD, in the environment's region."
+            " None when the provider could not say."
+        ),
     )
+
+    @property
+    def size(self) -> Tuple[float, int]:
+        """How big the machine is, for ordering: RAM first, since that is what runs out first."""
+        return (self.ram_gb, self.cpu)
+
+    def fits(self, cpu: int, ram_gb: float) -> bool:
+        """
+        :param cpu: The virtual CPUs needed.
+        :param ram_gb: The RAM needed, in GB.
+        :return: Whether the machine offers both.
+        """
+        return self.cpu >= cpu and self.ram_gb + RAM_TOLERANCE_GB >= ram_gb
 
 
 class MachineTypeList(BaseModel):
-    """A list of machine types."""
+    """
+    The machine types a provider offers, in its order of preference.
+
+    The order matters: a capacity plan that has to choose between types it cannot otherwise tell
+    apart - the same size, with no price to compare - keeps the provider's order, so a provider
+    lists the families it would rather run on first.
+    """
 
     machines: List[MachineType]
 
-    def as_options(self) -> List[Choice]:
+    def named(self, name: str) -> Optional[MachineType]:
         """
-        Describes the machines as options a person can be asked to pick from.
-
-        How a recommendation is shown is the asker's business, so it is marked on the choice
-        rather than written into the label.
-
-        :return: One choice per machine, cheapest first.
+        :param name: An instance type's name.
+        :return: The machine type of that name, or None when the provider does not offer it.
         """
-        # sort machines by cpu and ram to have a consistent order for user
-        sorted_machines = sorted(self.machines, key=lambda m: (m.cpu, m.ram_gb))
-
-        return [
-            Choice(
-                label=(
-                    f"{machine.name} ({machine.cpu} vCPUs, {machine.ram_gb} GB RAM,"
-                    f" {machine.architecture.value})"
-                ),
-                value=machine,
-                recommended=machine.is_recommended,
-            )
-            for machine in sorted_machines
-        ]
+        for machine in self.machines:
+            if machine.name == name:
+                return machine
+        return None
 
 
 class BaseCloudProviderDetail(BaseModel):
@@ -276,9 +291,26 @@ class BaseCloudProvider(abc.ABC, Generic[AccountT, DetailT]):
     @abc.abstractmethod
     def get_instance_types(self) -> "MachineTypeList":
         """
-        Retrieves a list of available instance types for the given region.
+        Retrieves the instance types available in the environment's region, in the provider's
+        order of preference - see :class:`MachineTypeList`.
         """
         raise NotImplementedError
+
+    def get_instance_prices(self, machine_types: "MachineTypeList") -> Dict[str, float]:
+        """
+        Looks up what each instance type costs, so a capacity plan can choose the cheapest one
+        that fits.
+
+        It is optional: a provider that cannot price its machines returns nothing, and plans
+        choose by size instead. A provider that can, but is refused - a missing permission, an
+        API that is not enabled - raises an :class:`~opsmith.core.errors.OpsmithError` with a hint,
+        which the caller reports as a warning before choosing by size.
+
+        :param machine_types: The instance types to price, as :meth:`get_instance_types` gave them.
+        :return: The on-demand price per hour, in USD, by instance type name. A type that could
+            not be priced is left out.
+        """
+        return {}
 
     def image_reference(self, registry_url: str, name: str, tag: str) -> str:
         """

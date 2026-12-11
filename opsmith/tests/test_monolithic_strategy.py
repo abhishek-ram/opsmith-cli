@@ -9,7 +9,7 @@ or a subprocess here, so what it *would* have applied is what the tests assert o
 import base64
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Type
+from typing import Any, Dict, List, Literal, Optional, Type
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -30,7 +30,10 @@ from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import (
     EXIT_CODES,
     AnsibleFailed,
+    CapacityUnsatisfiable,
     DeployUnhealthy,
+    InteractionCancelled,
+    InvalidArgument,
     MissingAnswerError,
     PendingActionError,
     UnknownEnvironment,
@@ -46,6 +49,10 @@ from opsmith.deployment_strategies.monolithic.strategy import (
     MonolithicDeploymentStrategy,
 )
 from opsmith.deployment_strategies.monolithic.validation import DeployValidation
+from opsmith.infra_provisioners.terraform_provisioner import (
+    PlannedChange,
+    PlannedChangeList,
+)
 from opsmith.tests.conftest import (
     FakeGitRepo,
     FakeInteraction,
@@ -54,6 +61,7 @@ from opsmith.tests.conftest import (
     RecordingSink,
 )
 from opsmith.types import (
+    CapacityEstimate,
     DependencyTypeEnum,
     DeploymentConfig,
     DeploymentEnvironment,
@@ -62,12 +70,16 @@ from opsmith.types import (
     FileMount,
     FrontendCDNState,
     HealthCheck,
+    InfraCapacity,
     InfrastructureDependency,
     InfrastructureProviderEnum,
     InitJob,
     MonolithicDeploymentState,
+    Resources,
+    ServiceCapacity,
     ServiceInfo,
     ServiceTypeEnum,
+    WorkloadProfile,
 )
 
 SERVICE_SLUG = "python_backend_api_1"
@@ -110,24 +122,54 @@ class FakeCloudProvider(BaseCloudProvider):
         return FakeCloudDetail(region="us-test-1")
 
     def get_instance_types(self) -> MachineTypeList:
-        """Returns machine types of both architectures, so selection has something to choose."""
+        """Returns machine types of both architectures, so planning has something to choose."""
         return MachineTypeList(machines=[SMALL_MACHINE, LARGE_MACHINE, X86_MACHINE])
+
+    def get_instance_prices(self, machine_types: MachineTypeList) -> Dict[str, float]:
+        """Prices every machine, so the plan chooses the cheapest that fits."""
+        return dict(MACHINE_PRICES)
 
 
 SMALL_MACHINE = MachineType(
     name="t4g.small", cpu=2, ram_gb=2.0, architecture=CpuArchitectureEnum.ARM64
 )
 LARGE_MACHINE = MachineType(
-    name="t4g.medium",
-    cpu=2,
-    ram_gb=4.0,
-    architecture=CpuArchitectureEnum.ARM64,
-    is_recommended=True,
+    name="t4g.medium", cpu=2, ram_gb=4.0, architecture=CpuArchitectureEnum.ARM64
 )
-#: Offered only by tests that call ``_offer_an_x86_machine``, so the model's usual suggestion
-#: stays the two ARM machines above.
+#: The same size as ``t4g.medium`` and dearer, so the plan chooses it only when it is named.
 X86_MACHINE = MachineType(
     name="t3.medium", cpu=2, ram_gb=4.0, architecture=CpuArchitectureEnum.X86_64
+)
+
+#: Hourly prices, for the machines above.
+MACHINE_PRICES = {"t4g.small": 0.0168, "t4g.medium": 0.0336, "t3.medium": 0.0416}
+
+#: What the model estimates for the fixture's configuration: the API and postgres together need
+#: (0.5 + 1 + 1) x 1.3 = 3.25 GB and ceil(1 x 1.3) = 2 vCPUs, which ``t4g.small`` lacks and
+#: ``t4g.medium`` - the cheapest that fits - has.
+CAPACITY_ESTIMATE = CapacityEstimate(
+    services=[
+        ServiceCapacity(
+            slug=SERVICE_SLUG,
+            replicas=1,
+            cpu=0.5,
+            ram_gb=1.0,
+            bound_by="cpu",
+            rationale="A small API.",
+        )
+    ],
+    infra=[
+        InfraCapacity(
+            instance="postgresql",
+            cpu=0.5,
+            ram_gb=1.0,
+            storage_gb=5.0,
+            rationale="A small database.",
+        )
+    ],
+    baseline_resources={SERVICE_SLUG: Resources(min_ram_gb=0.5, min_cpu=0.25)},
+    assumed_peak_requests_per_second=2.0,
+    assumptions="A hundred people over a working day.",
 )
 
 
@@ -237,12 +279,12 @@ def agent() -> MagicMock:
     """
     A model that answers each request by the shape it was asked for.
 
-    One deploy asks for a machine type and a verdict on what the stack did once it was up - the
-    compose file is rendered, not asked for - so dispatching on ``output_type`` is what lets a
-    single fake serve the whole run.
+    One deploy asks for a capacity estimate and a verdict on what the stack did once it was up -
+    the machine is planned and the compose file rendered, neither asked for - so dispatching on
+    ``output_type`` is what lets a single fake serve the whole run.
     """
     outputs = {
-        MachineTypeList: MachineTypeList(machines=[SMALL_MACHINE, LARGE_MACHINE]),
+        CapacityEstimate: CAPACITY_ESTIMATE,
         DeployValidation: DeployValidation(is_successful=True),
     }
 
@@ -431,26 +473,6 @@ def test_deploy_asks_for_a_template_per_step(
     assert {call["provider"] for call in copies} == {"FAKE"}
 
 
-def _offer_an_x86_machine(agent: MagicMock):
-    """
-    Has the model suggest the x86_64 machine beside the two ARM ones, so a test can choose a
-    machine of either architecture. Every other request is answered as the fixture answers it.
-
-    :param agent: The fake model from the ``agent`` fixture.
-    """
-    answer_by_shape = agent.run_sync.side_effect
-
-    def run_sync(prompt, output_type=None, **kwargs):
-        if output_type is not MachineTypeList:
-            return answer_by_shape(prompt, output_type=output_type, **kwargs)
-        response = MagicMock()
-        response.output = MachineTypeList(machines=[SMALL_MACHINE, LARGE_MACHINE, X86_MACHINE])
-        response.new_messages.return_value = []
-        return response
-
-    agent.run_sync.side_effect = run_sync
-
-
 @pytest.mark.parametrize(
     "machine, platform",
     [(LARGE_MACHINE, "linux/arm64"), (X86_MACHINE, "linux/amd64")],
@@ -461,18 +483,16 @@ def test_images_are_built_for_the_machine_the_deploy_chose(
     deployment_config,
     environment,
     provisioners,
-    agent,
     interact,
     machine: MachineType,
     platform: str,
 ):
     """
-    The machine is chosen before anything is built, and the images are built for its
-    architecture alone - whichever of the two the user picked - so the machine created and the
-    images it pulls always agree.
+    The machine is planned before anything is built, and the images are built for its
+    architecture alone - the planned one, or the one named with --instance-type - so the machine
+    created and the images it pulls always agree.
     """
-    _offer_an_x86_machine(agent)
-    interact.answers["env.instance_type"] = machine
+    interact.supplied_answers["env.instance_type"] = machine.name
 
     strategy.deploy(deployment_config, environment)
 
@@ -486,8 +506,8 @@ def test_a_failed_build_stops_the_deploy_before_any_machine_exists(
     strategy, deployment_config, environment, provisioners, interact
 ):
     """
-    Choosing the machine first must not mean creating it first. A build that fails stops the
-    deploy after the env values and the instance type were asked and before any machine was
+    Planning the machine first must not mean creating it first. A build that fails stops the
+    deploy after the env values were asked and the plan agreed to, and before any machine was
     created, just as it did when the build came before the choice.
     """
     provisioners.ansible_failures[SERVICE_SLUG] = AnsibleFailed(
@@ -500,7 +520,7 @@ def test_a_failed_build_stops_the_deploy_before_any_machine_exists(
 
     assert [entry["key"] for entry in interact.asked] == [
         "envvar.DATABASE_URL",
-        "env.instance_type",
+        "env.capacity.confirm",
     ]
     assert f"ansible:run_playbook:{SERVICE_SLUG}" in provisioners.actions()
     assert "terraform:apply:virtual_machine" not in provisioners.actions()
@@ -575,12 +595,12 @@ def test_release_and_update_build_for_the_machine_the_environment_has(
     """
     Once an environment exists, its machine's architecture is in the state file and nothing
     changes it, so a release and an update both build for that one platform. The machine here is
-    x86_64 while the model recommends an ARM one, so a build that looked anywhere but the state
+    x86_64 while the plan would choose an ARM one, so a build that looked anywhere but the state
     would show.
     """
-    _offer_an_x86_machine(agent)
-    interact.answers["env.instance_type"] = X86_MACHINE
+    interact.supplied_answers["env.instance_type"] = X86_MACHINE.name
     strategy.deploy(deployment_config, environment)
+    interact.supplied_answers.clear()
 
     provisioners.calls.clear()
     strategy.release(deployment_config, environment)
@@ -737,10 +757,11 @@ def test_deploy_asks_the_user_through_the_interaction_api(
     strategy, deployment_config, environment, interact
 ):
     """
-    A deploy asks three things: what each environment variable with no value should hold, which
-    machine to run on, and that the DNS record now exists. The values come first, so a run with
-    nobody to answer them stops before anything is created. Each one carries the key a headless
-    run answers it by, and the default the code offered.
+    A deploy asks three things: what each environment variable with no value should hold, whether
+    to go ahead with the capacity plan, and that the DNS record now exists. The values come first
+    and the plan second, so a run with nobody to answer either stops before anything is created.
+    Each one carries the key a headless run answers it by, and the default the code offered: yes
+    to a plan the strategy can meet in full.
 
     The DNS step is a wait rather than a question, and it is keyed on the record rather than on
     the service, because one service can need two records that have nothing to do with each other.
@@ -749,12 +770,13 @@ def test_deploy_asks_the_user_through_the_interaction_api(
 
     assert [(entry["primitive"], entry["key"]) for entry in interact.asked] == [
         ("ask", "envvar.DATABASE_URL"),
-        ("select", "env.instance_type"),
+        ("confirm", "env.capacity.confirm"),
         ("wait_for", "dns.api-example-test"),
     ]
 
-    env_var, machine, dns_wait = interact.asked
-    assert [choice.value for choice in machine["choices"]] == [SMALL_MACHINE, LARGE_MACHINE]
+    env_var, capacity, dns_wait = interact.asked
+    assert capacity["default"] is True
+    assert capacity["details"]["plan"]["machines"][0]["instance_type"] == "t4g.medium"
     assert dns_wait["details"] == {
         "records": [{"type": "A", "name": "api.example.test", "value": "203.0.113.10"}]
     }
@@ -825,7 +847,7 @@ def test_a_deploy_told_everything_needs_nobody(headless_ctx, deployment_config, 
     point of the part: the flow is unchanged, and only where the answers come from is different.
     """
     context = headless_ctx(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
     )
 
@@ -846,7 +868,7 @@ def test_a_supplied_environment_value_is_what_gets_deployed(
     question.
     """
     context = headless_ctx(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
     )
 
@@ -859,15 +881,16 @@ def test_a_supplied_environment_value_is_what_gets_deployed(
 
 def test_a_deploy_missing_one_answer_says_which_one(headless_ctx, deployment_config, environment):
     """
-    Nothing named the instance type, so the run stops there rather than choosing a machine for
-    somebody - and it names the key, which is all a driver needs to answer it and run again.
+    Nothing agreed to the capacity plan, so the run stops there rather than paying for a machine
+    on somebody's behalf - and it names the key, which is all a driver needs to answer it and run
+    again.
     """
     context = headless_ctx(env_file={"envvar.DATABASE_URL": "postgres://supplied/db"})
 
     with pytest.raises(MissingAnswerError) as raised:
         _headless_strategy(context).deploy(deployment_config, environment)
 
-    assert raised.value.details["key"] == "env.instance_type"
+    assert raised.value.details["key"] == "env.capacity.confirm"
 
 
 def test_a_deploy_waits_for_dns_and_stops_when_it_never_appears(
@@ -879,7 +902,7 @@ def test_a_deploy_waits_for_dns_and_stops_when_it_never_appears(
     """
     dns.publish_nothing()
     context = headless_ctx(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
         wait_timeout=60,
     )
@@ -894,15 +917,16 @@ def test_a_deploy_waits_for_dns_and_stops_when_it_never_appears(
 
 
 def test_creating_the_records_lets_the_next_run_finish(
-    headless_ctx, deployment_config, environment, dns
+    headless_ctx, deployment_config, environment, dns, agent
 ):
     """
     The resume: perform the action, run the same command again, and it carries on from the wait
-    without asking for anything it was already told.
+    without asking for anything it was already told - nor the model for the estimate it already
+    made, which was remembered for the inputs it was made from.
     """
     dns.publish_nothing()
     answers = dict(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
         wait_timeout=60,
     )
@@ -917,6 +941,8 @@ def test_creating_the_records_lets_the_next_run_finish(
     _headless_strategy(context).deploy(deployment_config, environment)
 
     assert (context.deployments_path / "environments" / "prod" / "state.yml").exists()
+    asked_for = [call.kwargs["output_type"] for call in agent.run_sync.call_args_list]
+    assert asked_for.count(CapacityEstimate) == 1
 
 
 def test_a_run_stopped_at_the_wait_keeps_the_answers_it_already_had(
@@ -928,7 +954,7 @@ def test_a_run_stopped_at_the_wait_keeps_the_answers_it_already_had(
     """
     dns.publish_nothing()
     context = headless_ctx(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
         wait_timeout=60,
     )
@@ -938,7 +964,9 @@ def test_a_run_stopped_at_the_wait_keeps_the_answers_it_already_had(
 
     fresh = AnswerStore(context.answers.root)
     fresh.use_environment("prod")
-    assert fresh.get("env.instance_type") == "t4g.medium"
+    assert fresh.get("envvar.DATABASE_URL") == "postgres://supplied/db"
+    # Agreeing to one plan is not agreeing to the next, so the confirmation is never kept.
+    assert fresh.get("env.capacity.confirm") is None
 
     # The wait is where it stopped, so that is the one thing it has not established yet.
     assert fresh.get("dns.api-example-test") is None
@@ -988,7 +1016,7 @@ def test_a_build_time_secret_reaches_the_build_and_nowhere_else(
     """
     context = headless_ctx(
         inline={
-            "env.instance_type": "t4g.medium",
+            "env.capacity.confirm": "yes",
             "build_env.react_web_1.VITE_API_URL": "https://api.example.test",
         },
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
@@ -1022,7 +1050,7 @@ def test_a_frontend_deploy_reports_its_delivery_network_as_a_resource(
     """
     context = headless_ctx(
         inline={
-            "env.instance_type": "t4g.medium",
+            "env.capacity.confirm": "yes",
             "build_env.react_web_1.VITE_API_URL": "https://api.example.test",
             "build_env.react_web_1.VITE_ANALYTICS_TOKEN": "tok",
         },
@@ -1055,7 +1083,7 @@ def test_an_older_state_file_hands_its_build_values_over_rather_than_losing_them
     so nobody is asked for them again, and the state file never carries them forward.
     """
     context = headless_ctx(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
     )
     strategy = _headless_strategy(context)
@@ -1600,7 +1628,7 @@ def test_a_value_given_on_purpose_replaces_the_machines_headless(
 ):
     """The same with nobody at the keyboard: the supplied value wins over the machine's."""
     told = dict(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://first/db"},
     )
     _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
@@ -1685,7 +1713,7 @@ def test_a_deploy_that_does_not_come_up_headless_keeps_the_secrets_it_deployed(
         ],
     )
     told = dict(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
     )
 
@@ -2027,7 +2055,7 @@ def test_a_release_applies_a_value_given_on_purpose_headless(
 ):
     """The same with nobody at the keyboard: the supplied value replaces the machine's."""
     told = dict(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://first/db"},
     )
     _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
@@ -2203,7 +2231,7 @@ def test_env_vars_with_nobody_to_ask_and_nothing_given_changes_nothing(
     the result says how a value would be given.
     """
     told = dict(
-        inline={"env.instance_type": "t4g.medium"},
+        inline={"env.capacity.confirm": "yes"},
         env_file={"envvar.DATABASE_URL": "postgres://first/db"},
     )
     _headless_strategy(headless_ctx(**told)).deploy(deployment_config, environment)
@@ -2478,6 +2506,9 @@ def test_a_configuration_fault_is_diagnosed_and_nothing_is_repaired(
     create, run again once the fix is made.
     """
     deployment_config.services[0].healthcheck = HealthCheck(http_path="/health")
+    # With its resources already set, agreeing to the capacity plan writes nothing either, so
+    # anything written to the configuration would have been written in answer to the failure.
+    deployment_config.services[0].resources = Resources(min_ram_gb=0.5)
     remote_machine.containers[SERVICE_SLUG] = {"Health": "unhealthy"}
     _judge(
         agent,
@@ -2578,3 +2609,465 @@ def test_a_model_that_cannot_be_reached_does_not_hide_a_failure_the_facts_show(
 
     assert list(raised.value.details["failed_services"]) == [SERVICE_SLUG]
     assert raised.value.details["fix_in"] is None
+
+
+# --- capacity planning -------------------------------------------------------------------------
+
+
+def _answer_estimates_with(agent: MagicMock, estimate: CapacityEstimate):
+    """
+    Has the model estimate this, answering everything else as the fixture does.
+
+    :param agent: The fake model from the ``agent`` fixture.
+    :param estimate: The estimate to give.
+    """
+    answer_by_shape = agent.run_sync.side_effect
+
+    def run_sync(prompt, output_type=None, **kwargs):
+        if output_type is not CapacityEstimate:
+            return answer_by_shape(prompt, output_type=output_type, **kwargs)
+        response = MagicMock()
+        response.output = estimate.model_copy(deep=True)
+        response.new_messages.return_value = []
+        return response
+
+    agent.run_sync.side_effect = run_sync
+
+
+def _heavier(ram_gb: float = 3.0, replicas: int = 1) -> CapacityEstimate:
+    """:return: The fixture's estimate, with the API needing more RAM or more replicas."""
+    estimate = CAPACITY_ESTIMATE.model_copy(deep=True)
+    estimate.services[0].ram_gb = ram_gb
+    estimate.services[0].replicas = replicas
+    return estimate
+
+
+#: An ARM machine twice the size of the fixture's, offered by ``_offer_a_larger_machine``.
+ARM_LARGE = MachineType(name="t4g.large", cpu=2, ram_gb=8.0, architecture=CpuArchitectureEnum.ARM64)
+
+
+@pytest.fixture
+def _offer_a_larger_machine(monkeypatch):
+    """Adds ``t4g.large`` to what the test provider offers, priced above ``t4g.medium``."""
+    monkeypatch.setattr(
+        FakeCloudProvider,
+        "get_instance_types",
+        lambda self: MachineTypeList(
+            machines=[SMALL_MACHINE, LARGE_MACHINE, ARM_LARGE, X86_MACHINE]
+        ),
+    )
+    monkeypatch.setitem(MACHINE_PRICES, "t4g.large", 0.0672)
+
+
+def _model_calls(agent: MagicMock) -> List[Any]:
+    """:return: The shape of every answer the model was asked for, in order."""
+    return [call.kwargs["output_type"] for call in agent.run_sync.call_args_list]
+
+
+def test_a_planned_deploy_asks_the_model_twice_and_renders_the_golden_stack(
+    ctx, provisioners, remote_machine, agent, interact, monkeypatch
+):
+    """
+    Phase 2 acceptance criterion 2: creating an environment for the golden API, worker, postgres
+    and redis asks the model for exactly two things - the capacity estimate and its judgment of
+    the stack - and deploys the golden compose file: a plan of one replica each renders exactly
+    what was rendered before plans existed. The golden stack is the x86_64 one, so the region
+    here offers only an x86_64 machine.
+    """
+    from opsmith.tests.test_compose_renderer import GOLDEN_DIR, _main_config
+
+    monkeypatch.setattr(
+        FakeCloudProvider,
+        "get_instance_types",
+        lambda self: MachineTypeList(machines=[X86_MACHINE]),
+    )
+
+    config = _main_config()
+    environment = DeploymentEnvironment(
+        name="dev",
+        cloud_provider={"name": "FAKE", "region": "us-test-1"},
+        strategy="Monolithic",
+        domain_email="ops@acme.test",
+        domains=[DomainInfo(service_name_slug="api", domain_name="api.acme.test")],
+    )
+    config.environments.append(environment)
+    provisioners.terraform_outputs["container_registry"] = {"registry_url": "registry.test/acme"}
+    for slug in ("api", "worker"):
+        dockerfile = ctx.deployments_path / "docker" / slug / "Dockerfile"
+        dockerfile.parent.mkdir(parents=True, exist_ok=True)
+        dockerfile.write_text("FROM python:3.13\n")
+    interact.answers["envvar.STRIPE_API_KEY"] = "sk_test_0001"
+    _answer_estimates_with(
+        agent,
+        CapacityEstimate(
+            services=[
+                ServiceCapacity(
+                    slug=slug, replicas=1, cpu=0.5, ram_gb=0.5, bound_by="cpu", rationale="."
+                )
+                for slug in ("api", "worker")
+            ],
+            infra=[
+                InfraCapacity(instance=name, cpu=0.25, ram_gb=0.25, storage_gb=1, rationale=".")
+                for name in ("postgresql", "redis")
+            ],
+            baseline_resources={
+                slug: Resources(min_ram_gb=0.5, min_cpu=0.25) for slug in ("api", "worker")
+            },
+        ),
+    )
+    strategy = MonolithicDeploymentStrategy(ctx)
+    setattr(strategy, "_get_ssh_public_key", lambda: "ssh-ed25519 AAAAfake test@opsmith")
+
+    strategy.deploy(config, environment)
+
+    assert _model_calls(agent) == [CapacityEstimate, DeployValidation]
+    golden = GOLDEN_DIR / "api_worker_postgres_redis" / "docker-compose.yml"
+    assert remote_machine.last_deploy["compose"] == golden.read_text(encoding="utf-8")
+
+
+def test_the_plan_is_recorded_in_the_state_and_its_estimate_forgotten(
+    strategy, deployment_config, environment, ctx
+):
+    """
+    The plan the environment was created with is in its state, with what it assumed, and the
+    configuration keeps only what a person stated - its workload is not filled in.
+    """
+    strategy.deploy(deployment_config, environment)
+
+    state = MonolithicDeploymentState.load(
+        ctx.deployments_path / "environments" / "prod" / "state.yml"
+    )
+    assert state.capacity_plan is not None
+    assert state.capacity_plan.plan.machines[0].instance_type == "t4g.medium"
+    assert state.capacity_plan.assumed_peak_requests_per_second == 2.0
+    assert state.capacity_plan.workload == WorkloadProfile()
+    assert environment.workload == WorkloadProfile()
+    assert not (ctx.answers.environment_dir / "capacity.yml").exists()
+
+
+def test_a_plan_the_strategy_cannot_meet_in_full_is_not_agreed_to_by_default(
+    strategy, deployment_config, environment, provisioners, interact
+):
+    """
+    Phase 2 acceptance criterion 10: high availability on one machine is reported unsupported,
+    and the confirmation defaults to no - so pressing enter, or --accept-defaults, creates
+    nothing.
+    """
+    environment.workload = WorkloadProfile(availability="high")
+
+    with pytest.raises(InteractionCancelled) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    confirm = [entry for entry in interact.asked if entry["key"] == "env.capacity.confirm"]
+    assert confirm[0]["default"] is False
+    assert confirm[0]["details"]["plan"]["unsupported"]
+    assert "--instance-type" in (raised.value.hint or "")
+    assert provisioners.calls == []
+
+
+def test_a_plan_nothing_meets_stops_before_any_frontend_or_machine_exists(
+    strategy, frontend_config, frontend_environment, provisioners, agent, interact
+):
+    """
+    Phase 2 acceptance criterion 10: nothing on offer has the RAM the plan needs, so the run
+    stops as CAPACITY_UNSATISFIABLE, exit 2 - before the frontend's bucket and CDN, which are
+    otherwise the first thing a deploy creates.
+    """
+    interact.answers["build_env.react_web_1.VITE_ANALYTICS_TOKEN"] = "token"
+    _answer_estimates_with(agent, _heavier(ram_gb=16.0))
+
+    with pytest.raises(CapacityUnsatisfiable) as raised:
+        strategy.deploy(frontend_config, frontend_environment)
+
+    assert EXIT_CODES[raised.value.code] == 2
+    assert raised.value.details["largest"] in {"t4g.medium", "t3.medium"}
+    assert provisioners.calls == []
+
+
+def test_a_service_the_plan_runs_twice_is_rendered_and_checked_with_two_containers(
+    strategy, deployment_config, environment, agent, remote_machine
+):
+    """
+    Replicas are Compose's deploy.replicas, and only when there is more than one; the health
+    check expects that many containers, so a deploy with one of two running fails.
+    """
+    _answer_estimates_with(agent, _heavier(ram_gb=0.5, replicas=2))
+    remote_machine.replicas_running[SERVICE_SLUG] = 1
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    deployed = yaml.safe_load(remote_machine.last_deploy["compose"])
+    assert deployed["services"][SERVICE_SLUG]["deploy"] == {"replicas": 2}
+    assert "deploy" not in deployed["services"]["postgresql"]
+    assert raised.value.details["failed_services"] == {SERVICE_SLUG: "has 1 of 2 containers"}
+
+
+# --- an environment created before capacity planning (compatibility guarantee 7) ----------------
+
+
+def test_an_environment_without_a_plan_is_not_planned_by_its_next_update(
+    strategy, ctx, v1_deployed, remote_machine, provisioners, agent
+):
+    """
+    An environment created before capacity planning keeps running on the machine it has: its
+    first update asks the model for no estimate, records no plan, renders no replicas and
+    changes no machine.
+    """
+    _running_v1(ctx, v1_deployed, remote_machine, invented={})
+
+    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
+
+    assert result.applied is True
+    assert result.changes["capacity_modified"] == []
+    assert CapacityEstimate not in _model_calls(agent)
+    assert _v1_state(ctx).capacity_plan is None
+    assert "deploy:" not in remote_machine.last_deploy["compose"]
+    assert "virtual_machine" not in {call["working_dir"].name for call in provisioners.calls}
+
+
+def test_changing_the_workload_of_such_an_environment_plans_it_and_points_at_resize(
+    strategy,
+    ctx,
+    v1_deployed,
+    remote_machine,
+    provisioners,
+    agent,
+    interact,
+    _offer_a_larger_machine,
+):
+    """
+    Once its workload is changed it is planned, once, for the architecture its machine has - and
+    the plan wanting a larger machine is a notice pointing at env resize, never a machine
+    changed by update.
+    """
+    _running_v1(ctx, v1_deployed, remote_machine, invented={})
+    _answer_estimates_with(agent, _heavier(ram_gb=3.0))
+    environment = v1_deployed.get_environment("prod")
+    environment.workload = WorkloadProfile(scale="medium")
+
+    result = strategy.update(v1_deployed, environment)
+
+    assert result.applied is True
+    assert result.changes["capacity_modified"] == ["workload"]
+    assert _model_calls(agent).count(CapacityEstimate) == 1
+    state = _v1_state(ctx)
+    assert state.capacity_plan is not None
+    assert state.capacity_plan.plan.machines[0].instance_type == "t4g.large"
+    assert state.require_virtual_machine().instance_type == "t4g.medium"
+    assert "opsmith env resize --env prod" in " ".join(interact.next_steps)
+    assert "virtual_machine" not in {call["working_dir"].name for call in provisioners.calls}
+
+
+def test_declining_a_new_plan_leaves_the_environment_as_it_was(
+    strategy, ctx, v1_deployed, remote_machine, agent, interact
+):
+    """An update whose new plan is not agreed to builds nothing and deploys nothing."""
+    _running_v1(ctx, v1_deployed, remote_machine, invented={})
+    environment = v1_deployed.get_environment("prod")
+    environment.workload = WorkloadProfile(scale="medium")
+    interact.answers["env.capacity.confirm"] = False
+
+    result = strategy.update(v1_deployed, environment)
+
+    assert result.applied is False
+    assert remote_machine.deploys == []
+    assert _v1_state(ctx).capacity_plan is None
+
+
+# --- env resize ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def deployed_env(strategy, deployment_config, environment, provisioners, interact):
+    """An environment created on t4g.medium, with the log of what that did cleared."""
+    strategy.deploy(deployment_config, environment)
+    provisioners.calls.clear()
+    interact.asked.clear()
+    return environment
+
+
+def _resize_to(interact: FakeInteraction, instance_type: Optional[str] = None):
+    """Agrees to the resize - which defaults to no - and returns the type to name, if any."""
+    interact.answers["env.capacity.confirm"] = True
+    return instance_type
+
+
+def test_a_resize_changes_the_machine_in_place_and_redeploys_what_it_ran(
+    strategy,
+    deployment_config,
+    deployed_env,
+    provisioners,
+    remote_machine,
+    ctx,
+    interact,
+    _offer_a_larger_machine,
+):
+    """
+    The machine is planned, the plan checked for a replacement, and the saved plan applied - no
+    new machine, no Docker setup. The stack the machine held is deployed again as it was and
+    judged; the state records the new type and keeps the configuration it was deployed with.
+    """
+    deployed_compose = remote_machine.files[MACHINE_COMPOSE]
+    state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
+    snapshot = MonolithicDeploymentState.load(state_path).deployed_services
+
+    result = strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
+    assert result.applied is True
+    assert [
+        action for action in provisioners.actions("terraform") if "copy_template" not in action
+    ] == [
+        "terraform:plan:virtual_machine",
+        "terraform:apply_plan:virtual_machine",
+        "terraform:get_output:virtual_machine",
+    ]
+    assert provisioners.find("plan", "virtual_machine")["variables"]["instance_type"] == (
+        "t4g.large"
+    )
+    assert "ansible:run_playbook:virtual_machine_setup" not in provisioners.actions()
+    assert remote_machine.last_deploy["compose"] == deployed_compose
+    assert remote_machine.last_deploy["pull"] == "never"
+
+    state = MonolithicDeploymentState.load(state_path)
+    machine = state.require_virtual_machine()
+    assert (machine.instance_type, machine.cpu, machine.ram_gb) == ("t4g.large", 2, 8.0)
+    assert state.deployed_services == snapshot
+
+
+def test_a_resize_that_does_not_come_up_has_still_changed_the_machine(
+    strategy, deployment_config, deployed_env, agent, ctx, interact, _offer_a_larger_machine
+):
+    """
+    The machine changed whatever the stack did, so the state says so, and the hint points at a
+    release - running the resize again would change nothing.
+    """
+    _judge(agent, [DeployValidation(is_successful=False, reason="boom", fix_in="application")])
+
+    with pytest.raises(DeployUnhealthy) as raised:
+        strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
+    assert "opsmith release --env prod" in (raised.value.hint or "")
+    state = MonolithicDeploymentState.load(
+        ctx.deployments_path / "environments" / "prod" / "state.yml"
+    )
+    assert state.require_virtual_machine().instance_type == "t4g.large"
+
+
+def test_a_resize_that_moves_the_address_waits_for_the_records_again(
+    deployment_config, deployed_env, provisioners, ctx, interact, _offer_a_larger_machine
+):
+    """
+    An environment created before addresses were reserved gets one on its first resize. Its
+    records were remembered as done for the old address, so they are forgotten and waited on
+    again, at the new one.
+    """
+    ctx.answers.record("dns.api-example-test", True)
+    provisioners.terraform_outputs["virtual_machine"]["public_ip"] = "198.51.100.7"
+    # A command builds its own strategy, so the records the deploy asked for are not this run's.
+    resizing = MonolithicDeploymentStrategy(ctx)
+    setattr(resizing, "_get_ssh_public_key", lambda: "ssh-ed25519 AAAAfake test@opsmith")
+
+    result = resizing.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
+    waits = [entry for entry in interact.asked if entry["primitive"] == "wait_for"]
+    assert [wait["key"] for wait in waits] == ["dns.api-example-test"]
+    assert waits[0]["details"]["records"][0]["value"] == "198.51.100.7"
+    assert [record.value for record in result.dns_records] == ["198.51.100.7"]
+    assert ctx.answers.get("dns.api-example-test") is None
+
+
+def test_resizing_to_the_type_the_machine_has_changes_nothing(
+    strategy, deployment_config, deployed_env, provisioners, interact
+):
+    """With no flag the stored plan's type is the target, which here is the machine's own."""
+    result = strategy.resize(deployment_config, deployed_env, _resize_to(interact))
+
+    assert result.applied is False
+    assert provisioners.calls == []
+
+
+@pytest.mark.parametrize(
+    "instance_type", ["t3.medium", "m9.colossal"], ids=["other-architecture", "not-offered"]
+)
+def test_a_type_the_machine_cannot_become_is_refused_before_anything_changes(
+    strategy, deployment_config, deployed_env, provisioners, interact, instance_type
+):
+    """
+    Neither cloud changes a machine's architecture in place - its disk holds an operating system
+    built for one - and a type the region does not offer is no type at all.
+    """
+    with pytest.raises(InvalidArgument):
+        strategy.resize(deployment_config, deployed_env, _resize_to(interact, instance_type))
+
+    assert provisioners.calls == []
+
+
+def test_a_resize_with_nowhere_to_go_says_how_to_name_one(
+    strategy, deployment_config, environment, ctx, interact
+):
+    """An environment created before plans has no planned type; one has to be named."""
+    _write_state_file(ctx)
+
+    with pytest.raises(InvalidArgument) as raised:
+        strategy.resize(deployment_config, environment, _resize_to(interact))
+
+    assert "--instance-type" in (raised.value.hint or "")
+
+
+def test_a_resize_nobody_agrees_to_changes_nothing(
+    strategy, deployment_config, deployed_env, provisioners, interact, _offer_a_larger_machine
+):
+    """It restarts the machine, so it defaults to no, and --accept-defaults never resizes."""
+    result = strategy.resize(deployment_config, deployed_env, "t4g.large")
+
+    confirm = [entry for entry in interact.asked if entry["key"] == "env.capacity.confirm"]
+    assert confirm[0]["default"] is False
+    assert result.applied is False
+    assert provisioners.calls == []
+
+
+def test_a_resize_without_the_machines_terraform_state_is_refused(
+    strategy, deployment_config, environment, ctx, provisioners, interact, _offer_a_larger_machine
+):
+    """
+    Planning against no state would plan a second machine, so a checkout without the state the
+    environment was created from stops before Terraform is run at all.
+    """
+    _write_state_file(ctx)
+
+    with pytest.raises(UnknownEnvironment):
+        strategy.resize(deployment_config, environment, _resize_to(interact, "t4g.large"))
+
+    assert provisioners.calls == []
+
+
+def test_a_resize_terraform_would_make_by_replacing_the_machine_is_refused(
+    strategy,
+    deployment_config,
+    deployed_env,
+    provisioners,
+    ctx,
+    interact,
+    _offer_a_larger_machine,
+):
+    """
+    Replacing the machine would lose its disk, and every volume on it, so a plan that deletes
+    anything is refused and nothing is applied. What it would only create is no reason to.
+    """
+    provisioners.terraform_plans["virtual_machine"] = PlannedChangeList(
+        changes=[
+            PlannedChange(address="aws_eip.app_server", actions=["create"]),
+            PlannedChange(address="aws_instance.app_server", actions=["delete", "create"]),
+        ]
+    )
+
+    with pytest.raises(InvalidArgument) as raised:
+        strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
+    assert raised.value.details["replaced"] == ["aws_instance.app_server"]
+    assert "terraform:apply_plan:virtual_machine" not in provisioners.actions()
+    state = MonolithicDeploymentState.load(
+        ctx.deployments_path / "environments" / "prod" / "state.yml"
+    )
+    assert state.require_virtual_machine().instance_type == "t4g.medium"

@@ -15,12 +15,14 @@ from opsmith.cloud_providers.base import (
     BaseCloudProvider,
     CpuArchitectureEnum,
     MachineType,
+    MachineTypeList,
 )
 from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import (
     AnsibleFailed,
     InvalidArgument,
     InvalidConfig,
+    OpsmithError,
     TerraformFailed,
 )
 from opsmith.core.events import (
@@ -35,6 +37,7 @@ from opsmith.core.questions import Question
 from opsmith.core.results import (
     DestroyResult,
     EnvCreateResult,
+    EnvResizeResult,
     EnvStatusResult,
     EnvVarsResult,
     ReleaseResult,
@@ -43,6 +46,8 @@ from opsmith.core.results import (
 )
 from opsmith.types import (
     BUILDABLE_SERVICE_TYPES,
+    CapacityEstimate,
+    CapacityPlan,
     DeploymentConfig,
     DeploymentEnvironment,
     ServiceTypeEnum,
@@ -503,30 +508,89 @@ class BaseDeploymentStrategy(abc.ABC):
             details={"searched": [str(directory) for directory in ssh_dirs]},
         )
 
-    def _create_virtual_machine(
+    def _virtual_machine_path(self, environment: DeploymentEnvironment) -> Path:
+        """
+        :param environment: The environment.
+        :return: The working directory its machine's Terraform state is kept in.
+        """
+        return self.deployments_path / "environments" / environment.name / "virtual_machine"
+
+    def _virtual_machine_variables(
         self,
         deployment_config: DeploymentConfig,
         environment: DeploymentEnvironment,
         machine_type: MachineType,
-        cloud_provider: BaseCloudProvider,
-    ) -> VirtualMachineState:
-        """Creates a new virtual machine for the deployment."""
-        provider_name = cloud_provider.name()
-        infra_path = self.deployments_path / "environments" / environment.name / "virtual_machine"
-        tf = self.provisioners.terraform(infra_path, step=STEP_VM)
+    ) -> Dict[str, str]:
+        """
+        The Terraform variables a machine of this type is created, changed or destroyed with.
 
-        variables = {
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment the machine belongs to.
+        :param machine_type: The machine's type.
+        :return: The variables.
+        """
+        return {
             "app_name": deployment_config.app_name_slug,
             "environment": environment.name,
             "instance_type": machine_type.name,
             "instance_arch": machine_type.architecture.value,
             "ssh_pub_key": self._get_ssh_public_key(),
         }
-        env_vars = cloud_provider.provider_detail_dump
 
-        tf.copy_template("virtual_machine", provider_name)
+    def _machine_catalog(self, cloud_provider: BaseCloudProvider) -> MachineTypeList:
+        """
+        The machine types the provider offers, with their prices where the provider can say.
 
-        tf.init_and_apply(variables, env_vars=env_vars)
+        A price that cannot be read is a warning rather than a failure: the plan then chooses by
+        size, which is what it did before prices were known at all.
+
+        :param cloud_provider: The environment's provider.
+        :return: The machine types, in the provider's order of preference.
+        """
+        with self.events.waiting(STEP_VM, "Fetching available instance types"):
+            machine_types = cloud_provider.get_instance_types()
+
+        try:
+            with self.events.waiting(STEP_VM, "Fetching instance type prices"):
+                prices = cloud_provider.get_instance_prices(machine_types)
+        except OpsmithError as error:
+            # Only the price lookup is caught: a plan can be made without prices, but not
+            # without the machines themselves.
+            self.events.warning(
+                STEP_VM,
+                f"Could not read instance prices: {error.message} {error.hint or ''}".strip(),
+                code=error.code,
+            )
+            prices = {}
+
+        return MachineTypeList(
+            machines=[
+                machine.model_copy(update={"hourly_price": prices.get(machine.name)})
+                for machine in machine_types.machines
+            ]
+        )
+
+    def _apply_virtual_machine(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        machine_type: MachineType,
+        cloud_provider: BaseCloudProvider,
+    ) -> VirtualMachineState:
+        """
+        Creates the environment's machine with Terraform, and waits for it to come up.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment the machine belongs to.
+        :param machine_type: The type to create it as.
+        :param cloud_provider: The environment's provider.
+        :return: The machine, as Terraform reported it.
+        """
+        tf = self.provisioners.terraform(self._virtual_machine_path(environment), step=STEP_VM)
+        tf.copy_template("virtual_machine", cloud_provider.name())
+
+        variables = self._virtual_machine_variables(deployment_config, environment, machine_type)
+        tf.init_and_apply(variables, env_vars=cloud_provider.provider_detail_dump)
 
         outputs = tf.get_output()
         self.events.log(STEP_VM, "Monolithic infrastructure provisioned successfully.")
@@ -542,13 +606,30 @@ class BaseDeploymentStrategy(abc.ABC):
         with self.events.waiting(STEP_VM, "Waiting 15 seconds for instance to become ready..."):
             time.sleep(15)
 
+        return virtual_machine_state
+
+    def _set_up_docker(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        virtual_machine_state: VirtualMachineState,
+        cloud_provider: BaseCloudProvider,
+    ):
+        """
+        Installs Docker on a newly created machine.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment the machine belongs to.
+        :param virtual_machine_state: The machine.
+        :param cloud_provider: The environment's provider.
+        """
         self.events.step(STEP_VM, "Setting up Docker on the newly created VM")
 
         setup_docker_path = (
             self.deployments_path / "environments" / environment.name / "virtual_machine_setup"
         )
         ansible_runner = self.provisioners.ansible(setup_docker_path, step=STEP_VM)
-        ansible_runner.copy_template("virtual_machine_setup", provider_name)
+        ansible_runner.copy_template("virtual_machine_setup", cloud_provider.name())
 
         extra_vars = {
             "environment_name": environment.name,
@@ -563,6 +644,26 @@ class BaseDeploymentStrategy(abc.ABC):
         )
         self.events.log(STEP_VM, "Docker setup complete.")
 
+    def _create_virtual_machine(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        machine_type: MachineType,
+        cloud_provider: BaseCloudProvider,
+    ) -> VirtualMachineState:
+        """
+        Creates a new virtual machine for the deployment, with Docker installed on it.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment the machine belongs to.
+        :param machine_type: The type to create it as.
+        :param cloud_provider: The environment's provider.
+        :return: The machine.
+        """
+        virtual_machine_state = self._apply_virtual_machine(
+            deployment_config, environment, machine_type, cloud_provider
+        )
+        self._set_up_docker(deployment_config, environment, virtual_machine_state, cloud_provider)
         return virtual_machine_state
 
     def _fetch_remote_deployment_files(
@@ -775,5 +876,65 @@ class BaseDeploymentStrategy(abc.ABC):
                 f"Give the value to 'opsmith release --env {environment.name} --env-var"
                 " KEY=VALUE' instead, which deploys the current code along with it."
             ),
+            details={"strategy": self.name(), "environment": environment.name},
+        )
+
+    def plan_capacity(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        estimate: CapacityEstimate,
+        machine_types: MachineTypeList,
+    ) -> CapacityPlan:
+        """
+        Plans the machines that meet a capacity estimate.
+
+        How many machines, and of what kind, is the strategy's decision: one virtual machine for
+        a monolithic environment, node pools for a cluster, none at all for a managed container
+        service. The estimate is the same for every strategy - what each service and instance
+        needs, never a machine - and this turns it into the strategy's own plan. It is called by
+        :func:`opsmith.core.capacity.plan_and_confirm`, which a strategy runs from its own
+        ``deploy`` and ``update``; it is pure, and asks nothing.
+
+        It is not part of the contract every strategy has to meet, so it is concrete here and
+        refuses: a strategy that does not plan capacity never calls it.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment, for its workload.
+        :param estimate: What the workload needs.
+        :param machine_types: The machines the provider offers, in its order of preference.
+        :return: The plan, with what it cannot meet in ``unsupported``.
+        :raises CapacityUnsatisfiable: Nothing on offer meets the estimate.
+        :raises InvalidArgument: This strategy does not plan capacity.
+        """
+        raise InvalidArgument(
+            f"The {self.name()} strategy does not plan capacity.",
+            hint="Choose a strategy that plans capacity, such as 'Monolithic'.",
+            details={"strategy": self.name(), "environment": environment.name},
+        )
+
+    def resize(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        instance_type: Optional[str],
+    ) -> EnvResizeResult:
+        """
+        Changes the machines a deployed environment runs on, to the planned ones or to a type
+        named on purpose.
+
+        A changed plan is never applied by ``update`` on its own: moving to a different machine
+        restarts it, so it is done only when asked for, through this. It is not part of the
+        contract every strategy has to meet, so it is concrete here and refuses.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment to resize.
+        :param instance_type: The type to move to, or None for the one the stored plan chose.
+        :return: What was changed, or why nothing was.
+        :raises InvalidArgument: This strategy cannot resize.
+        """
+        raise InvalidArgument(
+            f"The {self.name()} strategy cannot resize an environment.",
+            hint="Create a new environment of the size you need instead.",
             details={"strategy": self.name(), "environment": environment.name},
         )

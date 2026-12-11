@@ -51,12 +51,29 @@ def update(
     env_var: Optional[List[str]] = typer.Option(
         None, "--env-var", help="A runtime value, as KEY=VALUE. Repeatable.", metavar="KEY=VALUE"
     ),
+    workload_scale: Optional[str] = typer.Option(
+        None,
+        "--workload-scale",
+        help=(
+            "Change how many people use it on a busy day: small, medium, large or xlarge. The"
+            " capacity is planned again."
+        ),
+    ),
+    availability: Optional[str] = typer.Option(
+        None,
+        "--availability",
+        help="Change how available it must be: single or high. The capacity is planned again.",
+    ),
 ) -> UpdateResult:
     """Reconcile a deployed environment with the configuration as it now stands."""
     state: CliState = ctx.obj
     flags.supply(
         state,
-        scalars={"--domain-email": domain_email},
+        scalars={
+            "--domain-email": domain_email,
+            "--workload-scale": workload_scale,
+            "--availability": availability,
+        },
         domains=domain,
         env_vars=env_var,
     )

@@ -522,6 +522,8 @@ def test_creating_binds_the_answer_store_as_soon_as_the_name_is_known(
                 "env.domain_email": "ops@example.test",
                 f"env.domain.{API_SLUG}": "api.example.test",
                 f"env.domain.{WEB_SLUG}": "www.example.test",
+                "env.workload.scale": "medium",
+                "env.workload.availability": "single",
             }
         ),
         ctx.answers,

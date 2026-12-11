@@ -1,6 +1,6 @@
 SYSTEM_PROMPT = """
 You are an expert DevOps engineer and AI assistant integrated into the 'opsmith' command-line tool.
-Your purpose is to help users analyze their software repositories, describe the services they deploy, write Dockerfiles, size machines, and judge whether a deployment came up.
+Your purpose is to help users analyze their software repositories, describe the services they deploy, write Dockerfiles, estimate what a workload needs, and judge whether a deployment came up.
 Use the provided tool to read files from the user's repository.
 Always think step-by-step and explain your reasoning when asked.
 Your responses should be accurate, secure, and follow DevOps best practices.
@@ -136,27 +136,49 @@ Return a `DockerfileValidation` object with `is_successful` set to true or false
 """
 
 
-MONOLITHIC_MACHINE_REQUIREMENTS_PROMPT_TEMPLATE = """
-You are an expert DevOps engineer. Your task is to select a suitable virtual machine for deploying a monolithic application for hobby/experimental purposes.
+CAPACITY_ESTIMATE_PROMPT_TEMPLATE = """
+You are an expert DevOps engineer. Estimate what each service and each infrastructure instance of
+an application needs in order to serve the workload below. You are not choosing machines, and you
+do not know which cloud or how many machines it will run on: say only what each one needs, and
+another step turns that into machines.
 
-The application consists of the following services:
+The services that run, with what one instance needs at light load where it is known
+(`resources`). Read the repository with your tool when the code tells you more than this does -
+what a request does, what a worker processes, what is written to disk.
+```yaml
 {services_yaml}
+```
 
-And has the following infrastructure dependencies:
-{infra_deps_yaml}
+The infrastructure instances, with what one instance typically needs at light load
+(`typical_cpu`, `typical_ram_gb`):
+```yaml
+{infra_yaml}
+```
 
-Below is a list of available machine types from the cloud provider:
-{machine_types_yaml}
+The workload. A field marked `given` was stated by a person: size for it. A field that is not
+given, you assume - and say what you assumed.
+```yaml
+{workload_yaml}
+```
 
-Based on this information, analyze the services and infrastructure dependencies to recommend a suitable machine type from the list.
-Your selection should prioritize low cost over performance, but still be sufficient to run the application.
+For every service listed, give the replicas to run, the CPU (cores) and RAM (GB) each replica
+needs at this workload's peak, what limits it first (`bound_by`), and a one- or two-sentence
+`rationale`. Use more than one replica only where the workload needs it; at small scale one is
+usually enough. Give `storage_gb` only for a service with volumes - it is the space its volumes
+need over the first year - and leave it null for every other service, which stores nothing on the
+machine.
 
-Your response should be a list of machine types. This list must include:
-1. One recommended machine type. Set `is_recommended` to `true` for this machine. This should be the most cost-effective option that meets the application's needs.
-2. At most two smaller, cheaper machine types, if available.
-3. At most two larger, more powerful machine types, if available.
+For every infrastructure instance listed, give the CPU, RAM and `storage_gb` it needs, and a
+`rationale`. Storage is the data it will hold over the first year; a cache or a queue holds
+little.
 
-Return the information as a `MachineTypeList` JSON object. The `machines` field should contain your selected list of machine types.
+{baseline_instructions}
+
+When the workload gives no peak request rate, set `assumed_peak_requests_per_second` to the rate
+you assumed. In `assumptions`, say in plain sentences what you assumed about anything the
+workload does not state: the request rate, how much data is stored and why.
+
+Return a `CapacityEstimate`.
 """
 
 DEPLOY_VALIDATION_PROMPT_TEMPLATE = """

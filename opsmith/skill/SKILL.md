@@ -60,7 +60,8 @@ opsmith --output json env plan --name dev --provider AWS --strategy Monolithic
 
 # 3. Create it. Add the answers the plan said were missing.
 opsmith --output json env create --name dev --provider AWS --region us-east-1 \
-  --strategy Monolithic --domain api=api.example.com --domain-email you@example.com
+  --strategy Monolithic --domain api=api.example.com --domain-email you@example.com \
+  --workload-scale small --availability single
 
 # 4. Build the last commit and deploy it.
 opsmith --output json release --env dev
@@ -77,13 +78,32 @@ commit it first; if you may not commit, tell the user their change will not go o
 Each service's Dockerfile and a `STATIC_SITE` build are the exceptions: both are read from the
 working tree as it stands.
 
+**Creating an environment plans its capacity.** `env create` asks how many people use it on a
+busy day - `--workload-scale` `small` (up to 100), `medium` (about 1,000), `large` (about 10,000)
+or `xlarge` (100,000 or more) - and how available it must be: `--availability single` (brief
+downtime is fine) or `high` (it must keep serving if a machine fails). Ask the user; do not guess.
+The model estimates what each service needs, the strategy picks the cheapest machine that fits,
+and the run stops at `env.capacity.confirm` (exit 3) with the plan in `error.details.plan`: the
+machine and its price, the replicas, the storage it assumed, and what it assumed about load.
+Show the user, then answer `--answer env.capacity.confirm=true`, or pass `--instance-type` with
+one of `error.details.plan.alternatives` instead. A plan with `unsupported` entries - `high` on
+`Monolithic`, which runs one machine - defaults to no; otherwise `--accept-defaults`, or an
+answers file `env plan --write-answers` wrote, agrees to it.
+
 Then, as the work continues:
 
 - `opsmith --output json update --env dev` — reconcile a deployed environment with a changed
   configuration, after editing `deployments.yml`. It is the only command that deploys a
   configuration change: `release` renders nothing, deploying new images into the stack the last
   `update` rendered, and says so in `result.notices` when the configuration has changed since.
-  Both ask only for env values that are new or empty; one that is set is kept.
+  Both ask only for env values that are new or empty; one that is set is kept. When the services,
+  the infrastructure or the workload changed (`--workload-scale`, `--availability`), `update`
+  plans the capacity again and stops at `env.capacity.confirm`; it renders the new replicas, but
+  never changes the machine.
+- `opsmith --output json env resize --env dev` — move the environment to the machine its plan now
+  chooses, when `update` said so in `result.next_steps`. The machine is stopped and started, so it
+  stops at `env.capacity.confirm`, which defaults to no even under `--accept-defaults`: ask the
+  user first. `--instance-type` names another type, of the machine's architecture.
 - `opsmith --output json env vars --env dev --env-var STRIPE_KEY=sk_live_new` — change an env
   value that is already set, without building or releasing anything. Only an env var a service
   declares with no `value` can be changed; `result.services_recreated` names what was restarted
@@ -267,7 +287,14 @@ environments: []
 - `is_secret: true` marks a value that is asked for as a secret: it is never written into the
   repository, but kept outside the tree and in the deployed environment. A value that reads an infrastructure
   password or calls `secret()` is treated as a secret without it.
-- `environments` is written by `env create`. Do not hand-write it.
+- `resources` is what one container of a service needs at light load: `min_ram_gb`,
+  `recommended_ram_gb`, `min_cpu` and, for a service with `volumes`, `storage_gb`. Leave it out
+  and the first capacity plan writes the model's estimate in; set it when you know better, and it
+  is never overwritten. A change to it is planned for on the next `update`.
+- `environments` is written by `env create`. Do not hand-write it, with one exception: an
+  environment's `workload` - `scale`, `availability`, and `peak_requests_per_second`, which only
+  someone who knows it should set, such as for an API other machines call. Change it, or pass
+  `--workload-scale` and `--availability` to `update`, and the next `update` plans again.
 
 Validate, then write the Dockerfiles, then validate those:
 
@@ -316,7 +343,7 @@ Dockerfile in that case; there is nothing wrong with it.
 |---|---|---|
 | 0 | success | — |
 | 1 | unexpected failure | Report it. Re-run with `--verbose` for a traceback. |
-| 2 | usage or configuration error | Read `error.hint`; it names the command or flag to fix. |
+| 2 | usage or configuration error; `CAPACITY_UNSATISFIABLE` when no machine on offer meets the capacity plan | Read `error.hint`; it names the command or flag to fix. For `CAPACITY_UNSATISFIABLE`, `error.details` has the vCPUs and RAM needed and the largest type offered: ask the user whether to plan for a smaller `--workload-scale`, lower the services' `resources`, or name an `--instance-type`. |
 | 3 | an answer is missing | Add `--answer <key>=<value>` from `error.details` and run again. |
 | 4 | an external tool failed: docker, terraform or ansible; or a deployment did not come up (`DEPLOY_UNHEALTHY`) | Read the tails in `error.details`. For a Dockerfile, fix it and validate again. For `DEPLOY_UNHEALTHY`, see below. |
 | 5 | cloud credentials or permissions | The user has to fix their credentials. Say which account and region. |

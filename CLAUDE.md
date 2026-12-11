@@ -184,12 +184,28 @@ one key; a headless run stopping there is told to use `opsmith env create`.
 shares — container registry, image build and push, VM creation, fetching remote files, bucket
 cleanup — and `MonolithicDeploymentStrategy` composes them into `deploy`/`release`/`update`/`run`/
 `destroy`. A monolithic deploy is: generate the secrets and ask for the env values the stack
-needs → select a VM type (LLM) → container registry (Terraform) → build and push each image for
-that type's architecture (Ansible) → create the VM (Terraform) → install Docker (Ansible) →
+needs → plan the capacity (below) → container registry (Terraform) → build and push each image
+for the planned type's architecture (Ansible) → create the VM (Terraform) → install Docker (Ansible) →
 confirm DNS → render the compose stack from the config (`monolithic/compose.py`) and deploy it
 (Ansible) → run the init jobs (Ansible) → wait for the healthchecks (Ansible) → judge what Docker
 reports and the logs (code, then the LLM), with the state written to
 `.opsmith/environments/<env>/state.yml`.
+
+Capacity is planned in two halves. The model estimates what the workload needs - replicas, CPU,
+RAM and, for what holds data, storage - from the services, the infra and the environment's
+`workload` (`scale` in busy-day people, and `availability`), and never sees a machine type:
+`estimate_capacity` in `opsmith/core/capacity.py`. The strategy turns that into machines through
+`plan_capacity`; monolithic's is pure arithmetic in `monolithic/capacity.py` and takes the cheapest
+type that fits, by the prices `get_instance_prices` reads, or the smallest when there are none.
+`plan_and_confirm` shows the plan, stops at `env.capacity.confirm`, writes the estimate's baseline
+`resources` into services that had none, and the plan is kept in `state.yml` as `capacity_plan`
+with the digest of its inputs. It runs before anything is created, so `CAPACITY_UNSATISFIABLE`
+(exit 2) stops a run with nothing to clean up. The estimate is memoised in `capacity.yml` beside
+the answers until the state is saved, so a resumed run asks the model once. `update` plans again
+only when that digest changes, renders the new replicas as `deploy.replicas`, and never changes
+the machine: `env resize` does, in place, refusing a type of the other architecture and any
+Terraform plan that would replace the machine. Opsmith never fills in a workload field; what the
+model assumed is shown and stored instead.
 
 Every value the stack reads comes from `required_answers(config)`: an infra password or a
 `secret()` value is generated once and recorded in `secrets.yml` before anything is deployed,
@@ -234,7 +250,8 @@ decided once rather than in each provider's playbook.
 A strategy implements six methods, all of which return a result: `deploy`, `release`, `update`,
 `run`, `destroy` and `status`. A seventh, `set_env_vars` behind `opsmith env vars`, is concrete on
 the base and refuses with `INVALID_ARGUMENT`, so a strategy written before it keeps working; the
-operation refuses keys it may not change and hands the strategy the values to set. `status` reads the environment's own `state.yml` and must not
+operation refuses keys it may not change and hands the strategy the values to set.
+`plan_capacity` and `resize`, behind `opsmith env resize`, are concrete and refusing the same way. `status` reads the environment's own `state.yml` and must not
 contact a cloud - `opsmith env status` declares no external tools and is expected to answer with an
 empty `PATH`. Monolithic builds its resources through the three module helpers `_machine_resource`,
 `_registry_resource` and `_cdn_resource`, so `deploy`, `status` and `destroy` describe the same
@@ -261,17 +278,20 @@ import time, before there is a renderer, so they report into a `BufferingSink` t
 registry for a name it does not hold is `InvalidArgument` and exit 2, with the known names in the
 details, because the name usually came off a flag.
 
-A cloud provider implements `detect_account`, `build_detail` and `get_instance_types`; a strategy
-implements the six action methods. `questions()` is concrete on both bases and returns `[]`, so
-declaring is opt-in. Two keys are declared in one place and asked in another - the environment
-shell in `core/operations.py` and the three in `monolithic/strategy.py` - and
+A cloud provider implements `detect_account`, `build_detail` and `get_instance_types`, which comes
+in the provider's order of preference; `get_instance_prices` is concrete and returns `{}`, so
+pricing is opt-in. A strategy implements the six action methods. `questions()` is concrete on both
+bases and returns `[]`, so declaring is opt-in. Some keys are declared in one place and asked in
+another - the environment shell in `core/operations.py`, `env.capacity.confirm` in
+`core/capacity.py`, and `envvar.*` and `build_env.*` in `monolithic/strategy.py` - and
 `DECLARED_AND_ASKED_BY_HAND` in `opsmith/tests/test_interaction_keys.py` is what stops the two
 spellings drifting. Everywhere else the declaration is handed to `ask_all` and *is* the call site.
 
 ### Where the LLM is used
 
 `opsmith/agent.py` builds a `pydantic-ai` agent with one tool, reading repo-mapped files. It is
-called for service detection, Dockerfile generation and repair, VM sizing, judging a deploy over
+called for service detection, Dockerfile generation and repair, estimating capacity (never
+choosing the machine), judging a deploy over
 the facts code gathered and saying where its fix belongs, and - in `dockerfile validate` - judging whether a failed build or run is the
 Dockerfile's fault or something the Dockerfile cannot fix. Prompts live in `opsmith/prompts.py`;
 the detection prompt's field list is generated from `ServiceList`'s schema, so it cannot fall
@@ -314,8 +334,8 @@ subcommands and typed results) and `0g` (provider questions and `env plan`) have
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
 rendering) is under way and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
 upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer), `2d`
-(deterministic deploys), `2e` (release and env values) and `2f` (validation and init jobs) have
-landed, and `2g` is next. `env create` and `update` deploy the renderer's output and `release`
+(deterministic deploys), `2e` (release and env values), `2f` (validation and init jobs) and `2g`
+(capacity planning) have landed, and `2h` is next. `env create` and `update` deploy the renderer's output and `release`
 deploys it again unrendered; every deploy runs its init jobs, waits for its healthchecks and is
 judged by a floor of facts and then the model. 2c's `compose render|diff|validate` commands were dropped, because a command every
 strategy shares should not be named for one strategy's artifact.
@@ -354,6 +374,13 @@ When writing code:
 - Report progress where it makes debugging easy — through the event sink, never a print.
 - Add a docstring to functions that describes their use.
 - Add `try`/`except` blocks sparingly, only where it is essential.
+- Put behaviour on the model it belongs to. A function whose subject is one model is a method
+  or property of it (`MachineType.fits`, `DeploymentConfig.services_that_run`); a conversion
+  between two models lives on one of them (`MachinePlan.from_machine_type`, `.machine_type()`);
+  and a collection callers query is a list model with methods (`MachineTypeList.named`,
+  `PlannedChangeList.deletions`), never a bare list already filtered for one caller. Choose the
+  model the imports allow - `types.py` imports `cloud_providers/base.py`, never the reverse - and
+  keep a strategy's policy, such as monolithic's headroom or replica clamping, in the strategy.
 
 When writing tests:
 

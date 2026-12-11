@@ -17,6 +17,10 @@ import yaml
 from opsmith.core.errors import EXIT_CODES, AnsibleFailed, TerraformFailed
 from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR, ProvisionerFactory
 from opsmith.infra_provisioners.ansible_provisioner import AnsibleProvisioner
+from opsmith.infra_provisioners.terraform_provisioner import (
+    PlannedChange,
+    PlannedChangeList,
+)
 from opsmith.tests.conftest import hint_of
 
 
@@ -350,3 +354,45 @@ def test_a_one_off_container_is_kept_away_from_the_proxy(provider: str):
     task = _run_task(provider)
 
     assert "--label traefik.enable=false" in task["ansible.builtin.shell"]
+
+
+def _planned(*changes: dict) -> MagicMock:
+    """:return: What ``terraform show -json`` prints for a plan making these changes."""
+    return MagicMock(stdout=json.dumps({"resource_changes": list(changes)}))
+
+
+def test_a_plan_reports_every_change_it_would_make_and_nothing_it_would_leave(
+    factory, tmp_path: Path
+):
+    """
+    Every resource the plan would change comes back with Terraform's actions for it, and one it
+    would leave alone does not, so the caller decides what matters. The plan is saved, and
+    applying applies exactly it.
+    """
+    provisioner = factory.terraform(tmp_path / "run")
+    unchanged = {"address": "aws_vpc.main", "change": {"actions": ["no-op"]}}
+    in_place = {"address": "aws_instance.app_server", "change": {"actions": ["update"]}}
+    replaced = {"address": "aws_instance.app_server", "change": {"actions": ["delete", "create"]}}
+    added = {"address": "aws_eip.app_server", "change": {"actions": ["create"]}}
+
+    with patch.object(provisioner, "_run_command") as run_command:
+        with patch("subprocess.run", return_value=_planned(unchanged, in_place, added)):
+            changes = provisioner.plan({"instance_type": "t4g.large"})
+        assert changes == PlannedChangeList(
+            changes=[
+                PlannedChange(address="aws_instance.app_server", actions=["update"]),
+                PlannedChange(address="aws_eip.app_server", actions=["create"]),
+            ]
+        )
+        assert changes.deletions() == []
+
+        with patch("subprocess.run", return_value=_planned(replaced, added)):
+            changes = provisioner.plan({"instance_type": "t4g.large"})
+        assert [change.address for change in changes.deletions()] == ["aws_instance.app_server"]
+
+        plan_command = run_command.call_args_list[1].args[0]
+        assert plan_command[:2] == ["terraform", "plan"]
+        assert "-out=opsmith.tfplan" in plan_command
+
+        provisioner.apply_plan()
+        assert run_command.call_args.args[0][-1] == "opsmith.tfplan"
