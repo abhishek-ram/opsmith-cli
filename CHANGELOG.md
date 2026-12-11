@@ -5,7 +5,7 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.1] - 2026-12-11
 
 Part [2i](docs/specs/2026-09-04-phase-2-service-model-v2/2i-removing-the-upgrade-path.md),
 the last of phase 2: the upgrade path from version 1 goes, now that every environment deployed
