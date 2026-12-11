@@ -1,0 +1,7 @@
+# GitHub Pages builds this repository with Jekyll, which runs every markdown file through Liquid
+# templating. The Agent Skill is written for coding agents and the docs for contributors, not for
+# the site, and both quote Opsmith's own template syntax, which Liquid reads as its own and fails
+# to build on.
+exclude:
+  - opsmith/skill/
+  - docs/

@@ -1,4 +1,5 @@
 # Changelog
+<!-- GitHub Pages renders this file with Jekyll, whose Liquid templating would swallow the template examples below. The raw block keeps them as written; GitHub and PyPI hide these comments. {% raw %} -->
 
 All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
@@ -439,3 +440,5 @@ complete: parts 0a to 0g.
   bundled models need. `boto3` and `pydantic-settings`, previously used but undeclared, are now
   declared. A third-party model plugin for a provider outside OpenAI, Anthropic and Google must
   now declare the pydantic-ai extra it needs.
+
+<!-- {% endraw %} -->

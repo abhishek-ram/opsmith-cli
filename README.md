@@ -1,4 +1,5 @@
 # Opsmith: An AI devops engineer in your terminal
+<!-- GitHub Pages renders this file with Jekyll, whose Liquid templating would swallow the template examples below. The raw block keeps them as written; GitHub and PyPI hide these comments. {% raw %} -->
 
 Opsmith is a command-line tool that acts as an AI-powered DevOps assistant. It's designed to streamline the process of deploying your applications to the cloud, from analyzing your codebase to provisioning infrastructure and deploying your services.
 
@@ -581,3 +582,5 @@ We welcome contributions to Opsmith! If you're interested in helping improve the
 -   **Submitting Pull Requests**: If you'd like to contribute code, please fork the repository and submit a pull request. For major changes, it's best to discuss your idea in an issue first.
 
 When contributing, please follow our [engineering conventions](./CLAUDE.md) and ensure your code is formatted with `black`.
+
+<!-- {% endraw %} -->
