@@ -5,11 +5,11 @@ service is a compose service named after its slug, and all of them read one ``.e
 ``infra.<instance>.host`` is the instance name, ``services.<slug>.host`` is the slug, and an
 instance's credentials are whatever that ``.env`` holds for it.
 
-The ``.env`` names matter more than anything else here. An environment deployed before schema
-version 2 holds its database's password under the key the version 1 snippet used, such as
-``POSTGRES_PASSWORD``, and that database was initialised with it. So the default instance of a
-provider - the one named after the provider, which is every instance an upgraded configuration
-has - keeps those keys exactly, and only an additional instance gets keys of its own.
+The ``.env`` names matter more than anything else here. A deployed environment holds its
+database's password under the key the provider's image reads, such as ``POSTGRES_PASSWORD``, and
+that database was initialised with it. So the default instance of a provider - the one named after
+the provider - keeps those keys exactly, and only an additional instance gets keys of its own.
+Renaming them would cut a deployed application off from its own data.
 
 This is its own module, rather than part of ``strategy.py``, so the compose renderer can import
 it without importing the strategy, which imports the renderer.
@@ -40,7 +40,6 @@ def is_default_instance(dependency: InfrastructureDependency) -> bool:
     """
     :param dependency: An infrastructure instance.
     :return: Whether it is its provider's default instance, the one named after the provider.
-        Every instance of an upgraded version 1 configuration is.
     """
     return dependency.instance == dependency.provider.value
 
@@ -55,16 +54,16 @@ def env_key_prefix(instance: str) -> str:
 
 def infra_env_key_names(dependency: InfrastructureDependency) -> Dict[str, str]:
     """
-    Pairs each of a provider's version 1 env keys with the ``.env`` key this instance stores it
-    under.
+    Pairs each credential key the provider's image reads with the ``.env`` key this instance
+    stores it under.
 
-    The container still reads the version 1 name - postgres reads ``POSTGRES_PASSWORD`` however
-    the instance is named - so the compose file sets that name from this instance's own key:
+    The container reads the image's own name - postgres reads ``POSTGRES_PASSWORD`` however the
+    instance is named - so the compose file sets that name from this instance's own key:
     ``POSTGRES_PASSWORD=${ODOO_DB_POSTGRES_PASSWORD}``.
 
     :param dependency: An infrastructure instance.
-    :return: Each version 1 key, and the ``.env`` key holding its value for this instance. They
-        are the same for the default instance.
+    :return: Each key the image reads, and the ``.env`` key holding its value for this instance.
+        They are the same for the default instance.
     """
     secret_env = provider_spec(dependency.provider).secret_env
     if is_default_instance(dependency):
@@ -78,9 +77,9 @@ def infra_env_keys(dependency: InfrastructureDependency) -> Dict[str, str]:
     """
     Names the ``.env`` keys an instance's credentials are stored under.
 
-    The default instance uses the provider's version 1 keys, such as ``POSTGRES_PASSWORD``; any
-    other instance prefixes them with its own name, such as ``ODOO_DB_POSTGRES_PASSWORD``, so two
-    instances of one provider do not share a password.
+    The default instance uses the keys the provider's image reads, such as
+    ``POSTGRES_PASSWORD``; any other instance prefixes them with its own name, such as
+    ``ODOO_DB_POSTGRES_PASSWORD``, so two instances of one provider do not share a password.
 
     :param dependency: An infrastructure instance.
     :return: Each key, and the binding attribute it holds: password, root_password or username.
@@ -88,7 +87,8 @@ def infra_env_keys(dependency: InfrastructureDependency) -> Dict[str, str]:
     """
     secret_env = provider_spec(dependency.provider).secret_env
     return {
-        env_key: secret_env[v1_key] for v1_key, env_key in infra_env_key_names(dependency).items()
+        env_key: secret_env[image_key]
+        for image_key, env_key in infra_env_key_names(dependency).items()
     }
 
 
@@ -110,8 +110,8 @@ def infra_binding(
     """
     Binds one infrastructure instance.
 
-    The username is the one the instance's settings name; else, for a provider whose username the
-    version 1 snippets kept in the ``.env``, the one stored there; else the provider's default.
+    The username is the one the instance's settings name; else, for a provider whose username is
+    kept in the ``.env``, the one stored there; else the provider's default.
     The password is always the one stored: generating it is the deploy's job, before it renders.
 
     :param dependency: The instance.

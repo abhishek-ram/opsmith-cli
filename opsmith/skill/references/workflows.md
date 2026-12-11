@@ -156,26 +156,6 @@ The result is judged like any deploy. A value that breaks a service stops the co
 `error.details.fix_in: env_value`, with the key named in the reason. The value is on the
 environment by then, so run the command again with the right one.
 
-## The first update after upgrading to 1.0
-
-An environment deployed by an Opsmith before 1.0 is `Monolithic`, the only strategy there was,
-and runs a compose file the model wrote. Its first
-`update` renders that file from the configuration, even with no change to the configuration, and
-says so in `result.changes.compose_modified`. The model may have set things the configuration
-never declared, so before deploying the render the update compares the two:
-
-```shell
-opsmith update --env dev
-# exit 3: error.details.key is update.confirm_compose_upgrade
-#         error.details.compose_drops: {"api": {"env": ["SENTRY_DSN"], "volumes": ["./uploads:/app/uploads"]}}
-```
-
-For each env var listed, declare it in `deployments.yml` with no `value` and run `update` again:
-the machine's value is kept, with no question. For anything else, decide with the user, then
-answer `--answer update.confirm_compose_upgrade=true`. Nothing is built or deployed until it is
-answered. The ports the old file published for a database or a cache are not listed: nothing used
-them, and the services reach it over the stack's own network.
-
 ## Running something on the deployed service
 
 ```shell

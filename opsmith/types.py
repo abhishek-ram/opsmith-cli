@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Type, Union
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from opsmith.cloud_providers import CLOUD_PROVIDER_REGISTRY
 from opsmith.cloud_providers.base import (
@@ -13,16 +13,7 @@ from opsmith.cloud_providers.base import (
     MachineType,
 )
 from opsmith.core.errors import InvalidConfig, UnknownEnvironment
-from opsmith.core.upgrade import (
-    needs_upgrade,
-    upgrade_config,
-    upgrade_infra_deps,
-    upgrade_services,
-)
 from opsmith.settings import settings
-
-#: Where the first save after an upgrade keeps the version 1 file it replaced, beside it.
-V1_BACKUP_FILENAME = "deployments.v1.bak.yml"
 
 
 class ServiceTypeEnum(str, Enum):
@@ -733,30 +724,12 @@ class DeploymentEnvironment(BaseModel):
 class DeploymentConfig(ServiceList):
     """Describes the deployment config for the repository, listing all services."""
 
-    schema_version: int = Field(
-        2,
-        description=(
-            "The version of this file's schema. A file without one is version 1, which is"
-            " upgraded in memory when it is read and rewritten as version 2 on the next save."
-        ),
-    )
+    schema_version: int = Field(2, description="The version of this file's schema.")
     app_name: str = Field(..., description="The name of the application.")
     app_name_slug: str = Field(..., description="The slugified name of the application.")
     environments: List[DeploymentEnvironment] = Field(
         default_factory=list, description="A list of deployment environments."
     )
-
-    #: The text of the version 1 file this configuration was upgraded from, kept until the first
-    #: save writes it to the backup. None for a configuration that needed no upgrade.
-    _v1_text: Optional[str] = PrivateAttr(default=None)
-
-    @property
-    def needs_upgrade_confirmation(self) -> bool:
-        """
-        :return: Whether this configuration was upgraded from version 1 on load and has not been
-            saved since, so saving it rewrites a file the user has not agreed to rewrite yet.
-        """
-        return self._v1_text is not None
 
     @property
     def environment_names(self) -> List[str]:
@@ -880,27 +853,16 @@ class DeploymentConfig(ServiceList):
             return None
 
         with open(config_file_path, "r") as f:
-            config_text = f.read()
-        config_data = yaml.safe_load(config_text)
+            config_data = yaml.safe_load(f)
 
         if not config_data:
             return None
-
-        if needs_upgrade(config_data):
-            config = cls(**upgrade_config(config_data))
-            config._v1_text = config_text
-            return config
 
         return cls(**config_data)
 
     def save(self, deployments_path: Path) -> Path:
         """
         Saves the deployment configuration to a YAML file.
-
-        The first save of a configuration upgraded from version 1 keeps the file it replaces as
-        ``deployments.v1.bak.yml``, exactly as it was. An existing backup is never overwritten,
-        so it always holds the version 1 file rather than a later one. Asking whether to upgrade
-        is not done here but before the run's work, by ``confirm_config_upgrade``.
 
         Saving is silent; the caller knows why it saved and reports it.
 
@@ -910,15 +872,9 @@ class DeploymentConfig(ServiceList):
         config_file_path = deployments_path / settings.config_filename
         deployments_path.mkdir(parents=True, exist_ok=True)
 
-        if self._v1_text is not None:
-            backup_path = deployments_path / V1_BACKUP_FILENAME
-            if not backup_path.exists():
-                backup_path.write_text(self._v1_text)
-
         with open(config_file_path, "w") as f:
             yaml.dump(self.model_dump(mode="json"), f, indent=2)
 
-        self._v1_text = None
         return config_file_path
 
 
@@ -952,16 +908,6 @@ class FrontendCDNState(BaseModel):
     )
     cdn_url_map: Optional[str] = Field(None, description="The name of the GCP URL map.")
     certificate_id: Optional[str] = Field(None, description="The ID or ARN of the SSL certificate.")
-    build_env_vars: dict = Field(
-        default_factory=dict,
-        exclude=True,
-        description=(
-            "Build-time environment variables as an older Opsmith wrote them here. It is read so"
-            " the values already on disk are not lost, and never written again: they include"
-            " secrets, and a state file is not where a secret belongs. They move to the"
-            " environment's answer store on the next release or update."
-        ),
-    )
 
 
 class MonolithicDeploymentState(BaseModel):
@@ -989,8 +935,9 @@ class MonolithicDeploymentState(BaseModel):
     compose_renderer_version: Optional[int] = Field(
         None,
         description=(
-            "The version of the compose renderer the deployed stack was rendered by. None for an"
-            " environment whose stack the model wrote, before the renderer existed."
+            "The version of the compose renderer the deployed stack was rendered by. None until a"
+            " compose file has been rendered for the environment, as for one that runs only"
+            " static sites."
         ),
     )
     capacity_plan: Optional[CapacityRecord] = Field(
@@ -1032,15 +979,6 @@ class MonolithicDeploymentState(BaseModel):
 
         with open(path, "r", encoding="utf-8") as f:
             config_data = yaml.safe_load(f)
-
-        # A state file written before schema version 2 holds snapshots in the version 1 shape.
-        # They are upgraded the way the configuration is, so comparing the two does not report
-        # every service as changed.
-        infra_deps = config_data.get("deployed_infra_deps") or []
-        config_data["deployed_services"] = upgrade_services(
-            config_data.get("deployed_services") or [], infra_deps
-        )
-        config_data["deployed_infra_deps"] = upgrade_infra_deps(infra_deps)
 
         return cls(**config_data)
 

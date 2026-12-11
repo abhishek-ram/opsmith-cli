@@ -46,19 +46,16 @@ DELETE_CONFIRMATION = "DELETE"
 DESTRUCTIVE_KEYS: Set[str] = {
     "delete.confirm",
     "update.confirm_infra_changes",
-    "update.confirm_compose_upgrade",
 }
 
 #: Keys whose answers must never be persisted. A menu choice describes one invocation, not the
 #: environment; a destructive confirmation persisted once would silently destroy on every run
-#: after it. ``config.upgrade`` is a consent about the repository's file, given once, and is asked
-#: before any environment is bound.
+#: after it.
 TRANSIENT_KEYS: Set[str] = {
     "setup.action",
     "env.action",
     "run.service",
     "run.command",
-    "config.upgrade",
     # A capacity plan is agreed to as it stands; a stored "yes" would agree to the next one too.
     "env.capacity.confirm",
 } | DESTRUCTIVE_KEYS

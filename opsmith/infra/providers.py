@@ -6,11 +6,11 @@ here it is data that code can read, so a reference such as ``{{ infra.postgresql
 the same way every time and for every strategy.
 
 Two kinds of facts live in a spec. Some describe the provider itself - its port, its images, the
-shape of its URL, the settings it accepts. The others are a compatibility contract with
-environments that are already deployed: ``secret_env`` names the keys the version 1 compose
-snippets used, because the ``.env`` on every machine deployed before schema version 2 holds the
-credentials under exactly those names, and a database keeps the password it was initialised
-with. ``opsmith/tests/test_providers.py`` checks both against the snippets.
+shape of its URL, the settings it accepts. The others are a contract with environments that are
+already deployed: ``secret_env`` names the credential keys the provider's image reads, which are
+also the keys the ``.env`` on a deployed machine holds them under, and a database keeps the
+password it was initialised with - so they are never renamed. ``opsmith/tests/test_providers.py``
+checks both against the snippets.
 """
 
 from typing import Dict, List, Optional
@@ -55,7 +55,7 @@ class InfraProviderSpec(BaseModel):
     secret_env: Dict[str, str] = Field(
         default_factory=dict,
         description=(
-            "Each env key the version 1 snippets held a credential under, and the binding"
+            "Each env key the provider's image reads a credential from, and the binding"
             " attribute it holds: password, root_password or username."
         ),
     )
@@ -86,7 +86,7 @@ class InfraProviderSpec(BaseModel):
     def env_key_for(self, attribute: str) -> Optional[str]:
         """
         :param attribute: A binding attribute, such as "password".
-        :return: The version 1 env key holding it, or None when the snippets held it nowhere.
+        :return: The env key holding it, or None when the image reads it from nowhere.
         """
         for key, held in self.secret_env.items():
             if held == attribute:

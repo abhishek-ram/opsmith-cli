@@ -1,5 +1,0 @@
-POSTGRES_PASSWORD="Xk2v9LqP0aZ7mN4bR8tYw3Hc"
-DATABASE_URL="postgresql://acme-shop:Xk2v9LqP0aZ7mN4bR8tYw3Hc@postgresql:5432/acme-shop"
-REDIS_URL="redis://redis:6379/0"
-DJANGO_SECRET_KEY="q8Zr2mVt5Lx0Pc7Nw4Hs9Ky1Bd6Fg3Ja"
-DEBUG="false"

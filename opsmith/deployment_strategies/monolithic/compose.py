@@ -15,10 +15,10 @@ a template - ``base.yml``, one snippet per infrastructure provider, and ``servic
 for every container service - because those are what a person may customise, but each one is
 parsed before it joins the stack.
 
-What an environment deployed before schema version 2 already runs is kept: infrastructure keeps
-its compose service name and its ``<instance>-data`` volume, credentials keep the env keys the
-version 1 snippets used, and every container service keeps its ``depends_on``. So the first render
-reattaches the same data with the same passwords.
+What a deployed environment already runs is never renamed: infrastructure keeps its compose
+service name and its ``<instance>-data`` volume, credentials keep the env keys the provider's image
+reads, and every container service keeps its ``depends_on``. So every render reattaches the same
+data with the same passwords.
 """
 
 import copy
@@ -66,7 +66,6 @@ __all__ = [
     "ComposeBundle",
     "ComposeRenderer",
     "TRAEFIK_DEFAULT_READ_TIMEOUT_S",
-    "compose_drops",
     "compose_healthcheck",
     "compose_replicas",
     "container_services",
@@ -81,7 +80,7 @@ __all__ = [
 
 #: The version of what this module renders. It is recorded in an environment's state when the
 #: environment is deployed, and an ``update`` finding an older one - or none, for an environment
-#: whose compose file the model wrote - counts the compose file as changed, so a change to the
+#: that has never had one rendered - counts the compose file as changed, so a change to the
 #: rendered output reaches every environment through its next ``update``. Raise it whenever the
 #: output for an unchanged configuration changes.
 COMPOSE_RENDERER_VERSION = 1
@@ -108,8 +107,8 @@ class AnswerKind(str, Enum):
     GENERATED = "generated"
     #: A person gives it: an env var with no ``value``.
     ASKED = "asked"
-    #: It is read when it is there and has a default otherwise: a username the version 1 snippets
-    #: kept in the ``.env``.
+    #: It is read when it is there and has a default otherwise: a username kept in the ``.env``,
+    #: such as rabbitmq's.
     DEFAULTED = "defaulted"
 
 
@@ -281,8 +280,8 @@ def infra_snippet_variables(
     :param app: The app slug, which default usernames and databases are named after.
     :param architecture: The machine's architecture, which chooses the image.
     :return: ``instance`` (the compose service name, and its volume's prefix), ``settings``,
-        ``version``, ``architecture``, ``app_name``, and ``env_refs``: each version 1 credential key
-        the container reads, and the ``${KEY}`` reference to this instance's own ``.env`` key.
+        ``version``, ``architecture``, ``app_name``, and ``env_refs``: each credential key the
+        container reads, and the ``${KEY}`` reference to this instance's own ``.env`` key.
     """
     return {
         "instance": dependency.instance,
@@ -291,8 +290,8 @@ def infra_snippet_variables(
         "architecture": architecture.value,
         "app_name": app,
         "env_refs": {
-            v1_key: "${" + env_key + "}"
-            for v1_key, env_key in infra_env_key_names(dependency).items()
+            image_key: "${" + env_key + "}"
+            for image_key, env_key in infra_env_key_names(dependency).items()
         },
     }
 
@@ -733,27 +732,6 @@ def env_file_text(env: Mapping[str, str]) -> str:
     return "".join(line + "\n" for line in lines)
 
 
-#: What :func:`compose_drops` names a service that the render leaves out entirely.
-DROPPED_SERVICE = "service"
-
-
-def _as_mapping(entries: Any) -> Dict[str, Optional[str]]:
-    """
-    Reads a service's ``environment`` or ``labels`` the way Compose does, list or map alike.
-
-    :param entries: The entries, as a list of ``KEY=value`` (or bare ``KEY``) strings or a map.
-    :return: Each key, with its value as text, or None when the entry names only the key.
-    """
-    if isinstance(entries, dict):
-        return {str(key): None if value is None else str(value) for key, value in entries.items()}
-
-    mapping: Dict[str, Optional[str]] = {}
-    for entry in entries or []:
-        key, separator, value = str(entry).partition("=")
-        mapping[key] = value if separator else None
-    return mapping
-
-
 def _env_file_entries(entry: Dict[str, Any]) -> List[str]:
     """
     :param entry: A compose service.
@@ -772,197 +750,6 @@ def _env_file_entries(entry: Dict[str, Any]) -> List[str]:
         else:
             paths.append(str(item))
     return paths
-
-
-def _volume_strings(entry: Dict[str, Any]) -> List[str]:
-    """
-    Reads a service's volumes as ``source:target[:ro]``, whichever syntax they were written in.
-
-    :param entry: A compose service.
-    :return: Each volume.
-    """
-    volumes = []
-    for volume in entry.get("volumes") or []:
-        if isinstance(volume, dict):
-            text = f"{volume.get('source', '')}:{volume.get('target', '')}"
-            if volume.get("read_only"):
-                text += ":ro"
-        else:
-            text = str(volume)
-            if text.endswith(":rw"):
-                text = text[: -len(":rw")]
-        volumes.append(text)
-    return volumes
-
-
-def _port_strings(entry: Dict[str, Any]) -> List[str]:
-    """
-    Reads a service's published ports as ``published:target``, whichever syntax they were
-    written in.
-
-    :param entry: A compose service.
-    :return: Each port.
-    """
-    ports = []
-    for port in entry.get("ports") or []:
-        if isinstance(port, dict):
-            text = f"{port.get('published', '')}:{port.get('target', '')}"
-            if port.get("protocol") not in (None, "tcp"):
-                text += f"/{port['protocol']}"
-        else:
-            text = str(port)
-        ports.append(text)
-    return ports
-
-
-def _command_parts(value: Any) -> Optional[List[str]]:
-    """
-    Reads a ``command`` or ``entrypoint`` as the list of words it runs.
-
-    ``$$`` is how a literal ``$`` is written in a compose file, and the renderer writes every
-    ``$`` that way, so both spellings are read as the one character.
-
-    :param value: The value, as a string, a list, or nothing.
-    :return: Its words, or None when there is none.
-    """
-    if value is None:
-        return None
-    if isinstance(value, list):
-        return [str(part).replace("$$", "$") for part in value]
-
-    text = str(value).replace("$$", "$")
-    try:
-        return shlex.split(text)
-    except ValueError:
-        return [text]
-
-
-def _routes_requests(entry: Dict[str, Any]) -> bool:
-    """
-    :param entry: A compose service.
-    :return: Whether Traefik routes requests to it.
-    """
-    enabled = _as_mapping(entry.get("labels")).get("traefik.enable")
-    return str(enabled).lower() == "true"
-
-
-def _service_drops(
-    name: str,
-    deployed: Dict[str, Any],
-    rendered: Optional[Dict[str, Any]],
-    machine_env: Mapping[str, str],
-    is_infra: bool,
-) -> Dict[str, List[str]]:
-    """
-    Lists what the render would drop from one service.
-
-    :param name: The compose service's name.
-    :param deployed: The service as the deployed file has it.
-    :param rendered: The service as the render has it, or None when the render leaves it out.
-    :param machine_env: The env file on the machine, by key.
-    :param is_infra: Whether the service is an infrastructure instance, whose published ports
-        were the version 1 snippets' rather than anything the model added.
-    :return: Each kind of thing dropped, with what is dropped, leaving out kinds with nothing.
-    """
-    drops: Dict[str, List[str]] = {}
-    if rendered is None:
-        drops[DROPPED_SERVICE] = [name]
-        rendered = {}
-
-    deployed_env = _as_mapping(deployed.get("environment"))
-    rendered_env = _as_mapping(rendered.get("environment"))
-    drops["env"] = [key for key in deployed_env if key not in rendered_env]
-
-    # A key both keep can still lose its value: the render reads every app value from the env
-    # file under the key's own name, so a value written into the deployed file itself, or read
-    # from another key, is lost unless the machine's env file already holds one under this name.
-    env_values = []
-    for key, value in deployed_env.items():
-        if key not in rendered_env or value == rendered_env[key]:
-            continue
-        if rendered_env[key] == "${" + key + "}" and key in machine_env:
-            continue
-        env_values.append(key)
-    drops["env_values"] = env_values
-
-    rendered_env_files = set(_env_file_entries(rendered))
-    drops["env_file"] = [
-        path for path in _env_file_entries(deployed) if path not in rendered_env_files
-    ]
-
-    rendered_volumes = set(_volume_strings(rendered))
-    drops["volumes"] = [
-        volume for volume in _volume_strings(deployed) if volume not in rendered_volumes
-    ]
-
-    for field in ("command", "entrypoint"):
-        deployed_parts = _command_parts(deployed.get(field))
-        if deployed_parts is not None and deployed_parts != _command_parts(rendered.get(field)):
-            drops[field] = [shlex.join(deployed_parts)]
-
-    if not is_infra:
-        rendered_ports = set(_port_strings(rendered))
-        drops["ports"] = [port for port in _port_strings(deployed) if port not in rendered_ports]
-
-    if _routes_requests(deployed) and not _routes_requests(rendered):
-        drops["routing"] = ["traefik"]
-
-    return {kind: items for kind, items in drops.items() if items}
-
-
-def compose_drops(
-    deployed: str,
-    rendered: str,
-    machine_env: Mapping[str, str],
-    infra_instances: Iterable[str],
-) -> Dict[str, Dict[str, List[str]]]:
-    """
-    Lists what a render would drop from the compose file an environment runs.
-
-    It exists for the first render of an environment whose compose file the model wrote. The
-    model worked values out for itself, so such a file can hold things the configuration never
-    said - an env var nobody declared, a volume, a command - and rendering from the configuration
-    would silently drop them.
-
-    Only what would be lost is listed: env keys, values the env file does not hold, env files,
-    volumes, commands, entrypoints, published ports, routing, and whole services. How the file is
-    written is not - key order, quoting, anchors, a list where a map would do - and neither is
-    what the renderer changes on purpose: Traefik's router labels, the network, logging, and the
-    host ports the version 1 infrastructure snippets published, which nothing on the network
-    used and the renderer no longer publishes.
-
-    :param deployed: The compose file the environment runs.
-    :param rendered: The compose file the render produced.
-    :param machine_env: The env file on the machine, by key.
-    :param infra_instances: The configuration's infrastructure instances, which are compose
-        services of the same names.
-    :return: By compose service, each kind of thing dropped and what is dropped. Empty when the
-        render drops nothing. A deployed file that cannot be read is reported as one entry, since
-        what it holds cannot be shown to be kept.
-    """
-    try:
-        deployed_document = yaml.safe_load(deployed) or {}
-    except yaml.YAMLError as err:
-        return {"docker-compose.yml": {"unreadable": [str(err).splitlines()[0]]}}
-
-    if not isinstance(deployed_document, dict):
-        return {"docker-compose.yml": {"unreadable": ["it is not a mapping"]}}
-
-    rendered_services = (yaml.safe_load(rendered) or {}).get("services") or {}
-    infra = set(infra_instances)
-
-    drops: Dict[str, Dict[str, List[str]]] = {}
-    for name, entry in (deployed_document.get("services") or {}).items():
-        service_drops = _service_drops(
-            str(name),
-            entry or {},
-            rendered_services.get(name),
-            machine_env,
-            is_infra=str(name) in infra,
-        )
-        if service_drops:
-            drops[str(name)] = service_drops
-    return drops
 
 
 #: One ``$`` token of a compose file, as Compose reads it: ``$$``, which is a literal ``$`` and

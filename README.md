@@ -472,12 +472,6 @@ deploy is judged: an `every_release` job on `env create`, `release` and `update`
 job on `env create` only. `resources` is accepted and validated now, and takes effect in a later
 release.
 
-A `deployments.yml` with no `schema_version` was written by an older Opsmith. It still works
-without edits. Opsmith upgrades it in memory whenever it reads it: `BACKEND_API` and `FULL_STACK`
-become `WEB_SERVICE` with a `/` route to their port, `BACKEND_WORKER` becomes `WORKER`, and
-`FRONTEND` becomes `STATIC_SITE`. Service names are never changed. The first command that saves
-the file asks before it starts (`config.upgrade`), rewrites the file as version 2, and keeps the
-original as `.opsmith/deployments.v1.bak.yml`.
 -   `docker/`: Contains the generated `Dockerfile`s for each of your services, organized into subdirectories by service name.
 -   `environments/`: This directory holds the state and configuration for each of your deployment environments (e.g., `dev`, `staging`).
     -   `<environment-name>/`: A directory for each environment, containing Terraform state for provisioned infrastructure and other environment-specific files.

@@ -49,7 +49,10 @@ from opsmith.deployment_strategies.monolithic.compose import (
 from opsmith.deployment_strategies.monolithic.strategy import (
     MonolithicDeploymentStrategy,
 )
-from opsmith.deployment_strategies.monolithic.validation import DeployValidation
+from opsmith.deployment_strategies.monolithic.validation import (
+    DeployValidation,
+    health_wait_seconds,
+)
 from opsmith.infra_provisioners.terraform_provisioner import (
     PlannedChange,
     PlannedChangeList,
@@ -70,7 +73,6 @@ from opsmith.types import (
     DomainInfo,
     EnvVarConfig,
     FileMount,
-    FrontendCDNState,
     HealthCheck,
     ImageSource,
     InfraCapacity,
@@ -1321,34 +1323,6 @@ def test_the_certificate_records_are_waited_for_and_nothing_sleeps_on_top(
     sleep.assert_not_called()
 
 
-def test_an_older_state_file_hands_its_build_values_over_rather_than_losing_them(
-    headless_ctx, frontend_config, frontend_environment, provisioners
-):
-    """
-    An environment deployed before this change has the values in `state.yml`. They are read once,
-    so nobody is asked for them again, and the state file never carries them forward.
-    """
-    context = headless_ctx(
-        inline={"env.capacity.confirm": "yes"},
-        env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
-    )
-    strategy = _headless_strategy(context)
-
-    legacy = FrontendCDNState(
-        service_name_slug=FRONTEND_SLUG,
-        domain_name="www.example.test",
-        bucket_name="acme-app-www",
-        build_env_vars={"VITE_API_URL": "https://old", "VITE_ANALYTICS_TOKEN": "old-token"},
-    )
-
-    collected = strategy._prompt_for_build_env_vars(
-        frontend_config.services[-1], existing_vars=legacy.build_env_vars
-    )
-
-    assert collected == {"VITE_API_URL": "https://old", "VITE_ANALYTICS_TOKEN": "old-token"}
-    assert "old-token" not in yaml.dump(legacy.model_dump(mode="json"))
-
-
 # --- what the strategy hands back ------------------------------------------------------------
 
 
@@ -1630,131 +1604,98 @@ def _write_state_file(ctx, with_machine: bool = True):
     path.write_text(yaml.dump(state), encoding="utf-8")
 
 
-# --- an environment deployed before schema version 2 -------------------------------------------
+# --- an environment that is already running --------------------------------------------------
 
-#: The API service exactly as an Opsmith before schema version 2 dumped it, into both
-#: deployments.yml and the state file's snapshot.
-V1_SERVICE = {
-    "name_slug": SERVICE_SLUG,
-    "language": "python",
-    "language_version": None,
-    "service_type": "BACKEND_API",
-    "framework": None,
-    "service_port": 8000,
-    "build_cmd": None,
-    "build_dir": None,
-    "build_path": None,
-    "env_vars": [
-        {"key": "DATABASE_URL", "is_secret": False, "default_value": "postgres://localhost/app"}
-    ],
-}
-
-#: The database as the same Opsmith dumped it: no instance name.
-V1_INFRA = {"dependency_type": "DATABASE", "provider": "postgresql", "version": "16"}
+#: The env file the running environment's last deploy left on its machine.
+RUNNING_MACHINE_ENV = (
+    "POSTGRES_PASSWORD='pw-on-the-machine'\n"
+    "DATABASE_URL='postgresql://acme-app:pw-on-the-machine@postgresql:5432/acme-app'\n"
+)
 
 
-@pytest.fixture
-def v1_deployed(ctx: OpsmithContext) -> DeploymentConfig:
+def _running_state(ctx: OpsmithContext) -> MonolithicDeploymentState:
     """
-    A v1 deployments.yml and a v1 state file, as an environment deployed before this schema
-    left them, loaded the way a command loads them - which upgrades both in memory.
-    """
-    ctx.deployments_path.mkdir(parents=True, exist_ok=True)
-    (ctx.deployments_path / "deployments.yml").write_text(
-        yaml.dump(
-            {
-                "app_name": "Acme App",
-                "app_name_slug": "acme-app",
-                "services": [V1_SERVICE],
-                "infra_deps": [V1_INFRA],
-                "environments": [
-                    {
-                        "name": "prod",
-                        "cloud_provider": {"name": "FAKE", "region": "us-test-1"},
-                        "strategy": "Monolithic",
-                        "domain_email": "ops@example.test",
-                        "domains": [
-                            {"service_name_slug": SERVICE_SLUG, "domain_name": "api.example.test"}
-                        ],
-                    }
-                ],
-            }
-        )
-    )
-
-    state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(
-        yaml.dump(
-            {
-                "registry_url": REGISTRY_URL,
-                "deployed_services": [V1_SERVICE],
-                "deployed_infra_deps": [V1_INFRA],
-            }
-        )
-    )
-
-    config = DeploymentConfig.load(ctx.deployments_path)
-    assert config is not None
-    return config
-
-
-def _v1_state(ctx: OpsmithContext) -> MonolithicDeploymentState:
-    """
-    :return: The v1 state file, loaded the way the strategy loads it.
+    :return: The running environment's state file, loaded the way the strategy loads it.
     """
     return MonolithicDeploymentState.load(
         ctx.deployments_path / "environments" / "prod" / "state.yml"
     )
 
 
-def test_an_environment_deployed_before_v2_reports_only_its_compose_file(
-    ctx: OpsmithContext, v1_deployed: DeploymentConfig
-):
+@pytest.fixture
+def running(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    environment: DeploymentEnvironment,
+    remote_machine: FakeMachine,
+) -> DeploymentConfig:
     """
-    The config and the state's snapshots are both upgraded on load, the same way, so an
-    unchanged v1 environment does not report every service and every dependency as changed.
-    What it does report is its compose file: the model wrote it, and no renderer has, so its
-    first update renders it.
+    An environment already running what the configuration describes, created before capacity
+    planning existed.
+
+    Its state records a machine, the configuration's snapshots and the current renderer, and no
+    capacity plan. The render of the configuration is on the machine and in the working
+    directory, with the env file beside it on the machine - as the last deploy left them.
+
+    :return: The configuration, holding the environment.
     """
-    has_changes, changes = MonolithicDeploymentStrategy._detect_configuration_changes(
-        v1_deployed, _v1_state(ctx)
+    _write_state_file(ctx)
+    state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
+    env_state = MonolithicDeploymentState.load(state_path)
+    MonolithicDeploymentStrategy._save_deployment_state(
+        env_state, deployment_config, state_path, rendered=True
     )
 
-    assert has_changes
-    assert changes["compose_modified"] == ["docker-compose.yml"]
-    assert all(not entries for kind, entries in changes.items() if kind != "compose_modified")
+    images = {
+        service.name_slug: environment.cloud_provider_instance.image_reference(
+            REGISTRY_URL, service.name_slug, IMAGE_TAG
+        )
+        for service in container_services(deployment_config)
+    }
+    machine_env = {
+        key: value for key, value in read_env_file(RUNNING_MACHINE_ENV).items() if value is not None
+    }
+    bundle = ComposeRenderer().render(
+        deployment_config, environment, env_state, images, machine_env
+    )
+
+    remote_machine.files[MACHINE_ENV] = RUNNING_MACHINE_ENV
+    remote_machine.files[MACHINE_COMPOSE] = bundle.compose_yaml
+    working = _working_compose(ctx)
+    working.parent.mkdir(parents=True, exist_ok=True)
+    working.write_text(bundle.compose_yaml, encoding="utf-8")
+    return deployment_config
 
 
 def test_a_stack_rendered_by_an_older_renderer_is_rendered_again(
-    ctx: OpsmithContext, v1_deployed: DeploymentConfig
+    ctx: OpsmithContext, running: DeploymentConfig
 ):
     """
     A renderer whose output changed reaches an environment the same way: the version recorded
     with the deployed stack is older than this one, so the compose file counts as changed. The
     current version counts as nothing to do.
     """
-    state = _v1_state(ctx)
+    state = _running_state(ctx)
 
     state.compose_renderer_version = COMPOSE_RENDERER_VERSION - 1
-    older, _ = MonolithicDeploymentStrategy._detect_configuration_changes(v1_deployed, state)
+    older, _ = MonolithicDeploymentStrategy._detect_configuration_changes(running, state)
     state.compose_renderer_version = COMPOSE_RENDERER_VERSION
-    current, _ = MonolithicDeploymentStrategy._detect_configuration_changes(v1_deployed, state)
+    current, _ = MonolithicDeploymentStrategy._detect_configuration_changes(running, state)
 
     assert older is True
     assert current is False
 
 
-def test_a_changed_field_is_named(ctx: OpsmithContext, v1_deployed: DeploymentConfig):
+def test_a_changed_field_is_named(ctx: OpsmithContext, running: DeploymentConfig):
     """
     Every field is compared, not a chosen few, and the ones that differ are named; a service
     whose command changed is modified, which the old port-type-env comparison would have missed.
     """
-    v1_deployed.services[0].command = ["gunicorn", "app:app"]
-    v1_deployed.services[0].env_vars[0].default_value = "postgres://db/app"
+    running.services[0].command = ["gunicorn", "app:app"]
+    running.services[0].env_vars[0].default_value = "postgres://db/app"
 
     has_changes, changes = MonolithicDeploymentStrategy._detect_configuration_changes(
-        v1_deployed, _v1_state(ctx)
+        running, _running_state(ctx)
     )
 
     assert has_changes
@@ -1765,21 +1706,21 @@ def test_a_changed_field_is_named(ctx: OpsmithContext, v1_deployed: DeploymentCo
     ]
 
 
-def test_infrastructure_is_compared_by_instance(ctx: OpsmithContext, v1_deployed: DeploymentConfig):
+def test_infrastructure_is_compared_by_instance(ctx: OpsmithContext, running: DeploymentConfig):
     """
     A dependency is matched by its instance name, so a version bump is a modification of that
     instance, and renaming the instance is one removed and one added.
     """
-    v1_deployed.infra_deps[0].version = "17"
+    running.infra_deps[0].version = "17"
     _, bumped = MonolithicDeploymentStrategy._detect_configuration_changes(
-        v1_deployed, _v1_state(ctx)
+        running, _running_state(ctx)
     )
 
-    v1_deployed.infra_deps[0].version = "16"
-    v1_deployed.infra_deps[0].instance = "main_db"
-    v1_deployed.services[0].depends_on = ["main_db"]
+    running.infra_deps[0].version = "16"
+    running.infra_deps[0].instance = "main_db"
+    running.services[0].depends_on = ["main_db"]
     _, renamed = MonolithicDeploymentStrategy._detect_configuration_changes(
-        v1_deployed, _v1_state(ctx)
+        running, _running_state(ctx)
     )
 
     assert bumped["infra_modified"] == ["postgresql"]
@@ -2007,172 +1948,6 @@ def test_the_files_a_service_mounts_are_rendered_outside_the_repository(
     assert not any(path.name in ("0", "1") for path in working_dir.rglob("*"))
 
 
-# --- the first render of an environment the model wrote --------------------------------------
-
-V1_MACHINE_ENV = (
-    'POSTGRES_PASSWORD="pw-from-v1"\n'
-    'DATABASE_URL="postgresql://acme-app:pw-from-v1@postgresql:5432/acme-app"\n'
-    'LEGACY_FLAG="on"\n'
-)
-
-
-def _running_v1(
-    ctx: OpsmithContext,
-    config: DeploymentConfig,
-    remote_machine: FakeMachine,
-    invented: Dict[str, Any],
-):
-    """
-    Turns the v1 environment into one running on a machine, as an Opsmith before 2d left it.
-
-    The compose file on the machine is the render of the configuration, plus whatever the test
-    says the model added to the api service beyond it - so the render drops exactly that.
-
-    :param ctx: The run's context.
-    :param config: The v1 configuration, loaded.
-    :param remote_machine: The machine to put the files on.
-    :param invented: Fields to add to the api service's compose entry, merged into what the
-        render has.
-    """
-    _write_state_file(ctx)
-    state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
-    state = yaml.safe_load(state_path.read_text())
-    state["deployed_services"] = [V1_SERVICE]
-    state["deployed_infra_deps"] = [V1_INFRA]
-    state_path.write_text(yaml.dump(state))
-
-    environment = config.get_environment("prod")
-    env_state = MonolithicDeploymentState.load(state_path)
-    images = {
-        service.name_slug: environment.cloud_provider_instance.image_reference(
-            REGISTRY_URL, service.name_slug, IMAGE_TAG
-        )
-        for service in container_services(config)
-    }
-    machine_env = {k: v for k, v in read_env_file(V1_MACHINE_ENV).items() if v is not None}
-    bundle = ComposeRenderer().render(config, environment, env_state, images, machine_env)
-
-    compose = yaml.safe_load(bundle.compose_yaml)
-    api = compose["services"][SERVICE_SLUG]
-    for field, value in invented.items():
-        if isinstance(value, list) and field in api:
-            api[field] = api[field] + value
-        else:
-            api[field] = value
-
-    remote_machine.files["/home/ubuntu/app/.env"] = V1_MACHINE_ENV
-    remote_machine.files["/home/ubuntu/app/docker-compose.yml"] = yaml.safe_dump(compose)
-
-
-def test_the_first_update_of_a_v1_environment_renders_and_records_it(
-    strategy, ctx, v1_deployed, remote_machine, interact
-):
-    """
-    An unchanged v1 environment's first update reports only its compose file, finds nothing the
-    render would drop, and deploys it without a question - keeping the password the machine
-    holds. It records the renderer's version, so the update after it has nothing to do.
-    """
-    _running_v1(ctx, v1_deployed, remote_machine, invented={})
-    environment = v1_deployed.get_environment("prod")
-
-    first = strategy.update(v1_deployed, environment)
-
-    assert first.applied is True
-    assert first.changes["compose_modified"] == ["docker-compose.yml"]
-    assert interact.asked == []
-    assert _deployed_env(remote_machine)["POSTGRES_PASSWORD"] == "pw-from-v1"
-    assert _v1_state(ctx).compose_renderer_version == COMPOSE_RENDERER_VERSION
-
-    second = strategy.update(v1_deployed, environment)
-
-    assert second.applied is False
-    assert second.reason == "No configuration changes detected."
-
-
-#: What the model added to the api service beyond the configuration: an env var nobody
-#: declared, a volume, and a command.
-INVENTED = {
-    "environment": ["LEGACY_FLAG=${LEGACY_FLAG}"],
-    "volumes": ["./uploads:/app/uploads"],
-    "command": ["gunicorn", "app:app"],
-}
-
-
-def test_a_first_render_that_drops_something_lists_it_and_declining_changes_nothing(
-    strategy, ctx, v1_deployed, remote_machine, interact, provisioners
-):
-    """
-    The render would drop what the model added, so the update lists it and asks. Declining is
-    an update that did nothing: no image was built and nothing reached the machine.
-    """
-    _running_v1(ctx, v1_deployed, remote_machine, invented=INVENTED)
-
-    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
-
-    assert result.applied is False
-    confirm = [e for e in interact.asked if e["key"] == "update.confirm_compose_upgrade"]
-    assert len(confirm) == 1
-    assert confirm[0]["default"] is False
-    assert confirm[0]["details"]["compose_drops"] == {
-        SERVICE_SLUG: {
-            "env": ["LEGACY_FLAG"],
-            "volumes": ["./uploads:/app/uploads"],
-            "command": ["gunicorn app:app"],
-        }
-    }
-    assert f"ansible:run_playbook:{SERVICE_SLUG}" not in provisioners.actions()
-    assert remote_machine.deploys == []
-    assert _v1_state(ctx).compose_renderer_version is None
-
-
-def test_confirming_a_first_render_deploys_it(strategy, ctx, v1_deployed, remote_machine, interact):
-    """Confirmed, the rendered file is deployed and the renderer's version is recorded."""
-    _running_v1(ctx, v1_deployed, remote_machine, invented=INVENTED)
-    interact.answers["update.confirm_compose_upgrade"] = True
-
-    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
-
-    assert result.applied is True
-    assert "LEGACY_FLAG" not in remote_machine.last_deploy["compose"]
-    assert _v1_state(ctx).compose_renderer_version == COMPOSE_RENDERER_VERSION
-
-
-def test_a_first_render_that_drops_something_stops_a_headless_run(
-    headless_ctx, ctx, v1_deployed, remote_machine
-):
-    """
-    With nobody to confirm, the run stops on the question's key with the list in its details,
-    which is what a driver shows its user before answering it.
-    """
-    _running_v1(ctx, v1_deployed, remote_machine, invented=INVENTED)
-    context = headless_ctx()
-
-    with pytest.raises(MissingAnswerError) as raised:
-        _headless_strategy(context).update(v1_deployed, v1_deployed.get_environment("prod"))
-
-    assert EXIT_CODES[raised.value.code] == 3
-    assert raised.value.details["key"] == "update.confirm_compose_upgrade"
-    assert raised.value.details["compose_drops"][SERVICE_SLUG]["env"] == ["LEGACY_FLAG"]
-    assert remote_machine.deploys == []
-
-
-def test_declaring_a_listed_key_keeps_it_and_its_value(
-    strategy, ctx, v1_deployed, remote_machine, interact
-):
-    """
-    The way to keep an env var the model invented is to declare it. The render then keeps it,
-    so the check passes, and its value is the one the machine holds, kept without a question.
-    """
-    _running_v1(ctx, v1_deployed, remote_machine, invented={"environment": INVENTED["environment"]})
-    v1_deployed.services[0].env_vars.append(EnvVarConfig(key="LEGACY_FLAG"))
-
-    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
-
-    assert result.applied is True
-    assert interact.asked == []
-    assert _deployed_env(remote_machine)["LEGACY_FLAG"] == "on"
-
-
 # --- release: the working directory's compose file, and only empty values asked ---------------
 
 #: Where the deploy playbook puts the two files on the fixture's machine.
@@ -2237,25 +2012,45 @@ def test_release_deploys_the_working_directorys_compose_file_byte_for_byte(
     assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV]
 
 
-def test_a_release_from_a_fresh_clone_fetches_the_machines_compose_file(
+def test_a_release_from_a_checkout_without_the_compose_file_is_refused(
     strategy, deployment_config, environment, provisioners, remote_machine, ctx
 ):
     """
-    A checkout with no compose file of its own - a fresh clone - fetches the machine's with the
-    env file, writes it to the working directory, and deploys it unchanged.
+    The machine's compose file is never read back. A checkout without the working directory's -
+    a clone of a repository it was never committed to - is refused before anything is built or
+    fetched, and pointed at update, which renders it.
     """
     strategy.deploy(deployment_config, environment)
-    on_the_machine = remote_machine.files[MACHINE_COMPOSE]
     working = _working_compose(ctx)
     working.unlink()
+    deploys_before = len(remote_machine.deploys)
     provisioners.calls.clear()
 
-    strategy.release(deployment_config, environment)
+    with pytest.raises(InvalidArgument) as raised:
+        strategy.release(deployment_config, environment)
 
-    fetch = provisioners.find("run_playbook", "fetch_remote_files")
-    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV, MACHINE_COMPOSE]
-    assert working.read_text(encoding="utf-8") == on_the_machine
-    assert remote_machine.last_deploy["compose"] == on_the_machine
+    assert raised.value.details == {"environment": "prod", "path": str(working)}
+    assert "opsmith update --env prod" in (raised.value.hint or "")
+    assert provisioners.calls == []
+    assert len(remote_machine.deploys) == deploys_before
+
+
+def test_an_update_renders_a_compose_file_the_checkout_does_not_have(
+    strategy, deployment_config, environment, remote_machine, ctx
+):
+    """
+    A missing working-directory compose file counts as a change, so the update a refusal points
+    at renders it, writes it and deploys it even though the configuration did not change.
+    """
+    strategy.deploy(deployment_config, environment)
+    working = _working_compose(ctx)
+    working.unlink()
+
+    result = strategy.update(deployment_config, environment)
+
+    assert result.applied is True
+    assert result.changes["compose_modified"] == ["docker-compose.yml"]
+    assert working.read_text(encoding="utf-8") == remote_machine.files[MACHINE_COMPOSE]
 
 
 def test_a_release_asks_only_for_a_value_left_empty(
@@ -2413,7 +2208,7 @@ def test_env_vars_changes_only_the_given_key_and_recreates_only_what_reads_it(
         "ansible:run_playbook:docker_compose_health",
     ]
     fetch = provisioners.find("run_playbook", "fetch_remote_files")
-    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV, MACHINE_COMPOSE]
+    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV]
     deploy = provisioners.find("run_playbook", "docker_compose_deploy")
     assert "src_docker_compose" not in deploy["extra_vars"]
     assert "traefik_yml_content" not in deploy["extra_vars"]
@@ -2425,6 +2220,72 @@ def test_env_vars_changes_only_the_given_key_and_recreates_only_what_reads_it(
     assert result.keys_changed == ["STRIPE_KEY"]
     assert result.services_recreated == [SERVICE_SLUG]
     assert "sk_live_new" not in result.model_dump_json()
+
+
+def _with_a_slow_starting_api(ctx: OpsmithContext, remote_machine: FakeMachine) -> int:
+    """
+    Gives the working directory's compose file a healthcheck that takes longer to settle than the
+    machine's copy, so a test can tell which of the two a run waited on and judged.
+
+    :param ctx: The context whose working directory holds the file.
+    :param remote_machine: The machine holding the other copy.
+    :return: The health wait the working directory's file asks for.
+    """
+    working = _working_compose(ctx)
+    compose = yaml.safe_load(working.read_text(encoding="utf-8"))
+    compose["services"][SERVICE_SLUG]["healthcheck"] = {
+        "test": ["CMD", "true"],
+        "interval": "10s",
+        "timeout": "5s",
+        "retries": 5,
+        "start_period": "400s",
+    }
+    working.write_text(yaml.safe_dump(compose), encoding="utf-8")
+
+    expected = health_wait_seconds(working.read_text(encoding="utf-8"))
+    assert expected != health_wait_seconds(remote_machine.files[MACHINE_COMPOSE])
+    return expected
+
+
+def test_env_vars_reads_the_working_directorys_compose_file_and_fetches_only_the_env_file(
+    strategy, deployment_config, environment, interact, provisioners, remote_machine, ctx
+):
+    """
+    The machine's compose file is never read back: the env file is the only one fetched, and the
+    stack is waited on against the working directory's compose file.
+    """
+    _with_a_third_party_key(deployment_config, interact)
+    strategy.deploy(deployment_config, environment)
+    expected = _with_a_slow_starting_api(ctx, remote_machine)
+    provisioners.calls.clear()
+
+    strategy.set_env_vars(deployment_config, environment, {"STRIPE_KEY": "sk_live_new"})
+
+    fetch = provisioners.find("run_playbook", "fetch_remote_files")
+    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV]
+    health = provisioners.find("run_playbook", "docker_compose_health")
+    assert health["extra_vars"]["health_wait_max_s"] == expected
+
+
+def test_env_vars_from_a_checkout_without_the_compose_file_is_refused(
+    strategy, deployment_config, environment, interact, provisioners, ctx
+):
+    """
+    A checkout without the working directory's compose file is refused before the machine is
+    reached, and pointed at update.
+    """
+    _with_a_third_party_key(deployment_config, interact)
+    strategy.deploy(deployment_config, environment)
+    working = _working_compose(ctx)
+    working.unlink()
+    provisioners.calls.clear()
+
+    with pytest.raises(InvalidArgument) as raised:
+        strategy.set_env_vars(deployment_config, environment, {"STRIPE_KEY": "sk_live_new"})
+
+    assert raised.value.details == {"environment": "prod", "path": str(working)}
+    assert "opsmith update --env prod" in (raised.value.hint or "")
+    assert provisioners.calls == []
 
 
 def test_env_vars_leaves_the_working_directory_and_the_state_alone(
@@ -3053,21 +2914,22 @@ def test_a_service_the_plan_runs_twice_is_rendered_and_checked_with_two_containe
 
 
 def test_an_environment_without_a_plan_is_not_planned_by_its_next_update(
-    strategy, ctx, v1_deployed, remote_machine, provisioners, agent
+    strategy, ctx, running, remote_machine, provisioners, agent
 ):
     """
-    An environment created before capacity planning keeps running on the machine it has: its
-    first update asks the model for no estimate, records no plan, renders no replicas and
-    changes no machine.
+    An environment created before capacity planning keeps running on the machine it has: an
+    update for another reason - here a changed command - asks the model for no estimate, records
+    no plan, renders no replicas and changes no machine.
     """
-    _running_v1(ctx, v1_deployed, remote_machine, invented={})
+    running.services[0].command = ["gunicorn", "app:app"]
 
-    result = strategy.update(v1_deployed, v1_deployed.get_environment("prod"))
+    result = strategy.update(running, running.get_environment("prod"))
 
     assert result.applied is True
+    assert result.changes["services_modified"] == [SERVICE_SLUG]
     assert result.changes["capacity_modified"] == []
     assert CapacityEstimate not in _model_calls(agent)
-    assert _v1_state(ctx).capacity_plan is None
+    assert _running_state(ctx).capacity_plan is None
     assert "deploy:" not in remote_machine.last_deploy["compose"]
     assert "virtual_machine" not in {call["working_dir"].name for call in provisioners.calls}
 
@@ -3075,7 +2937,7 @@ def test_an_environment_without_a_plan_is_not_planned_by_its_next_update(
 def test_changing_the_workload_of_such_an_environment_plans_it_and_points_at_resize(
     strategy,
     ctx,
-    v1_deployed,
+    running,
     remote_machine,
     provisioners,
     agent,
@@ -3087,17 +2949,16 @@ def test_changing_the_workload_of_such_an_environment_plans_it_and_points_at_res
     the plan wanting a larger machine is a notice pointing at env resize, never a machine
     changed by update.
     """
-    _running_v1(ctx, v1_deployed, remote_machine, invented={})
     _answer_estimates_with(agent, _heavier(ram_gb=3.0))
-    environment = v1_deployed.get_environment("prod")
+    environment = running.get_environment("prod")
     environment.workload = WorkloadProfile(scale="medium")
 
-    result = strategy.update(v1_deployed, environment)
+    result = strategy.update(running, environment)
 
     assert result.applied is True
     assert result.changes["capacity_modified"] == ["workload"]
     assert _model_calls(agent).count(CapacityEstimate) == 1
-    state = _v1_state(ctx)
+    state = _running_state(ctx)
     assert state.capacity_plan is not None
     assert state.capacity_plan.plan.machines[0].instance_type == "t4g.large"
     assert state.require_virtual_machine().instance_type == "t4g.medium"
@@ -3106,19 +2967,18 @@ def test_changing_the_workload_of_such_an_environment_plans_it_and_points_at_res
 
 
 def test_declining_a_new_plan_leaves_the_environment_as_it_was(
-    strategy, ctx, v1_deployed, remote_machine, agent, interact
+    strategy, ctx, running, remote_machine, agent, interact
 ):
     """An update whose new plan is not agreed to builds nothing and deploys nothing."""
-    _running_v1(ctx, v1_deployed, remote_machine, invented={})
-    environment = v1_deployed.get_environment("prod")
+    environment = running.get_environment("prod")
     environment.workload = WorkloadProfile(scale="medium")
     interact.answers["env.capacity.confirm"] = False
 
-    result = strategy.update(v1_deployed, environment)
+    result = strategy.update(running, environment)
 
     assert result.applied is False
     assert remote_machine.deploys == []
-    assert _v1_state(ctx).capacity_plan is None
+    assert _running_state(ctx).capacity_plan is None
 
 
 # --- env resize ---------------------------------------------------------------------------------
@@ -3179,6 +3039,51 @@ def test_a_resize_changes_the_machine_in_place_and_redeploys_what_it_ran(
     machine = state.require_virtual_machine()
     assert (machine.instance_type, machine.cpu, machine.ram_gb) == ("t4g.large", 2, 8.0)
     assert state.deployed_services == snapshot
+
+
+def test_a_resize_reads_the_working_directorys_compose_file_and_fetches_only_the_env_file(
+    strategy,
+    deployment_config,
+    deployed_env,
+    provisioners,
+    remote_machine,
+    ctx,
+    interact,
+    _offer_a_larger_machine,
+):
+    """
+    The machine's compose file is never read back: the env file is the only one fetched, and the
+    resized stack is waited on against the working directory's compose file.
+    """
+    expected = _with_a_slow_starting_api(ctx, remote_machine)
+
+    strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
+    fetch = provisioners.find("run_playbook", "fetch_remote_files")
+    assert fetch["extra_vars"]["remote_files"] == [MACHINE_ENV]
+    health = provisioners.find("run_playbook", "docker_compose_health")
+    assert health["extra_vars"]["health_wait_max_s"] == expected
+
+
+def test_a_resize_from_a_checkout_without_the_compose_file_changes_nothing(
+    strategy, deployment_config, deployed_env, provisioners, ctx, interact, _offer_a_larger_machine
+):
+    """
+    A checkout without the working directory's compose file is refused before the machine is
+    planned or reached, so the machine keeps its type.
+    """
+    working = _working_compose(ctx)
+    working.unlink()
+
+    with pytest.raises(InvalidArgument) as raised:
+        strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
+    assert raised.value.details == {"environment": "prod", "path": str(working)}
+    assert provisioners.calls == []
+    state = MonolithicDeploymentState.load(
+        ctx.deployments_path / "environments" / "prod" / "state.yml"
+    )
+    assert state.require_virtual_machine().instance_type == "t4g.medium"
 
 
 def test_a_resize_that_does_not_come_up_has_still_changed_the_machine(

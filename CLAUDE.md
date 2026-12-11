@@ -64,10 +64,10 @@ and is the first thing a new user does.
 | Module | Holds |
 |--------|-------|
 | `cli/` | Everything that knows about a terminal: `app.py` (Typer assembly, global options, the error handler), `output.py` (renderers), `interaction.py` (`TerminalInteraction`), `state.py` (`CliState`), `flags.py` (the flag-to-answer table), `skill_refs.py` (the skill reference generator, here because it walks the Typer app), `agent_install.py` (where the skill goes in each harness), `commands/` (one per command, plus the `@requires` and `@no_model` declarations in its `__init__.py`) |
-| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `upgrade.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py` |
+| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py` |
 | `cloud_providers/` | AWS and GCP, plus the registry third parties plug into |
 | `deployment_strategies/` | `base.py` holds the shared steps; the `monolithic/` package composes them in `strategy.py`, `bindings.py` says what references resolve to on its one machine, and `compose.py` is the pure renderer from config, bindings and answers to a `ComposeBundle` |
-| `infra/` | `providers.py`, the registry of what Opsmith knows about each infrastructure provider: port, images, connection URL, the v1 secret env keys, accepted settings, sizing |
+| `infra/` | `providers.py`, the registry of what Opsmith knows about each infrastructure provider: port, images, connection URL, the credential env keys each image reads, accepted settings, sizing |
 | `infra_provisioners/` | Terraform and Ansible wrappers; the only code that shells out |
 | `templates/` | Terraform modules, Ansible playbooks and compose snippets, by step and provider |
 | `skill/` | The Agent Skill, shipped in the package: `SKILL.md` and four references, two of them generated. `opsmith agent install` copies this directory to `<skills-root>/opsmith/` |
@@ -220,17 +220,18 @@ Every value the stack reads comes from `required_answers(config)`: an infra pass
 and an env var with no `value` is asked for only when the machine's `.env` holds no value for it
 (`Interaction.supplied` is how a `--env-var` beats the machine's value, at a terminal too). Only
 `env create` and `update` render: `release` deploys the working directory's `docker-compose.yml`
-byte for byte with the new images, fetching the machine's only when there is no local copy, and
-leaves a notice pointing at `update` when the config has changed since. A value that is set is
-changed with `env vars`, which rewrites the machine's `.env` and redeploys with the machine's
-compose file kept, nothing pulled and `recreate: auto`, so only the services reading a changed
-key restart. The
+byte for byte with the new images, and leaves a notice pointing at `update` when the config has
+changed since. A value that is set is changed with `env vars`, which rewrites the machine's `.env`
+and redeploys without sending the compose file, nothing pulled and `recreate: auto`, so only the
+services reading a changed key restart. The machine's compose file is never read back: every
+deploy copies the working directory's to it byte for byte, so `release`, `env vars` and
+`env resize` read the local copy (`_local_compose`), and a checkout without one is refused with
+`INVALID_ARGUMENT` pointing at `update`, which counts a missing file as a compose change and
+renders it. The
 `.env` is written single-quoted by `env_file_text`, so Compose substitutes nothing in it, and is
 read back with `read_env_file`, which does not either. Mounted files are rendered outside the
 repository, under the environment's state directory. `state.yml` records
-`compose_renderer_version`; an older one, or none, counts the compose file as changed, and while
-there is none `update` runs the first-render check (`compose_drops`) against the machine's copy
-before deploying.
+`compose_renderer_version`; an older one, or none, counts the compose file as changed.
 
 Every deploy - `env create`, `update`, `release`, `env vars` - goes through `_deploy_and_judge`:
 `compose up` (`docker_compose_deploy`), then the init jobs, one `docker_compose_run` each (both
@@ -330,7 +331,7 @@ anything structural.
   ownership, the testing standard.
 - `docs/specs/` — nine phase specs. Phase 0 (headless core) is split into seven parts, `0a`–`0g`,
   each its own merge unit; its `README.md` is the index and records which acceptance criterion each
-  part proves. Phase 2 is split the same way, into eight parts, `2a`–`2h`.
+  part proves. Phase 2 is split the same way, into nine parts, `2a`–`2i`.
 - `docs/reference/` — how the system works today. Written in the present tense, maintained.
 
 A spec is written before the work and stops changing once it ships; do not amend one to match what
@@ -340,11 +341,12 @@ terminal implementation), `0e` (headless mode, the answer store, resume), `0f` (
 subcommands and typed results) and `0g` (provider questions and `env plan`) have all landed.
 **Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
-rendering) has landed in full and ships on its own as 0.8.0, ahead of phase 3, which ships as
-1.0.0: parts `2a` (schema v2 and the v1
-upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer), `2d`
-(deterministic deploys), `2e` (release and env values), `2f` (validation and init jobs), `2g`
-(capacity planning) and `2h` (image sources and the deploy flow). `env create` and `update` deploy the renderer's output and `release`
+rendering) shipped on its own as 0.8.0, ahead of phase 3, which ships as 1.0.0: parts `2a`
+(schema v2 and the v1 upgrade), `2b` (references, secrets and provider specs), `2c` (the compose
+renderer), `2d` (deterministic deploys), `2e` (release and env values), `2f` (validation and init
+jobs), `2g` (capacity planning) and `2h` (image sources and the deploy flow). Its last part, `2i`
+(removing the upgrade path), landed after 0.8.0 and ships in the next release: a version 1
+configuration is no longer read, and the machine's compose file is never read back. `env create` and `update` deploy the renderer's output and `release`
 deploys it again unrendered; every deploy runs its init jobs, waits for its healthchecks and is
 judged by a floor of facts and then the model. 2c's `compose render|diff|validate` commands were dropped, because a command every
 strategy shares should not be named for one strategy's artifact.

@@ -8,28 +8,23 @@ rules and a harness can check a repository without deploying anything.
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 from pydantic import ValidationError
 
-from opsmith.core.errors import InteractionCancelled, InvalidConfig
+from opsmith.core.errors import InvalidConfig
 from opsmith.core.render import validate_references
 from opsmith.core.results import ConfigIssue, ValidateResult
-from opsmith.core.upgrade import needs_upgrade, upgrade_config
 from opsmith.infra.providers import provider_spec
 from opsmith.types import (
     COMPATIBLE_PROVIDERS,
-    V1_BACKUP_FILENAME,
     DeploymentConfig,
     InfrastructureDependency,
     InfrastructureProviderEnum,
     ServiceInfo,
     ServiceTypeEnum,
 )
-
-if TYPE_CHECKING:
-    from opsmith.core.context import OpsmithContext
 
 #: Re-exported so the editors in ``opsmith setup`` and the ``config`` commands keep importing the
 #: issue and the result from the module whose rules produce them. They live in ``core/results.py``
@@ -41,7 +36,6 @@ __all__ = [
     "check_env_var_keys",
     "check_infra_deps",
     "check_service",
-    "confirm_config_upgrade",
     "config_document_text",
     "config_json_schema",
     "load_config_file",
@@ -51,19 +45,12 @@ __all__ = [
     "schema_to_markdown",
     "validate_config_data",
     "type_name",
-    "upgrade_config",
     "validate_config_file",
     "warn_incompatible_providers",
 ]
 
 #: What a volume name may be made of. It becomes part of a Docker volume name.
 VOLUME_NAME_PATTERN = re.compile(r"^[a-z0-9_]+$")
-
-#: The warning ``config validate`` gives a version 1 file, which is valid but not yet rewritten.
-V1_WARNING = (
-    "This is a version 1 configuration. It was upgraded in memory to version 2, and is rewritten"
-    f" as version 2 the next time Opsmith saves it, keeping the original as {V1_BACKUP_FILENAME}."
-)
 
 
 def _dotted_path(location: Tuple[Any, ...], prefix: str = "") -> str:
@@ -366,7 +353,7 @@ def check_env_var_keys(config: DeploymentConfig) -> List[ConfigIssue]:
     so a key has one value however many services declare it. Two services whose ``DATABASE_URL``
     point at different instances would both get whichever was written last.
 
-    Only ``value`` is compared. A version 1 configuration has no values, so it always passes.
+    Only ``value`` is compared.
 
     :param config: The parsed configuration.
     :return: One issue per declaration that disagrees with the first one, at its value.
@@ -460,9 +447,6 @@ def validate_config_data(data: Any) -> ValidateResult:
     """
     Validates an already parsed deployment configuration document.
 
-    A version 1 document is upgraded first, as loading it would be, and is valid with a warning
-    saying so: a v1 project has to keep validating without edits.
-
     :param data: What the YAML parsed to.
     :return: The errors and warnings found.
     """
@@ -471,11 +455,6 @@ def validate_config_data(data: Any) -> ValidateResult:
             ok=False,
             errors=[ConfigIssue(path="", message="Configuration must be a YAML mapping.")],
         )
-
-    warnings: List[ConfigIssue] = []
-    if needs_upgrade(data):
-        data = upgrade_config(data)
-        warnings.append(ConfigIssue(path="schema_version", message=V1_WARNING))
 
     try:
         config = DeploymentConfig(**data)
@@ -486,7 +465,7 @@ def validate_config_data(data: Any) -> ValidateResult:
     errors += check_infra_deps(config.infra_deps, prefix="infra_deps")
     errors += validate_references(config)
     errors += check_env_var_keys(config)
-    warnings += warn_incompatible_providers(config.infra_deps, prefix="infra_deps")
+    warnings = warn_incompatible_providers(config.infra_deps, prefix="infra_deps")
     return ValidateResult(ok=not errors, errors=errors, warnings=warnings)
 
 
@@ -533,12 +512,12 @@ def load_config_file(path: Path) -> DeploymentConfig:
             details={"path": str(path), "errors": [issue.model_dump() for issue in result.errors]},
         )
 
-    return DeploymentConfig(**upgrade_config(yaml.safe_load(path.read_text())))
+    return DeploymentConfig(**yaml.safe_load(path.read_text()))
 
 
 def config_document_text(config: DeploymentConfig) -> str:
     """
-    The configuration as ``opsmith config show`` prints it: upgraded, normalised, every field.
+    The configuration as ``opsmith config show`` prints it: normalised, every field.
 
     It is also what the model reads when it judges a deploy, so what it names in the
     configuration is what a person sees there.
@@ -547,42 +526,6 @@ def config_document_text(config: DeploymentConfig) -> str:
     :return: Its YAML text.
     """
     return yaml.dump(config.model_dump(mode="json"), indent=2, sort_keys=False)
-
-
-def confirm_config_upgrade(ctx: "OpsmithContext", config: DeploymentConfig):
-    """
-    Asks whether a version 1 configuration may be rewritten as version 2, before a run that will
-    save it does anything.
-
-    It is asked up front rather than at the save because every save comes after the work: an
-    environment is saved once it is deployed, and a destroyed one once it is torn down. Declining
-    there would leave the cloud and the file disagreeing; declining here leaves both untouched.
-
-    :param ctx: The run's context, whose interaction asks.
-    :param config: The configuration the run loaded.
-    :raises InteractionCancelled: The upgrade was declined, so the run stops before it starts.
-    :raises MissingAnswerError: A headless run was not told, through ``config.upgrade``.
-    """
-    if not config.needs_upgrade_confirmation:
-        return
-
-    question = (
-        "deployments.yml is a version 1 configuration. Rewrite it as version 2, keeping the"
-        f" original as {V1_BACKUP_FILENAME}?"
-    )
-    upgrade = ctx.interact.confirm(
-        "config.upgrade",
-        question,
-        details={"backup": str(ctx.deployments_path / V1_BACKUP_FILENAME)},
-        default=True,
-    )
-    if not upgrade:
-        cancelled = InteractionCancelled("config.upgrade", question)
-        cancelled.hint = (
-            "Nothing was changed. Run again and accept the upgrade, or pass"
-            " --answer config.upgrade=true."
-        )
-        raise cancelled
 
 
 def config_json_schema() -> Dict:

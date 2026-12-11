@@ -28,12 +28,7 @@ from opsmith.core.capacity import (
     collect_workload,
     workload_questions,
 )
-from opsmith.core.config import (
-    ConfigIssue,
-    confirm_config_upgrade,
-    parse_infra_deps,
-    parse_service,
-)
+from opsmith.core.config import ConfigIssue, parse_infra_deps, parse_service
 from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import (
     DockerFailed,
@@ -316,7 +311,6 @@ def run_setup(ctx: OpsmithContext) -> SetupResult:
             # user just declined to change, and would touch its timestamp for no reason.
             ctx.events.log(STEP_SETUP, "Exiting setup.")
             return reported(ctx, _setup_result(ctx, deployment_config, dockerfiles=[]))
-        confirm_config_upgrade(ctx, deployment_config)
     else:
         ctx.events.step(STEP_SETUP, "No existing deployment configuration found.")
         app_name = ctx.interact.ask(
@@ -818,8 +812,6 @@ def create_environment(
     :param deploy: Whether to deploy the environment, or only write it to the configuration.
     :return: What was created.
     """
-    confirm_config_upgrade(ctx, deployment_config)
-
     selected_provider = ctx.interact.select(
         "env.cloud_provider",
         "Select the cloud provider for deployment",
@@ -1122,7 +1114,6 @@ def update(
     :raises InvalidArgument: A workload value given is not one the field accepts.
     """
     environment = deployment_config.get_environment(environment_name)
-    confirm_config_upgrade(ctx, deployment_config)
     bind_environment(ctx, environment_name)
 
     domain_email, domains = collect_domain_configuration(ctx, deployment_config, environment)
@@ -1370,7 +1361,6 @@ def destroy_environment(
         asked to confirm the deletion did not.
     """
     environment = deployment_config.get_environment(environment_name)
-    confirm_config_upgrade(ctx, deployment_config)
     bind_environment(ctx, environment_name)
 
     typed = ctx.interact.ask(

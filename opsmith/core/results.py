@@ -140,7 +140,7 @@ class ConfigSchemaResult(OperationResult):
 class ConfigShowResult(OperationResult):
     """The deployment configuration, as Opsmith reads it."""
 
-    config: Dict = Field(..., description="The configuration, upgraded and normalised.")
+    config: Dict = Field(..., description="The configuration, normalised.")
 
 
 class DockerfileCheck(BaseModel):

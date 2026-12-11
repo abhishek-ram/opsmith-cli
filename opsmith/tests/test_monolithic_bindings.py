@@ -1,9 +1,9 @@
 """What references resolve to when everything runs on one machine.
 
-The env keys are what matters most here. An environment deployed before schema version 2 holds
-its infrastructure credentials in the machine's ``.env`` under the keys the version 1 snippets
-used, and its database was initialised with them. These tests pin those keys, and show an
-upgraded version 1 configuration binding to the credentials its ``.env`` already holds.
+The env keys are what matters most here. A deployed environment holds its infrastructure
+credentials in the machine's ``.env`` under the keys the provider's image reads, and its database
+was initialised with them. These tests pin those keys, and show a configuration binding to the
+credentials a deployed ``.env`` already holds.
 """
 
 from io import StringIO
@@ -13,7 +13,6 @@ import pytest
 from dotenv import dotenv_values
 
 from opsmith.core.render import MissingValues, resolve_env_vars
-from opsmith.core.upgrade import upgrade_config
 from opsmith.deployment_strategies.monolithic.bindings import (
     infra_binding,
     infra_env_keys,
@@ -55,8 +54,8 @@ def _environment() -> DeploymentEnvironment:
     )
 
 
-def test_the_default_instance_keeps_the_v1_keys():
-    """An instance named after its provider stores its credentials where v1 stored them."""
+def test_the_default_instance_keeps_the_keys_its_image_reads():
+    """An instance named after its provider stores its credentials under the image's own keys."""
     assert infra_env_keys(_dependency(InfrastructureProviderEnum.POSTGRESQL)) == {
         "POSTGRES_PASSWORD": "password"
     }
@@ -213,29 +212,42 @@ def test_the_context_binds_services_domains_and_names():
     assert (context.env, context.app) == ("dev", "acme-app")
 
 
-def test_an_upgraded_v1_configuration_binds_to_the_credentials_it_already_has():
+def test_a_configuration_binds_to_the_credentials_its_env_file_already_holds():
     """
-    A v1 configuration with postgres and rabbitmq, upgraded in memory, binds to the credentials
-    the machine's .env holds under the v1 keys, so a service whose DATABASE_URL is
+    A configuration with postgres and rabbitmq binds to the credentials a deployed machine's .env
+    holds under the keys the images read, so a service whose DATABASE_URL is
     {{ infra.postgresql.url }} reaches the database with the password it was initialised with.
     """
-    v1_document = {
+    document = {
+        "schema_version": 2,
         "app_name": "Acme App",
         "app_name_slug": "acme-app",
         "services": [
             {
                 "name_slug": "api",
                 "language": "python",
-                "service_type": "BACKEND_API",
+                "service_type": "WEB_SERVICE",
                 "service_port": 8000,
+                "routes": [{"path_prefix": "/", "port": 8000}],
+                "depends_on": ["postgresql", "rabbitmq"],
             }
         ],
         "infra_deps": [
-            {"dependency_type": "DATABASE", "provider": "postgresql", "version": "16"},
-            {"dependency_type": "MESSAGE_QUEUE", "provider": "rabbitmq", "version": "3"},
+            {
+                "instance": "postgresql",
+                "dependency_type": "DATABASE",
+                "provider": "postgresql",
+                "version": "16",
+            },
+            {
+                "instance": "rabbitmq",
+                "dependency_type": "MESSAGE_QUEUE",
+                "provider": "rabbitmq",
+                "version": "3",
+            },
         ],
     }
-    config = DeploymentConfig(**upgrade_config(v1_document))
+    config = DeploymentConfig(**document)
     fetched_env_file = (
         'POSTGRES_PASSWORD="initial-pw"\n'
         'RABBITMQ_DEFAULT_USER="llm-user"\n'

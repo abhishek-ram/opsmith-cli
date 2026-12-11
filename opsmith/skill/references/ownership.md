@@ -29,7 +29,7 @@ Both are committed to the repository. They are the whole of what a person wrote.
 |---|---|
 | `.opsmith/environments/<env>/<module>/` | Terraform and Ansible working directories, one per module. |
 | `.opsmith/environments/<env>/<module>/*.tf`, `*.yml`, `ansible.cfg` | Copied from the package on every run. |
-| `.opsmith/environments/<env>/docker_compose_deploy/docker-compose.yml` | `Monolithic` only: the compose file, rendered from the configuration by `env create` and `update`. It holds no values: each one is read from the env file on the machine. |
+| `.opsmith/environments/<env>/docker_compose_deploy/docker-compose.yml` | `Monolithic` only: the compose file, rendered from the configuration by `env create` and `update`. It holds no values: each one is read from the env file on the machine. `release`, `env vars` and `env resize` read it and never the machine's copy, so commit it; a checkout without it is pointed at `update`. |
 
 **Do not edit anything here.** The next run overwrites it, so an edit is not so much forbidden as
 futile. There is no override mechanism in this release; one arrives with the customization layer.

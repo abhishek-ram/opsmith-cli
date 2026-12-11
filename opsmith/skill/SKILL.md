@@ -111,18 +111,12 @@ Then, as the work continues:
 - `opsmith --output json run --env dev --service api -- python manage.py migrate` — run a one-off
   command on a deployed service. Read [the exception](#the-one-exception-opsmith-run) first.
 
-**The first `update` of an environment deployed by an Opsmith before 1.0** - every one of which is
-`Monolithic`, the only strategy there was - renders its compose file from the configuration for
-the first time, even if the configuration did not change. Until then the model wrote that file,
-and it may set things the configuration never declared. The
-update can stop twice, and each stop is an ordinary exit 3:
-
-1. On `envvar.<KEY>`, for an env var the configuration declares that the machine has no value for.
-2. On `update.confirm_compose_upgrade`, when the render would drop something the deployed file
-   sets: an env var, a volume, a command. `error.details.compose_drops` lists each one by service.
-   To keep an env var, declare its key in `deployments.yml` with no `value` and run `update`
-   again: the value the machine holds is kept, without a question. Show the user the rest before
-   answering `--answer update.confirm_compose_upgrade=true`.
+**The compose file an environment runs lives in the repository**, at
+`.opsmith/environments/<env>/docker_compose_deploy/docker-compose.yml`. `env create` and `update`
+render it there and every deploy copies it to the machine unchanged; the machine's copy is never
+read back. `release`, `env vars` and `env resize` read it, so in a checkout without it they exit 2
+with the path in `error.details.path`: run `opsmith update --env <env>`, which renders it even when
+the configuration has not changed. Commit that directory after `env create` and `update`.
 
 ### Every envelope looks like this
 
@@ -173,8 +167,8 @@ back with `--answers`. Anything still to be answered is written commented out, s
 cannot silently count as an empty answer.
 
 **There is no flag that says yes to everything, by design.** Anything irreversible is approved by
-naming it: `--answer delete.confirm=DELETE`, `--answer update.confirm_infra_changes=true`,
-`--answer update.confirm_compose_upgrade=true`. `--accept-defaults` refuses those keys outright.
+naming it: `--answer delete.confirm=DELETE`, `--answer update.confirm_infra_changes=true`.
+`--accept-defaults` refuses those keys outright.
 
 ## Writing deployments.yml yourself
 
@@ -295,13 +289,7 @@ environments: []
   generated once per environment. A key someone else issued gets no `value` and
   `is_secret: true`, and is asked for. When you are not sure, give it no `value`: asking costs
   one question, while a generated key someone else had to issue breaks the app.
-- A file with no `schema_version` is version 1, written by an older Opsmith, and uses the old
-  types (`BACKEND_API`, `FULL_STACK`, `BACKEND_WORKER`, `FRONTEND`). You do not need to convert
-  it: Opsmith upgrades it in memory whenever it reads it, and the next command that saves it
-  (`setup`, `env create`, `update`, `destroy`) rewrites it as version 2, keeping the original as
-  `.opsmith/deployments.v1.bak.yml`. That command first asks `config.upgrade`, so a headless run
-  needs `--answer config.upgrade=true`. Never change an existing `name_slug` while editing: it
-  names things that are already deployed.
+- Never change an existing `name_slug` while editing: it names things that are already deployed.
 - `is_secret: true` marks a value that is asked for as a secret: it is never written into the
   repository, but kept outside the tree and in the deployed environment. A value that reads an infrastructure
   password or calls `secret()` is treated as a secret without it.
@@ -431,7 +419,6 @@ Do not reach for these; they do not exist yet, and a command that does not exist
 - [references/references.md](references/references.md) — what an env value can refer to, when a
   secret gets `secret()`, and what validation refuses.
 - [references/workflows.md](references/workflows.md) — worked examples: a new project, a release,
-  a configuration change, changing a value that is set, the first update after upgrading, a
-  failure.
+  a configuration change, changing a value that is set, a failure.
 - [references/ownership.md](references/ownership.md) — what is yours, what is Opsmith's, and what
   never enters the repository.

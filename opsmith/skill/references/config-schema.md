@@ -7,7 +7,7 @@ Describes the deployment config for the repository, listing all services.
 |---|---|---|---|---|
 | `services` | ServiceInfo[] | no |  | A list of services identified in the repository. |
 | `infra_deps` | InfrastructureDependency[] | no |  | A list of consolidated infrastructure dependencies required by all services. |
-| `schema_version` | integer | no | `2` | The version of this file's schema. A file without one is version 1, which is upgraded in memory when it is read and rewritten as version 2 on the next save. |
+| `schema_version` | integer | no | `2` | The version of this file's schema. |
 | `app_name` | string | yes |  | The name of the application. |
 | `app_name_slug` | string | yes |  | The slugified name of the application. |
 | `environments` | DeploymentEnvironment[] | no |  | A list of deployment environments. |

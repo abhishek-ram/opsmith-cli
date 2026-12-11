@@ -371,7 +371,6 @@ def build_prompt(
     compose_yaml: str,
     configuration_text: str,
     command: DeployCommand,
-    rendered: bool,
 ) -> str:
     """
     Writes what the model reads to judge a deploy.
@@ -381,8 +380,6 @@ def build_prompt(
     :param compose_yaml: The compose file that was deployed.
     :param configuration_text: The configuration, as ``opsmith config show`` prints it.
     :param command: The command that deployed.
-    :param rendered: Whether the compose file was rendered from the configuration. One deployed
-        before rendering existed was written by the model and is replaced by the next ``update``.
     :return: The prompt.
     """
     notes = []
@@ -401,11 +398,6 @@ def build_prompt(
         notes.append(
             "The machine was just stopped, changed to another type and started again, so every"
             " container has restarted once; a single restart is expected and is not a failure."
-        )
-    if not rendered:
-        notes.append(
-            "This compose file was written before Opsmith rendered compose files from the"
-            " configuration; the next `opsmith update` replaces it with a rendered one."
         )
 
     return DEPLOY_VALIDATION_PROMPT_TEMPLATE.format(

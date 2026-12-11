@@ -427,7 +427,7 @@ The deployment configuration, as Opsmith reads it.
 |---|---|---|---|---|
 | `notices` | Notice[] | no |  | What the run told the user while it worked. |
 | `next_steps` | string[] | no |  | What the user or the driver should do next. |
-| `config` | object | yes |  | The configuration, upgraded and normalised. |
+| `config` | object | yes |  | The configuration, normalised. |
 
 ## DestroyResult
 

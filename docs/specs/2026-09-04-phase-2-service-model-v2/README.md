@@ -2,10 +2,10 @@
 
 **Goal:** the config describes services in a strategy-neutral way, including prebuilt images, and the monolithic strategy renders docker-compose, env files and mounted files deterministically, with the model reserved for judgment: estimating what the expected workload needs, and judging whether a deployment came up and, when it did not, where the fix belongs.
 **Depends on:** phase 0.
-**Size:** XL, split into eight parts.
+**Size:** XL, split into nine parts.
 **Ships as:** 1.0.0 (schema version 2), released once every part has landed, in the same release as phase 3.
 
-This phase is specified as eight part documents. Each part is a merge unit: it lands on `main` on its own, with green tests. After every part a v1 project still loads, validates and deploys (acceptance criterion 1), and no part can lose an existing environment's data or credentials. Parts are not releases: 1.0.0 ships once 2h has landed, together with phase 3.
+This phase is specified as nine part documents. Each part is a merge unit: it lands on `main` on its own, with green tests. After every part a v1 project still loads, validates and deploys (acceptance criterion 1), and no part can lose an existing environment's data or credentials. Parts are not releases: 1.0.0 ships once 2h has landed, together with phase 3.
 
 | Part | Spec | Depends on | Size |
 |------|------|------------|------|
@@ -17,6 +17,7 @@ This phase is specified as eight part documents. Each part is a merge unit: it l
 | 2f | [Validation and init jobs](2f-validation-repair-and-init-jobs.md) | 2d | M |
 | 2g | [Capacity planning](2g-capacity-planning.md) | 2c | L |
 | 2h | [Image sources and the deploy flow](2h-image-sources-and-deploy-flow.md) | 2d, 2g | S |
+| 2i | [Removing the upgrade path](2i-removing-the-upgrade-path.md) | 2h | S |
 
 2e and 2f can be built in parallel once 2d has landed. 2g needs only 2c, so it can be built alongside 2d, 2e and 2f.
 
@@ -30,6 +31,7 @@ graph LR
   C --> G[2g Capacity planning]
   D --> H[2h Image sources]
   G --> H
+  H --> I[2i Removing the upgrade path]
 ```
 
 ## Scope
@@ -42,6 +44,7 @@ graph LR
 6. Deploy flow changes: registry and build only when something is buildable. (2h)
 7. In-memory upgrade of v1 configs. (2a)
 8. An `env vars` command that changes env values without a release, since `release` and `update` no longer ask for values that are already set. (2d, 2e)
+9. Removing the upgrade path once every environment deployed before the phase has been upgraded, and reading only the repository's compose file. (2i)
 
 ## Non-goals
 
@@ -84,6 +87,8 @@ Splitting the phase leaves a few stretches where one part has landed and the par
 | 19 | `update` asks only for env values that are empty or not yet in the machine's `.env`; a value already set is kept, and one given with `--env-var` is applied | 2d |
 | 20 | On an environment deployed before this phase, with the config unchanged, the first `update` reports the compose file as its only change and renders it, and a second `update` reports no changes | 2d |
 | 21 | On an environment deployed before this phase whose compose file sets an env var the config does not declare, the first `update` lists it and asks `update.confirm_compose_upgrade` before deploying, and a headless run stops with exit 3 and the list in `details`. Once the key is declared in `deployments.yml`, the check passes and the value in the machine's `.env` is kept without a prompt | 2d |
+| 22 | A `deployments.yml` without `schema_version` is read as version 2, and nothing asks `config.upgrade` or `update.confirm_compose_upgrade`. This withdraws criteria 1, 7, 20 and 21 | 2i |
+| 23 | `release`, `env vars` and `env resize` read only the working directory's compose file, and in a checkout without it fail with `INVALID_ARGUMENT` pointing at `update`, which renders the missing file with the config unchanged. This withdraws the fetch in criterion 16 | 2i |
 
 ## Compatibility with existing environments
 
@@ -258,3 +263,7 @@ Change detection reports changed fields under a new `fields_modified` key, as `s
 **`destroy` takes the region's registry with the last environment in it**, whether or not that environment recorded one. The registry is per region, so an image-only environment destroyed last would otherwise leave behind the one an earlier environment set up. When the environment recorded no registry, the registry is described by its own Terraform output.
 
 **The code and the tests are where they already were.** The strategy changes are in `monolithic/strategy.py`, not `monolithic.py`, as for every part since 2b. The image-only `env create`, `release`, `update` and `destroy` tests and the certificate-wait tests are in `test_monolithic_strategy.py`, for the fixtures. The DNS check has a new `test_dns.py`. The README already showed an image source in its `source` row, since 2a, and gains a sentence on what not building anything means.
+
+### 2i: no deviations from [the spec](2i-removing-the-upgrade-path.md)
+
+The spec was written together with the change rather than before it, once the only environment deployed before this phase had run its first `update` on 0.8.0, so the two agree. The part lands after the phase shipped as 0.8.0, and ships in the next release. Of the [compatibility invariants](#compatibility-with-existing-environments), the volume names, the secret keys, the start ordering, the kept env values, Traefik's certificates and the capacity rule all still hold for every deployed environment. Only the upgrade of the deployed snapshots in invariant 6, and the first-render check below the list, are gone.

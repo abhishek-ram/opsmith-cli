@@ -5,6 +5,28 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Part [2i](docs/specs/2026-09-04-phase-2-service-model-v2/2i-removing-the-upgrade-path.md),
+the last of phase 2: the upgrade path from version 1 goes, now that every environment deployed
+before 0.8.0 has been upgraded.
+
+### Changed
+
+- `release`, `env vars` and `env resize` read the compose file only from the working directory,
+  `.opsmith/environments/<env>/docker_compose_deploy/`, and never fetch the machine's copy. A
+  checkout without that file is refused with `INVALID_ARGUMENT` and pointed at `update`, which now
+  renders a missing file even when the configuration has not changed. Commit the directory after
+  `env create` and `update`.
+
+### Removed
+
+- The upgrade of a version 1 `deployments.yml`, the `config.upgrade` question and the
+  `deployments.v1.bak.yml` backup. A file without `schema_version` is read as version 2.
+- The first-render check of an environment deployed before 0.8.0, and with it the
+  `update.confirm_compose_upgrade` question.
+- Reading a static site's build-time values from a `state.yml` written before 0.6.0.
+
 ## [0.8.0] - 2026-12-11
 
 Service model v2 and deterministic rendering, phase 2 of the

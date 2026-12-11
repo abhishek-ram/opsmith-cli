@@ -239,7 +239,6 @@ def test_the_prompt_shows_the_facts_the_files_and_what_the_floor_has_decided():
         "services:\n  api:\n    image: app\n",
         "services:\n- name_slug: api\n",
         "env create",
-        rendered=True,
     )
 
     assert "api | running | unhealthy | exit 0 | restarts 2" in prompt
@@ -251,7 +250,7 @@ def test_the_prompt_shows_the_facts_the_files_and_what_the_floor_has_decided():
 
 def test_the_prompt_says_nothing_has_failed_yet_when_the_floor_has_not():
     """Without a failed service, nothing tells the model the deploy has already failed."""
-    prompt = build_prompt(_facts(), {}, "services: {}\n", "services: []\n", "release", True)
+    prompt = build_prompt(_facts(), {}, "services: {}\n", "services: []\n", "release")
 
     assert "already show" not in prompt
 
