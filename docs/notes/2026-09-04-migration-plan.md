@@ -10,8 +10,8 @@ The specs live in [`../specs/`](../specs/), one per phase:
 |------:|------|------------|------|----------|
 | 0 | [Headless core](../specs/2026-09-04-phase-0-headless-core/) | – | L | 0.5.0, shipped |
 | 1 | [Coding-harness integration](../specs/2026-09-04-phase-1-harness-integration.md) | 0 | M | 0.6.0 |
-| 2 | [Service model v2 and deterministic rendering](../specs/2026-09-04-phase-2-service-model-v2/) | 0 | XL | 1.0.0 |
-| 3 | [Customization layer](../specs/2026-09-04-phase-3-customization.md) | 0, 2 | M | 1.0.0, with phase 2 |
+| 2 | [Service model v2 and deterministic rendering](../specs/2026-09-04-phase-2-service-model-v2/) | 0 | XL | 0.8.0 |
+| 3 | [Customization layer](../specs/2026-09-04-phase-3-customization.md) | 0, 2 | M | 1.0.0 |
 | 4 | [Remote state and config sync](../specs/2026-09-04-phase-4-remote-state.md) | 0; 3 recommended first | M | 1.1.0 |
 | 5 | [Recipes](../specs/2026-09-04-phase-5-recipes.md) | 2, 3, 4 | L | 1.2.0 |
 | 6 | [Agentic repo analysis](../specs/2026-09-04-phase-6-agentic-analysis.md) | 0, 2 | M | 1.3.0 |
@@ -22,7 +22,7 @@ Phase 0 is specified as seven parts inside [its spec folder](../specs/2026-09-04
 
 **The phases were renumbered on 2026-09-20**, when harness integration moved from last to first. A phase number is its position here, so moving the work meant moving the number; the map from the old numbers is under [renumbering](#renumbering), and the shipped phase 0 specs still use the old ones.
 
-Sizes are relative effort, not dates. Phases 4 and 6 can run in parallel with their neighbours once their dependencies have landed. Phases 2 and 3 ship in one release: the first `release` or `update` after upgrading overwrites compose files edited on the machine, and phase 3 provides the override file where those edits belong.
+Sizes are relative effort, not dates. Phases 4 and 6 can run in parallel with their neighbours once their dependencies have landed. Phases 2 and 3 were planned as one release, because the first `update` after upgrading overwrites a compose file edited on the machine, and phase 3 provides the override file where those edits belong. Phase 2 ships on its own as 0.8.0, whose changelog warns about that overwrite; 1.0.0 follows with phase 3.
 
 Harness integration goes first because almost all of it is already possible: the skill is instructions, its two generated references come from the Typer app and the pydantic schema that phase 0 already exposes, and the installer is file copying. What it cannot describe yet — the ownership manifest, the reference grammar, recipes, the template registry — is added by the phase that builds each one, under [definition of done](#definition-of-done-for-a-phase). The alternative was shipping the agent surface last, which would mean the tool spent its whole 0.x series being the thing agents could not drive.
 

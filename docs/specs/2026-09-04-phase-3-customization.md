@@ -3,7 +3,7 @@
 **Goal:** every file opsmith uses to deploy can be customized inside the client repository, per project or per environment, without breaking upgrades, and the ownership of every path under `.opsmith/` is defined in code so people and coding agents know what they may edit.
 **Depends on:** phase 0 (context, CLI contract), phase 2 (deterministic rendering, `files`).
 **Size:** M.
-**Ships as:** 1.0.0, in the same release as phase 2.
+**Ships as:** 1.0.0. Phase 2 was to ship in the same release, and ships before it as 0.8.0.
 
 ## Scope
 

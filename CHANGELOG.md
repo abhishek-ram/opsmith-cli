@@ -4,6 +4,132 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-11
+
+Service model v2 and deterministic rendering, phase 2 of the
+[migration to 1.0](docs/notes/2026-09-04-migration-plan.md). The model no longer writes the
+compose file: Opsmith renders it from `deployments.yml`. The model is kept for judgment:
+estimating what a workload needs, and deciding whether a deploy came up. Phase 2 was planned to
+ship together with phase 3 as 1.0.0. It ships on its own, and 1.0.0 follows with phase 3.
+
+**Read this before upgrading an environment whose compose file was edited on the machine.**
+The first `opsmith update` after upgrading replaces the machine's `docker-compose.yml` with one
+rendered from the configuration, and every `release` and `update` after it deploys the rendered
+file. An edit made by hand to the file on the machine is lost at that point. The override file
+where such edits belong comes with phase 3 and is not in this release. Before it deploys its
+first render, `update` compares it with the machine's file and lists anything the render would
+drop. A terminal asks `update.confirm_compose_upgrade`; a headless run stops with exit 3 and the
+list in `error.details`. Declaring what it lists in `deployments.yml` makes the check pass. The
+replaced file is backed up beside the new one, as every deploy has done since 0.7.1.
+
+### Added
+
+- **Schema version 2 for `deployments.yml`.** Each service has a `source`. The default,
+  `{kind: build}`, builds `.opsmith/docker/<slug>/Dockerfile`; `{kind: image, image, tag,
+  platforms}` runs a published image. A service also has `routes`, `ports`, `volumes`, `files`,
+  `command`, `entrypoint`, `healthcheck`, `resources`, `init_jobs` and `depends_on`. Each
+  infrastructure dependency has an `instance` name and `settings`. `opsmith config schema
+  --format markdown` prints every field.
+- **References in env var values and mounted files.** A `value` can refer to what is deployed,
+  as `{{ infra.postgresql.url }}`, `{{ services.api.host }}` or `{{ domains.api }}`, and is
+  resolved at deploy time. `{{ secret(32, format='urlsafe') }}` is generated once per
+  environment. `opsmith config validate` checks every reference and reports the path of each
+  one that does not resolve.
+- **Services that run a published image need no registry and no build.** When no service is
+  built from the repository, `env create` sets up no container registry and builds nothing. The
+  first `update` that builds a service from the repository sets one up. An image's `platforms`
+  decide which machine architectures the capacity plan may choose.
+- **Init jobs.** A service's `init_jobs`, such as a migration, run in a new container once the
+  stack is up and before the deploy is judged. A job with `when: every_release`, the default,
+  runs on `env create`, `release` and `update`. One with `when: first_deploy` runs on
+  `env create` only. A job that fails fails the deploy.
+- **Every deploy is judged.** Each deploy waits for the healthchecks, then fails any service
+  that exited, keeps restarting, is unhealthy or is missing, whatever the model says. The model
+  judges the rest. A deploy that did not come up fails with `DEPLOY_UNHEALTHY` (exit 4), at a
+  terminal too. `error.details` carries the logs, the model's `reason`, and `fix_in`: whether
+  the fix belongs in the `config`, the `application`, the `dockerfile`, an `env_value` or
+  `opsmith`. Nothing is repaired automatically.
+- **`opsmith env vars --env NAME [--env-var KEY=VALUE]...`** changes values an environment
+  already holds, without a build or a render. Only the services that read a changed key are
+  recreated, and the result is judged like any deploy. A key whose `value` the configuration
+  sets, or a key it does not declare, is refused with `INVALID_ARGUMENT`. Without `--env-var`,
+  a terminal asks each value again, offering the current one.
+- **Capacity planning.** `env create` asks how many people use the environment on a busy day
+  (`--workload-scale`: `small`, `medium`, `large` or `xlarge`), and whether it must keep serving
+  if a machine fails (`--availability`: `single` or `high`). The model estimates what the
+  services need. Opsmith then chooses the cheapest machine type that fits, by the provider's
+  prices, and shows the plan for `env.capacity.confirm` before anything is created. A plan that
+  no machine on offer can meet fails with `CAPACITY_UNSATISFIABLE` (exit 2). The estimate's
+  baseline `resources` are written into the services that had none. `update` plans again when
+  the services, the infrastructure or the workload change, and says when another machine type
+  would fit. `--workload-scale` and `--availability` on `update` change the workload.
+- **`opsmith env resize --env NAME [--instance-type TYPE]`** moves the machine, in place, to
+  the type its plan chose or to another type of the same architecture. It refuses any
+  Terraform plan that would replace the machine. The `deploy` menu gains `env vars` and
+  `env resize`.
+- **A machine keeps its address across a resize**, through an Elastic IP on AWS and a reserved
+  static address on GCP. An existing environment gets one on its first `env resize`, and the
+  run then waits for its DNS records to point at the new address.
+
+### Changed
+
+- **The compose file is rendered from the configuration.** `env create` and `update` render it
+  deterministically, along with the proxy's config, the `.env` and the mounted files. The model
+  no longer writes it.
+- **`release` renders nothing.** It deploys the working directory's
+  `.opsmith/environments/<env>/docker_compose_deploy/docker-compose.yml` byte for byte with the
+  images it built, and fetches the machine's copy only when there is no local one. A
+  configuration change reaches the environment only through `update`. A release made after one
+  leaves a notice pointing at `update`.
+- **`release` and `update` ask only for env values that are empty or new.** A value that is
+  already set is kept, and is changed with `env vars`. A value given with `--env-var` is always
+  applied. An `update` that finds no configuration change says which `--env-var` values it did
+  not apply, rather than ignoring them silently.
+- **A version 1 `deployments.yml` is upgraded whenever it is read.** The first command that
+  saves it (`setup`, `env create`, `update` or `destroy`) writes version 2 and keeps the
+  original as `.opsmith/deployments.v1.bak.yml`. It asks `config.upgrade` first; a headless run
+  passes `--answer config.upgrade=true`. `BACKEND_API` and `FULL_STACK` become `WEB_SERVICE`,
+  `BACKEND_WORKER` becomes `WORKER`, and `FRONTEND` becomes `STATIC_SITE`.
+- **The instance type is no longer picked from a list.** The capacity plan chooses it, and
+  `--instance-type` overrides the plan.
+- **The `.env` on the machine is written single-quoted, so Compose substitutes nothing in it.**
+  A v1 `.env` was double-quoted, so a value holding a bare `$` was being substituted; from its
+  environment's first `update` it is deployed as written. A value holding a backslash before
+  another backslash, a quote or the end of the value is refused with `INVALID_ARGUMENT`.
+- **Infrastructure services no longer publish ports on the machine.** Services reach them over
+  the stack's own network, and the firewall only ever opened 80 and 443.
+- **Generated values are recorded before anything is deployed.** Infrastructure passwords and
+  `secret()` values are generated once and written to the environment's `secrets.yml`, outside
+  the repository. Mounted files are rendered there too.
+- **Machine types are priced.** On AWS the price comes from the Price List API, which needs
+  `pricing:GetProducts`; on GCP it comes from the Cloud Billing Catalog API, which needs
+  `cloudbilling.googleapis.com` enabled. When prices cannot be read, the plan warns and chooses
+  the smallest type that fits. GCP offers only the `e2`, `t2a`, `t2d`, `n2d` and `n2` families,
+  because the others cannot boot from the disk the template creates.
+- **The DNS wait asks the zone's own nameservers first.** A record is seen as soon as it is
+  created, rather than when a resolver's cached "does not exist" answer expires.
+- **A frontend's distribution on AWS waits for its certificate to be issued**, instead of
+  pausing fifteen seconds after the validation record resolves.
+- **Breaking, for third-party deployment strategies and cloud providers.** Strategies gain
+  `set_env_vars`, `plan_capacity` and `resize`. These are concrete on the base and refuse with
+  `INVALID_ARGUMENT`, so an existing strategy keeps working. `MonolithicDeploymentState` no
+  longer has `require_registry_url`, and its `registry_url` is `None` for a stack that builds
+  nothing. Providers gain `image_reference`, and `get_instance_prices`, which returns no prices
+  by default. There are no known third-party plugins; this is acceptable before 1.0.
+
+### Removed
+
+- The `compose.edit` question. A deploy that does not come up is `DEPLOY_UNHEALTHY`, and nobody
+  is asked to edit the compose file, since the next `update` would render over the edit.
+
+### Fixed
+
+- Kafka advertised `PLAINTEXT://localhost:9092`, an address no other container could reach. It
+  now advertises its instance name.
+- HTTP was redirected to HTTPS by a catch-all router written in Traefik v2's rule syntax, which
+  `traefik:latest` (v3) reads differently. Traefik's entrypoint now redirects every request on
+  port 80, and certificates are still issued over the HTTP challenge.
+
 ## [0.7.1] - 2026-12-08
 
 ### Fixed

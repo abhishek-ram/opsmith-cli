@@ -340,7 +340,8 @@ terminal implementation), `0e` (headless mode, the answer store, resume), `0f` (
 subcommands and typed results) and `0g` (provider questions and `env plan`) have all landed.
 **Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
-rendering) has landed in full and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
+rendering) has landed in full and ships on its own as 0.8.0, ahead of phase 3, which ships as
+1.0.0: parts `2a` (schema v2 and the v1
 upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer), `2d`
 (deterministic deploys), `2e` (release and env values), `2f` (validation and init jobs), `2g`
 (capacity planning) and `2h` (image sources and the deploy flow). `env create` and `update` deploy the renderer's output and `release`

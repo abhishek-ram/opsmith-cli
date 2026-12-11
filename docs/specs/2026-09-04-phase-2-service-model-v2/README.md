@@ -118,6 +118,8 @@ This phase invalidates more of the skill than any other, because it replaces the
 
 A part's spec stops changing once the part lands. Where the code departs from it is recorded here instead, part by part, so that a later part is built against what exists rather than what was planned. Before starting a part, read the entries for the parts it depends on.
 
+**The phase ships as 0.8.0, on its own.** It was to ship with phase 3 as 1.0.0, so that the override file would be there when the first `update` replaced a compose file edited on the machine. Its changelog entry warns about that replacement instead, and 1.0.0 follows with phase 3.
+
 ### 2a: eight deviations from [the spec](2a-schema-v2-and-upgrade.md)
 
 **`config.upgrade` is asked before the work, not at the first save.** Every save comes after the work it records - `env create` saves once it has deployed, `destroy` once it has torn down - so a refusal there would leave the cloud and the file disagreeing. `confirm_config_upgrade` in `core/config.py` is called first thing by `create_environment`, `update`, `destroy_environment` and a `setup` rescan, and declining is `InteractionCancelled` before anything has happened. `DeploymentConfig.save` writes the backup itself, from the original text kept by `load`, so a strategy's own save needs nothing. The key is in `TRANSIENT_KEYS`.
