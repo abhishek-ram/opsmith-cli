@@ -45,12 +45,10 @@ from opsmith.core.results import (
     UpdateResult,
 )
 from opsmith.types import (
-    BUILDABLE_SERVICE_TYPES,
     CapacityEstimate,
     CapacityPlan,
     DeploymentConfig,
     DeploymentEnvironment,
-    ServiceTypeEnum,
     VirtualMachineState,
 )
 from opsmith.utils import slugify
@@ -311,12 +309,7 @@ class BaseDeploymentStrategy(abc.ABC):
         """
         images: Dict[str, str] = {}
         missing: List[str] = []
-        for service in deployment_config.services:
-            if service.service_type == ServiceTypeEnum.STATIC_SITE:
-                continue
-            if service.source.kind != "build":
-                continue
-
+        for service in deployment_config.services_built():
             dockerfile = self.deployments_path / "docker" / service.name_slug / "Dockerfile"
             if not dockerfile.exists():
                 missing.append(service.name_slug)
@@ -366,13 +359,8 @@ class BaseDeploymentStrategy(abc.ABC):
         images = {}
 
         with self.git_repo.git_archive_context() as clean_context_path:
-            for service in deployment_config.services:
-                if service.service_type not in BUILDABLE_SERVICE_TYPES:
-                    continue
-                # A service run from a published image has nothing to build.
-                if service.source.kind != "build":
-                    continue
-
+            # A service run from a published image has nothing to build.
+            for service in deployment_config.services_built():
                 # This logic is from generate_dockerfiles
                 service_dir_slug = service.name_slug
                 dockerfile_path_abs = (

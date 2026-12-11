@@ -2,6 +2,20 @@ provider "aws" {
   region = var.region
 }
 
+# CloudFront certificates live in us-east-1, where the certificate step created this one.
+provider "aws" {
+  alias  = "us_east_1"
+  region = "us-east-1"
+}
+
+# Waits until ACM has issued the certificate, which it does some time after its validation record
+# resolves. CloudFront refuses a certificate that is not issued yet, so the distribution is
+# created only after this, rather than after a fixed pause that may or may not be long enough.
+resource "aws_acm_certificate_validation" "cert" {
+  provider        = aws.us_east_1
+  certificate_arn = var.certificate_id
+}
+
 data "aws_s3_bucket" "frontend_bucket" {
   bucket = var.bucket_name
 }
@@ -76,7 +90,7 @@ resource "aws_cloudfront_distribution" "s3_distribution" {
   }
 
   viewer_certificate {
-    acm_certificate_arn = var.certificate_id
+    acm_certificate_arn = aws_acm_certificate_validation.cert.certificate_arn
     ssl_support_method  = "sni-only"
   }
 

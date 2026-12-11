@@ -39,6 +39,7 @@ from opsmith.core.errors import (
     UnknownEnvironment,
 )
 from opsmith.core.interaction import HeadlessInteraction
+from opsmith.core.results import ResourceKind
 from opsmith.deployment_strategies.base import IMAGE_TAG
 from opsmith.deployment_strategies.monolithic.compose import (
     COMPOSE_RENDERER_VERSION,
@@ -61,6 +62,7 @@ from opsmith.tests.conftest import (
     RecordingSink,
 )
 from opsmith.types import (
+    BuildSource,
     CapacityEstimate,
     DependencyTypeEnum,
     DeploymentConfig,
@@ -70,6 +72,7 @@ from opsmith.types import (
     FileMount,
     FrontendCDNState,
     HealthCheck,
+    ImageSource,
     InfraCapacity,
     InfrastructureDependency,
     InfrastructureProviderEnum,
@@ -662,6 +665,184 @@ def test_destroy_keeps_the_registry_while_another_environment_shares_the_region(
     assert provisioners.actions() == ["terraform:destroy:virtual_machine"]
 
 
+# --- image sources: no registry and no build when nothing is built --------------------------
+
+#: A published image the API runs instead of one built from the repository. It is published for
+#: x86_64 only, the default, so the plan has to choose an x86_64 machine for it.
+PUBLISHED_IMAGE = ImageSource(image="ghcr.io/acme/api", tag="1.4")
+
+
+def _deployed_compose(ctx: OpsmithContext) -> Dict[str, Any]:
+    """
+    :param ctx: The run's context.
+    :return: The compose file the last deploy wrote to the working directory, parsed.
+    """
+    path = ctx.deployments_path / "environments" / "prod" / "docker_compose_deploy"
+    return yaml.safe_load((path / "docker-compose.yml").read_text(encoding="utf-8"))
+
+
+def test_an_image_only_deploy_sets_up_no_registry_and_builds_nothing(
+    strategy, deployment_config, environment, provisioners, ctx
+):
+    """
+    Every service runs a published image, so there is nothing to push and nowhere it would go:
+    the run goes straight from the plan to the machine. The stack runs the image as published,
+    the deploy does not log in to a registry that does not exist, and none is recorded - in the
+    state or in the result.
+    """
+    deployment_config.services[0].source = PUBLISHED_IMAGE
+
+    result = strategy.deploy(deployment_config, environment)
+
+    assert provisioners.actions() == [
+        "terraform:copy_template:virtual_machine",
+        "terraform:apply:virtual_machine",
+        "terraform:get_output:virtual_machine",
+        "ansible:copy_template:virtual_machine_setup",
+        "ansible:run_playbook:virtual_machine_setup",
+        "ansible:copy_template:docker_compose_deploy",
+        "ansible:run_playbook:docker_compose_deploy",
+        "ansible:copy_template:docker_compose_health",
+        "ansible:run_playbook:docker_compose_health",
+    ]
+    compose = provisioners.find("run_playbook", "docker_compose_deploy")
+    assert "registry_host_url" not in compose["extra_vars"]
+    assert _deployed_compose(ctx)["services"][SERVICE_SLUG]["image"] == "ghcr.io/acme/api:1.4"
+
+    state = MonolithicDeploymentState.load(
+        ctx.deployments_path / "environments" / "prod" / "state.yml"
+    )
+    assert state.registry_url is None
+    # The image runs only on x86_64, so the ARM machines the plan would otherwise prefer are out.
+    assert state.require_virtual_machine().instance_type == X86_MACHINE.name
+    assert result.registry_url is None
+    assert ResourceKind.CONTAINER_REGISTRY not in {resource.kind for resource in result.resources}
+
+
+def test_an_image_only_release_builds_nothing(
+    strategy, deployment_config, environment, provisioners
+):
+    """
+    A release of a stack that builds nothing redeploys it with the env file off the machine, and
+    neither builds nor logs in to a registry.
+    """
+    deployment_config.services[0].source = PUBLISHED_IMAGE
+    strategy.deploy(deployment_config, environment)
+    provisioners.calls.clear()
+
+    result = strategy.release(deployment_config, environment)
+
+    assert provisioners.actions() == [
+        "ansible:copy_template:fetch_remote_files",
+        "ansible:run_playbook:fetch_remote_files",
+        "ansible:copy_template:docker_compose_deploy",
+        "ansible:run_playbook:docker_compose_deploy",
+        "ansible:copy_template:docker_compose_health",
+        "ansible:run_playbook:docker_compose_health",
+    ]
+    compose = provisioners.find("run_playbook", "docker_compose_deploy")
+    assert "registry_host_url" not in compose["extra_vars"]
+    assert result.images == {}
+
+
+def test_a_release_creates_no_registry_for_a_build_source_no_update_has_deployed(
+    strategy, deployment_config, environment, provisioners
+):
+    """
+    The configuration gained a build source after an image-only deploy, but no update has
+    rendered it, so the deployed file still runs the published image. A release creates no
+    infrastructure, so it builds nothing rather than set up a registry for an image nothing runs.
+    """
+    deployment_config.services[0].source = PUBLISHED_IMAGE
+    strategy.deploy(deployment_config, environment)
+    deployment_config.services[0].source = BuildSource()
+    provisioners.calls.clear()
+
+    result = strategy.release(deployment_config, environment)
+
+    actions = provisioners.actions()
+    assert "terraform:apply:container_registry" not in actions
+    assert f"ansible:run_playbook:{SERVICE_SLUG}" not in actions
+    assert "ansible:run_playbook:docker_compose_deploy" in actions
+    assert result.images == {}
+
+
+def test_an_update_that_first_builds_a_service_sets_up_the_registry_and_keeps_it(
+    strategy, deployment_config, environment, provisioners, ctx
+):
+    """
+    The API moves from a published image to one built from the repository. The update that
+    deploys it sets up the registry, and records it in the state file at once - so when the
+    build then fails, the registry the next run needs is already known, while the snapshots
+    still say the change is not deployed. The next update finds it and does not set it up again.
+    """
+    state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
+    deployment_config.services[0].source = PUBLISHED_IMAGE
+    strategy.deploy(deployment_config, environment)
+    deployment_config.services[0].source = BuildSource()
+    provisioners.ansible_failures[SERVICE_SLUG] = AnsibleFailed(
+        "Ansible command failed with exit code 1.", details={"output_tail": "build failed"}
+    )
+    provisioners.calls.clear()
+
+    with pytest.raises(AnsibleFailed):
+        strategy.update(deployment_config, environment)
+
+    assert provisioners.actions()[:3] == [
+        "ansible:copy_template:fetch_remote_files",
+        "ansible:run_playbook:fetch_remote_files",
+        "terraform:copy_template:container_registry",
+    ]
+    after_failure = MonolithicDeploymentState.load(state_path)
+    assert after_failure.registry_url == REGISTRY_URL
+    # The snapshots are the deploy's, so the change still counts as not deployed.
+    assert [service["source"]["kind"] for service in after_failure.deployed_services or []] == [
+        "image"
+    ]
+
+    del provisioners.ansible_failures[SERVICE_SLUG]
+    provisioners.calls.clear()
+    result = strategy.update(deployment_config, environment)
+
+    actions = provisioners.actions()
+    assert result.applied is True
+    assert "terraform:apply:container_registry" not in actions
+    assert f"ansible:run_playbook:{SERVICE_SLUG}" in actions
+    assert result.images == {SERVICE_SLUG: IMAGE_URL}
+    compose = provisioners.find("run_playbook", "docker_compose_deploy")
+    assert compose["extra_vars"]["registry_host_url"] == "registry.test"
+    assert _deployed_compose(ctx)["services"][SERVICE_SLUG]["image"] == IMAGE_URL
+
+
+def test_the_last_environment_in_a_region_takes_its_registry_even_if_it_recorded_none(
+    strategy, deployment_config, environment, provisioners, ctx
+):
+    """
+    The registry belongs to the region. An environment that runs only published images records
+    none, yet when it is the last in a region where an earlier environment set one up, nothing is
+    left to use it - so it goes too, described by what its own Terraform reports.
+    """
+    deployment_config.services[0].source = PUBLISHED_IMAGE
+    strategy.deploy(deployment_config, environment)
+    registry_dir = (
+        ctx.deployments_path / "environments" / "global" / "FAKE-us-test-1" / "container_registry"
+    )
+    registry_dir.mkdir(parents=True)
+    (registry_dir / "main.tf").write_text("# left by an environment destroyed earlier\n")
+    provisioners.calls.clear()
+
+    result = strategy.destroy(deployment_config, environment)
+
+    assert provisioners.actions() == [
+        "terraform:destroy:virtual_machine",
+        "terraform:get_output:container_registry",
+        "terraform:destroy:container_registry",
+    ]
+    registries = [r for r in result.destroyed if r.kind == ResourceKind.CONTAINER_REGISTRY]
+    assert [registry.address for registry in registries] == [REGISTRY_URL]
+    assert not registry_dir.exists()
+
+
 def test_a_failed_playbook_raises_an_error_the_cli_can_map(
     strategy, deployment_config, environment, provisioners
 ):
@@ -1073,6 +1254,71 @@ def test_a_frontend_deploy_reports_its_delivery_network_as_a_resource(
         "container_registry",
         "virtual_machine",
     ]
+
+
+#: The record AWS validates a frontend's certificate through, as the certificate step reports it.
+CERTIFICATE_RECORD = {
+    "type": "CNAME",
+    "name": "_a1.www.example.test",
+    "value": "_b2.acm-validations.aws",
+    "comment": "For SSL Certificate Validation",
+}
+
+
+def test_a_frontend_deploy_stops_at_its_certificate_record_before_the_distribution(
+    headless_ctx, frontend_config, frontend_environment, provisioners, dns
+):
+    """
+    The distribution cannot use the certificate until the record that validates it exists, so a
+    run with nobody to create it stops there, with the record in hand and nothing of the
+    distribution applied yet. Running again once it exists carries on from the wait.
+    """
+    provisioners.terraform_outputs["frontend_bucket_cert"]["dns_records"] = json.dumps(
+        [CERTIFICATE_RECORD]
+    )
+    dns.publish_nothing()
+    context = headless_ctx(
+        inline={
+            "env.capacity.confirm": "yes",
+            "build_env.react_web_1.VITE_API_URL": "https://api.example.test",
+            "build_env.react_web_1.VITE_ANALYTICS_TOKEN": "tok",
+        },
+        env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
+        wait_timeout=60,
+    )
+
+    with pytest.raises(PendingActionError) as raised:
+        _headless_strategy(context).deploy(frontend_config, frontend_environment)
+
+    assert raised.value.details["records"] == [CERTIFICATE_RECORD]
+    assert [
+        call for call in provisioners.calls if "frontend_cdn" in call["working_dir"].parts
+    ] == []
+
+
+def test_the_certificate_records_are_waited_for_and_nothing_sleeps_on_top(
+    strategy, frontend_config, frontend_environment, provisioners, dns
+):
+    """
+    Once the record resolves the step is done: there is no fixed pause after it for the
+    certificate to be issued, because the distribution's own Terraform waits for that.
+    """
+    provisioners.terraform_outputs["frontend_bucket_cert"]["dns_records"] = json.dumps(
+        [CERTIFICATE_RECORD]
+    )
+    frontend = frontend_config.services[-1]
+
+    with patch("opsmith.deployment_strategies.monolithic.strategy.time.sleep") as sleep:
+        strategy._create_frontend_bucket_cert(
+            frontend_config,
+            frontend_environment,
+            frontend,
+            frontend_environment.domains[-1],
+            frontend_environment.cloud_provider_instance,
+        )
+
+    assert CERTIFICATE_RECORD in dns.lookups
+    sleep.assert_not_called()
 
 
 def test_an_older_state_file_hands_its_build_values_over_rather_than_losing_them(

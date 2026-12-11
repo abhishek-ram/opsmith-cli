@@ -128,17 +128,56 @@ def generate_secret_string(length: int = 32) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
-def resolve_dns_record(record_type: str, name: str) -> List[str]:
+#: How long, in seconds, one look-up at a zone's own nameservers may take. A wait polls again
+#: anyway, so a slow or unreachable server costs one poll, not the run.
+DNS_LOOKUP_LIFETIME_S = 5.0
+
+
+def authoritative_nameservers(name: str) -> List[str]:
     """
-    Asks the resolver what a name currently holds.
+    Finds the nameservers that hold the zone a name is in, by address.
+
+    :param name: A name in the zone, such as "api.example.com".
+    :return: The IPv4 address of each of the zone's nameservers that could be found, or nothing
+        when the zone itself could not be.
+    """
+    try:
+        zone = dns.resolver.zone_for_name(name, lifetime=DNS_LOOKUP_LIFETIME_S)
+        hosts = dns.resolver.resolve(zone, "NS", lifetime=DNS_LOOKUP_LIFETIME_S)
+    except Exception:
+        # Not finding the zone's servers only means asking the ordinary resolver instead.
+        return []
+
+    addresses: List[str] = []
+    for host in hosts:
+        try:
+            found = dns.resolver.resolve(str(host), "A", lifetime=DNS_LOOKUP_LIFETIME_S)
+        except Exception:
+            # One server that cannot be found leaves the others to ask.
+            continue
+        addresses.extend(str(address) for address in found)
+    return addresses
+
+
+def resolve_dns_record(
+    record_type: str, name: str, nameservers: Optional[Sequence[str]] = None
+) -> List[str]:
+    """
+    Asks what a name currently holds.
 
     :param record_type: The record type to look up, such as "A" or "CNAME".
     :param name: The name to look up.
+    :param nameservers: The addresses of the servers to ask. The system's resolver when None.
     :return: What the name resolves to, normalised for comparison, or nothing at all when it
-        resolves to nothing or the resolver could not answer.
+        resolves to nothing or no server could answer.
     """
     try:
-        answers = dns.resolver.resolve(name, record_type)
+        if nameservers:
+            resolver = dns.resolver.Resolver(configure=False)
+            resolver.nameservers = list(nameservers)
+            answers = resolver.resolve(name, record_type, lifetime=DNS_LOOKUP_LIFETIME_S)
+        else:
+            answers = dns.resolver.resolve(name, record_type)
     except Exception:
         # Every outcome that is not an answer means the same thing to a caller waiting for a
         # record to appear: not yet. That includes the resolver being unreachable, which must
@@ -152,6 +191,12 @@ def dns_record_is_published(record: Dict[str, str]) -> bool:
     """
     Reports whether a DNS record Opsmith asked for has actually been created.
 
+    The zone's own nameservers are asked first. They hold a record the moment it is created,
+    while a recursive resolver that looked the name up before then keeps the answer that it did
+    not exist for as long as the zone says to, which can be an hour. The system's resolver is
+    asked only when they do not have it - when they cannot be reached, or when the name is an
+    alias for one in another zone, which only a recursive resolver follows.
+
     :param record: The record, with its ``type``, ``name`` and ``value``.
     :return: Whether the name now resolves to the value Opsmith asked for.
     """
@@ -161,8 +206,11 @@ def dns_record_is_published(record: Dict[str, str]) -> bool:
     if not record_type or not name or not value:
         return False
 
-    published = resolve_dns_record(record_type, name)
-    return _normalise_dns_value(value) in published
+    expected = _normalise_dns_value(value)
+    nameservers = authoritative_nameservers(name)
+    if nameservers and expected in resolve_dns_record(record_type, name, nameservers):
+        return True
+    return expected in resolve_dns_record(record_type, name)
 
 
 def _normalise_dns_value(value: str) -> str:

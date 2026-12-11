@@ -451,6 +451,10 @@ field; the ones that decide how a service runs are:
 | `command`, `entrypoint`, `healthcheck`, `init_jobs`, `resources` | how the container is started, checked, prepared and sized |
 | `depends_on` | the services (by slug) and infrastructure (by `instance`) it starts after |
 
+A service with an image `source` needs no Dockerfile, and its `platforms` decide which machine
+architectures the capacity plan may choose. When no service is built from the repository, no
+container registry is created and nothing is built.
+
 Each infrastructure dependency has an `instance` name, which defaults to its provider.
 `opsmith config validate` checks these rules and reports the path to each field that breaks one:
 routes only go to ports the service serves, volume names are unique, `depends_on` only names things

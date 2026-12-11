@@ -52,6 +52,7 @@ from opsmith.deployment_strategies.monolithic.bindings import (
 from opsmith.types import (
     DeploymentConfig,
     DeploymentEnvironment,
+    ImageSource,
     InfrastructureDependency,
     InitJob,
     MonolithicDeploymentState,
@@ -456,8 +457,8 @@ class ComposeRenderer:
         missing = _missing_answers(config, answers)
         missing += [
             f"images.{service.name_slug}"
-            for service in container_services(config)
-            if service.source.kind == "build" and service.name_slug not in images
+            for service in config.services_built()
+            if service.name_slug not in images
         ]
         if missing:
             raise MissingValues(missing)
@@ -551,8 +552,8 @@ class ComposeRenderer:
             is not written, and a stack with no plan renders exactly as it did before plans.
         :return: The service's compose service, from the container template.
         """
-        if service.source.kind == "image":
-            image = f"{service.source.image}:{service.source.tag}"
+        if isinstance(service.source, ImageSource):
+            image = service.source.reference
         else:
             image = images[service.name_slug]
 

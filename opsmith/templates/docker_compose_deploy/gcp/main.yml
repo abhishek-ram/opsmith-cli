@@ -8,7 +8,8 @@
     # env_file_content: content of .env file
     # dest_env_file: path for .env file on remote machine
     # ansible_user: the user on the remote machine
-    # registry_host_url: "registry.com"
+    # registry_host_url: "registry.com"; not given when nothing is built from the repository,
+    #   so no registry exists and the login is skipped
     # traefik_yml_content: the proxy's config; left as it is on the machine when not given
     # compose_files: the files services mount, each with src (local), dest (under the compose
     #   file's directory) and mode; none when not given
@@ -134,6 +135,7 @@
       command: "gcloud auth configure-docker {{ registry_host_url }} --quiet"
       changed_when: false
       become_user: "{{ ansible_user }}"
+      when: registry_host_url is defined
 
     # Skipped when nothing is pulled: no image is left over, and an image a service has no
     # container for would be pruned and then never pulled back.

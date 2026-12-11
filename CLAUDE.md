@@ -186,10 +186,18 @@ cleanup — and `MonolithicDeploymentStrategy` composes them into `deploy`/`rele
 `destroy`. A monolithic deploy is: generate the secrets and ask for the env values the stack
 needs → plan the capacity (below) → container registry (Terraform) → build and push each image
 for the planned type's architecture (Ansible) → create the VM (Terraform) → install Docker (Ansible) →
-confirm DNS → render the compose stack from the config (`monolithic/compose.py`) and deploy it
-(Ansible) → run the init jobs (Ansible) → wait for the healthchecks (Ansible) → judge what Docker
-reports and the logs (code, then the LLM), with the state written to
+wait for the DNS records → render the compose stack from the config (`monolithic/compose.py`) and
+deploy it (Ansible) → run the init jobs (Ansible) → wait for the healthchecks (Ansible) → judge
+what Docker reports and the logs (code, then the LLM), with the state written to
 `.opsmith/environments/<env>/state.yml`.
+
+The registry and the build happen only when a service is built from the repository
+(`DeploymentConfig.services_built()`). A stack whose services all run published images gets no
+registry, records none in `state.yml`, and its deploy playbook skips the registry login. The
+first `update` that builds something sets one up and records it at once. `release` never does,
+and the region's registry goes with the last environment in the region. Every DNS record blocks,
+as a resumable `wait_for`: Traefik requests a certificate once and never retries, so its A
+records cannot be advisory. `dns_record_is_published` asks the zone's own nameservers first.
 
 Capacity is planned in two halves. The model estimates what the workload needs - replicas, CPU,
 RAM and, for what holds data, storage - from the services, the infra and the environment's
@@ -332,10 +340,10 @@ terminal implementation), `0e` (headless mode, the answer store, resume), `0f` (
 subcommands and typed results) and `0g` (provider questions and `env plan`) have all landed.
 **Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
 images for the machine's architecture only. Phase 2 (service model v2 and deterministic
-rendering) is under way and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
+rendering) has landed in full and ships as 1.0.0 with phase 3: parts `2a` (schema v2 and the v1
 upgrade), `2b` (references, secrets and provider specs), `2c` (the compose renderer), `2d`
-(deterministic deploys), `2e` (release and env values), `2f` (validation and init jobs) and `2g`
-(capacity planning) have landed, and `2h` is next. `env create` and `update` deploy the renderer's output and `release`
+(deterministic deploys), `2e` (release and env values), `2f` (validation and init jobs), `2g`
+(capacity planning) and `2h` (image sources and the deploy flow). `env create` and `update` deploy the renderer's output and `release`
 deploys it again unrendered; every deploy runs its init jobs, waits for its healthchecks and is
 judged by a floor of facts and then the model. 2c's `compose render|diff|validate` commands were dropped, because a command every
 strategy shares should not be named for one strategy's artifact.

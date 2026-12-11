@@ -227,6 +227,20 @@ services:
         content: |
           [database]
           host = {{ infra.postgresql.host }}
+  - name_slug: search
+    service_type: WEB_SERVICE
+    source:
+      kind: image
+      image: getmeili/meilisearch
+      tag: v1.12
+      platforms: [linux/amd64, linux/arm64]
+    service_port: 7700
+    env_vars:
+      - key: MEILI_MASTER_KEY
+        value: "{{ secret(32) }}"
+    volumes:
+      - name: search_data
+        path: /meili_data
   - name_slug: web
     language: JavaScript
     language_version: "22"
@@ -248,8 +262,12 @@ environments: []
   - `WORKER` - a container that listens on no port, such as a queue consumer. No `routes`.
   - `STATIC_SITE` - built into static files and served from a CDN. It needs `build_cmd` and
     `build_dir`, is built on the machine running `release`, and has no container and no `routes`.
-- Every container service is built from `.opsmith/docker/<name_slug>/Dockerfile` and needs a
-  `language`. A route's `port` is `service_port` or one listed in `ports`.
+- A container service is built from `.opsmith/docker/<name_slug>/Dockerfile` and needs a
+  `language`, unless its `source` is a published image, as `search` is above: `kind: image`
+  with the `image` and `tag` to run, which needs neither. List in `platforms` what the image is
+  published for (`linux/amd64`, the default, and `linux/arm64`): the machine is chosen with an
+  architecture every published image runs on. When no service is built, no container registry
+  is created and nothing is built. A route's `port` is `service_port` or one listed in `ports`.
 - `depends_on` names other services by `name_slug` and dependencies by `instance`, which defaults
   to the provider (`postgresql` above). Two instances of one provider are fine: give the second
   its own `instance`.

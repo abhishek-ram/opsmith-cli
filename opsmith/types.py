@@ -152,6 +152,13 @@ class ImageSource(BaseModel):
         description="The platforms the image is published for, used to choose an architecture.",
     )
 
+    @property
+    def reference(self) -> str:
+        """
+        :return: The image as a container runtime pulls it, ``<image>:<tag>``.
+        """
+        return f"{self.image}:{self.tag}"
+
 
 class Route(BaseModel):
     """A path on the service's domain that is sent to one of its ports."""
@@ -814,6 +821,18 @@ class DeploymentConfig(ServiceList):
             if service.service_type != ServiceTypeEnum.STATIC_SITE
         ]
 
+    def services_built(self) -> List[ServiceInfo]:
+        """
+        The services whose image is built from the repository and pushed to a registry.
+
+        A service that runs a published image has nothing to build, and a static site is built
+        into files rather than an image, so a configuration with none of these needs neither a
+        registry nor a build.
+
+        :return: Every service that runs and whose ``source`` is a build.
+        """
+        return [service for service in self.services_that_run() if service.source.kind == "build"]
+
     def allowed_architectures(self) -> List[CpuArchitectureEnum]:
         """
         The CPU architectures a machine running these services may have.
@@ -948,7 +967,13 @@ class FrontendCDNState(BaseModel):
 class MonolithicDeploymentState(BaseModel):
     """State for a monolithic deployment environment."""
 
-    registry_url: Optional[str] = Field(None, description="The URL of the container registry.")
+    registry_url: Optional[str] = Field(
+        None,
+        description=(
+            "The URL of the container registry. None while no service is built from the"
+            " repository, since a stack of published images needs none."
+        ),
+    )
     virtual_machine: Optional[VirtualMachineState] = Field(
         None, description="The state of the virtual machine."
     )
@@ -994,23 +1019,6 @@ class MonolithicDeploymentState(BaseModel):
                 hint="Run 'opsmith deploy' for this environment to finish creating it.",
             )
         return self.virtual_machine
-
-    def require_registry_url(self) -> str:
-        """
-        The container registry images are pushed to, for a step that cannot proceed without it.
-
-        Optional for the same reason as :meth:`require_virtual_machine`: it is recorded once the
-        registry step has run, and everything that pushes an image runs after that.
-
-        :return: The recorded registry URL.
-        :raises UnknownEnvironment: The environment has no registry recorded.
-        """
-        if self.registry_url is None:
-            raise UnknownEnvironment(
-                "This environment has no container registry recorded.",
-                hint="Run 'opsmith deploy' for this environment to finish creating it.",
-            )
-        return self.registry_url
 
     @classmethod
     def load(cls: Type["MonolithicDeploymentState"], path: Path) -> "MonolithicDeploymentState":

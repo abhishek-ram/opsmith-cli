@@ -38,6 +38,7 @@ from opsmith.core.errors import (
     UnknownEnvironment,
 )
 from opsmith.core.events import (
+    STEP_BUILD,
     STEP_CAPACITY,
     STEP_COMPOSE,
     STEP_DESTROY,
@@ -812,7 +813,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         :param deployment_config: What the repository deploys.
         :param environment: The environment being deployed.
-        :param environment_state: Its state, for the machine and the registry.
+        :param environment_state: Its state, for the machine and the registry, if it has one.
         :param env_file_content: The env file's text.
         :param traefik_yml_content: The proxy's config. Left as it is on the machine when None.
         :param compose_files: The files the services mount. None when the machine's are kept.
@@ -839,10 +840,13 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             "env_file_content": env_file_content,
             "dest_env_file": f"/home/{ansible_user}/app/.env",
             "ansible_user": ansible_user,
-            "registry_host_url": environment_state.require_registry_url().split("/")[0],
             **virtual_machine.model_dump(mode="json"),
             **environment.cloud_provider_instance.provider_detail_dump,
         }
+        # An environment whose services all run published images has no registry, and the
+        # playbook then skips logging in to one.
+        if environment_state.registry_url:
+            extra_vars["registry_host_url"] = environment_state.registry_url.split("/")[0]
         if env_only:
             extra_vars["compose_pull"] = "never"
             extra_vars["compose_recreate"] = "auto"
@@ -1567,11 +1571,11 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         tf.init_and_apply(variables, env_vars=env_vars)
         outputs = tf.get_output()
 
+        # The distribution that follows cannot use the certificate until it is issued. The wait
+        # here is for the records; the next step's Terraform waits for the certificate itself.
         dns_records_json = outputs.get("dns_records")
         if dns_records_json:
             self._wait_for_dns_records(json.loads(dns_records_json))
-            with self.events.waiting(STEP_DNS, "Waiting 15 seconds for DNS propagation..."):
-                time.sleep(15)
 
         return outputs
 
@@ -1875,14 +1879,16 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         Every value the stack reads is generated or asked for first, before anything is created,
         so a run with nobody to answer stops before it has spent anything. Then the machine type
-        is chosen, the registry set up, the images built for that type's architecture, and the
-        machine created; the stack is rendered from the configuration once the machine exists,
-        since its architecture chooses the infrastructure images.
+        is chosen; when any service is built from the repository, the registry is set up and the
+        images built for that type's architecture; and the machine is created. The stack is
+        rendered from the configuration once the machine exists, since its architecture chooses
+        the infrastructure images.
 
         :param deployment_config: What the repository deploys.
         :param environment: The environment being created.
-        :return: The machine and registry that were created, where each service is now reachable,
-            and every DNS record the run asked somebody to create along the way.
+        :return: The machine and, when anything was built, the registry that were created, where
+            each service is now reachable, and every DNS record the run asked somebody to create
+            along the way.
         :raises DeployUnhealthy: The stack did not come up.
         """
         frontend_services = self._get_frontend_services(deployment_config)
@@ -1936,16 +1942,29 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 architecture=instance_arch.value,
             )
 
-            self.events.step(
-                STEP_REGISTRY,
-                (
-                    "Setting up container registry for region"
-                    f" '{environment.cloud_provider_detail.region}'..."
-                ),
-            )
-            registry_url = self._setup_container_registry(deployment_config, environment)
-            images = self._image_references(deployment_config, environment, registry_url)
-            self._build_and_push_images(deployment_config, environment, registry_url, instance_arch)
+            # A registry is set up, and images built, only for what is built from the repository.
+            # A stack whose services all run published images needs neither.
+            registry_url: Optional[str] = None
+            images: Dict[str, str] = {}
+            if deployment_config.services_built():
+                self.events.step(
+                    STEP_REGISTRY,
+                    (
+                        "Setting up container registry for region"
+                        f" '{environment.cloud_provider_detail.region}'..."
+                    ),
+                )
+                registry_url = self._setup_container_registry(deployment_config, environment)
+                images = self._image_references(deployment_config, environment, registry_url)
+                self._build_and_push_images(
+                    deployment_config, environment, registry_url, instance_arch
+                )
+            else:
+                self.events.log(
+                    STEP_REGISTRY,
+                    "Every service runs a published image, so nothing is built and no container"
+                    " registry is set up.",
+                )
 
             self.events.step(STEP_VM, "Creating new virtual machine for monolithic deployment...")
             virtual_machine_state = self._create_virtual_machine(
@@ -2084,12 +2103,28 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         if other_services:
             if env_state.virtual_machine:
-                images = self._build_and_push_images(
-                    deployment_config,
-                    environment,
-                    env_state.require_registry_url(),
-                    env_state.virtual_machine.architecture,
-                )
+                built = deployment_config.services_built()
+                if built and env_state.registry_url:
+                    images = self._build_and_push_images(
+                        deployment_config,
+                        environment,
+                        env_state.registry_url,
+                        env_state.virtual_machine.architecture,
+                    )
+                elif built:
+                    # The configuration gained a build source since the environment was last
+                    # rendered, when nothing was built and no registry was set up. The deployed
+                    # file does not run it yet, and a release creates no infrastructure, so it is
+                    # left to update, which the notice above already names.
+                    self.events.warning(
+                        STEP_BUILD,
+                        (
+                            "Nothing was built for"
+                            f" {', '.join(service.name_slug for service in built)}: this"
+                            " environment has no container registry yet. Run 'opsmith update"
+                            f" --env {environment.name}' to set one up and deploy them."
+                        ),
+                    )
 
                 ansible_user = env_state.virtual_machine.user
                 remote_files = [f"/home/{ansible_user}/app/.env"]
@@ -2655,7 +2690,19 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             if e.cloud_provider_detail.region == environment.cloud_provider_detail.region
         ]
 
-        if not remaining_environments_in_region and env_state.registry_url:
+        # The registry is the region's, not the environment's: an environment whose services all
+        # run published images records none, yet may be the last in a region whose registry an
+        # earlier environment set up. So it goes with the last environment, if it exists at all.
+        registry_infra_path = (
+            self.deployments_path
+            / "environments"
+            / "global"
+            / f"{cloud_provider.name()}-{environment.cloud_provider_detail.region}"
+            / "container_registry"
+        )
+        if not remaining_environments_in_region and (
+            env_state.registry_url or registry_infra_path.exists()
+        ):
             self.events.step(
                 STEP_DESTROY,
                 (
@@ -2666,16 +2713,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             app_name = deployment_config.app_name_slug
             registry_name = slugify(f"{app_name}-{environment.cloud_provider_detail.region}")
 
-            registry_infra_path = (
-                self.deployments_path
-                / "environments"
-                / "global"
-                / f"{cloud_provider.name()}-{environment.cloud_provider_detail.region}"
-                / "container_registry"
-            )
-
             if registry_infra_path.exists():
                 tf = self.provisioners.terraform(registry_infra_path, step=STEP_DESTROY)
+                registry_url = env_state.registry_url or tf.get_output().get("registry_url")
                 variables = {
                     "app_name": app_name,
                     "registry_name": registry_name,
@@ -2683,7 +2723,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 }
                 env_vars = cloud_provider.provider_detail_dump
                 tf.destroy(variables, env_vars=env_vars)
-                destroyed.append(_registry_resource(env_state.registry_url, region))
+                destroyed.append(_registry_resource(registry_url or registry_name, region))
                 self.events.log(STEP_DESTROY, "Container registry destroyed successfully.")
                 try:
                     shutil.rmtree(registry_infra_path.parent)
@@ -2754,6 +2794,48 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             stdout_tail=stdout_tail,
             stderr_tail=stderr_tail,
         )
+
+    def _registry_for_build(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        env_state: MonolithicDeploymentState,
+        env_state_path: Path,
+    ) -> Optional[str]:
+        """
+        The registry an update pushes its images to, set up the first time anything is built.
+
+        An environment created when every service ran a published image has no registry. Once
+        the configuration builds a service from the repository, the update that deploys it sets
+        one up. It is recorded in the state file at once, and nothing else with it: the registry
+        exists whatever the rest of the update does, and the compose file written for the deploy
+        already names it, so a release after a failed update has to log in to it.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being updated.
+        :param env_state: Its state, which is given the registry too.
+        :param env_state_path: Where the state is kept.
+        :return: The registry, or None when nothing is built.
+        """
+        if not deployment_config.services_built():
+            return None
+        if env_state.registry_url:
+            return env_state.registry_url
+
+        self.events.step(
+            STEP_REGISTRY,
+            (
+                "A service is now built from the repository. Setting up container registry for"
+                f" region '{environment.cloud_provider_detail.region}'..."
+            ),
+        )
+        registry_url = self._setup_container_registry(deployment_config, environment)
+
+        recorded = MonolithicDeploymentState.load(env_state_path)
+        recorded.registry_url = registry_url
+        recorded.save(env_state_path)
+        env_state.registry_url = registry_url
+        return registry_url
 
     def update(
         self,
@@ -2903,9 +2985,12 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
             self._bind_answers(environment)
             answers = self._collect_answers(deployment_config, machine_env)
-            images = self._image_references(
-                deployment_config, environment, env_state.require_registry_url()
+            registry_url = self._registry_for_build(
+                deployment_config, environment, env_state, env_state_path
             )
+            images: Dict[str, str] = {}
+            if registry_url:
+                images = self._image_references(deployment_config, environment, registry_url)
             bundle = self._render_stack(deployment_config, environment, env_state, images, answers)
 
             if first_render:
@@ -2985,13 +3070,15 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
             self.events.step(STEP_COMPOSE, "Updating backend services...")
 
-            # Rebuild and push images, for the machine the environment already runs on
-            built_images = self._build_and_push_images(
-                deployment_config,
-                environment,
-                env_state.require_registry_url(),
-                virtual_machine.architecture,
-            )
+            # Rebuild and push images, for the machine the environment already runs on. The
+            # registry was set up before the render, when anything is built at all.
+            if env_state.registry_url and deployment_config.services_built():
+                built_images = self._build_and_push_images(
+                    deployment_config,
+                    environment,
+                    env_state.registry_url,
+                    virtual_machine.architecture,
+                )
 
             compose_files = self._write_bundle(deployment_config, environment, bundle)
             self._deploy_and_judge(
