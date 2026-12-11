@@ -724,6 +724,10 @@ def test_an_upgraded_configuration_is_confirmed_before_anything_else(
         {
             "config.upgrade": True,
             "delete.confirm": DELETE_CONFIRMATION,
+            # The test's own provider and strategy: the first provider on offer is a real cloud,
+            # which a run without credentials cannot reach.
+            "env.cloud_provider": "RECORDING",
+            "env.strategy": "Recording",
             "env.name": "staging",
             "env.domain_email": "ops@example.test",
             f"env.domain.{API_SLUG}": "api.staging.test",
