@@ -23,6 +23,7 @@ from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import AnsibleFailed, InteractionCancelled, OpsmithError
 from opsmith.core.events import Event, EventSink
 from opsmith.core.interaction import Notice, next_steps_of
+from opsmith.core.templates import FileHash, ShippedHashes
 from opsmith.infra_provisioners.terraform_provisioner import PlannedChangeList
 from opsmith.settings import settings
 
@@ -278,6 +279,44 @@ class FakeInteraction:
         if key in self.supplied_answers:
             return True, self.supplied_answers[key]
         return False, None
+
+
+def template_tree(
+    root: Path,
+    files: Mapping[str, str],
+    history: Optional[Mapping[str, List[str]]] = None,
+    shipped: bool = True,
+) -> Path:
+    """
+    Builds a template tree of a test's own, with its own list of shipped hashes.
+
+    A test that needs a template tree builds one here rather than patching the package's, so the
+    package's templates can change without moving any test.
+
+    :param root: Where to build it.
+    :param files: Each file's path in the tree, such as "virtual_machine/aws/main.tf", and its
+        current content.
+    :param history: Earlier versions of some of those files, as their content, oldest first. They
+        are shipped versions too, so a copy of one counts as untouched.
+    :param shipped: Whether to write ``hashes.json`` at all. Without one, every path falls back to
+        trusting the manifest, as a third-party provider's templates do.
+    :return: The root of the tree.
+    """
+    for template_path, content in files.items():
+        path = root / template_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    if shipped:
+        hashes = ShippedHashes()
+        for template_path, versions in (history or {}).items():
+            for content in versions:
+                hashes.add(
+                    template_path, FileHash.of_template(content.encode("utf-8"), template_path)
+                )
+        hashes.add_current(root)
+        hashes.save(root)
+    return root
 
 
 def hint_of(error: OpsmithError) -> str:

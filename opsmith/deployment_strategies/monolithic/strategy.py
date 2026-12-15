@@ -65,6 +65,7 @@ from opsmith.core.results import (
     RunResult,
     UpdateResult,
 )
+from opsmith.core.templates import check_rendered, write_rendered
 from opsmith.deployment_strategies.base import BaseDeploymentStrategy
 from opsmith.deployment_strategies.monolithic.capacity import plan_machine
 from opsmith.deployment_strategies.monolithic.compose import (
@@ -656,8 +657,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             compose file's directory, and ``mode``.
         :raises InvalidConfig: A file copied from the repository does not exist there.
         """
-        _, docker_compose_path = self._get_deploy_docker_compose_path(environment)
-        docker_compose_path.write_text(bundle.compose_yaml, encoding="utf-8")
+        deploy_compose_path, docker_compose_path = self._get_deploy_docker_compose_path(environment)
+        write_rendered(deploy_compose_path, docker_compose_path.name, bundle.compose_yaml)
         self.events.log(STEP_COMPOSE, f"docker-compose.yml rendered at {docker_compose_path}")
 
         files_dir = self._rendered_files_dir(environment)
@@ -720,6 +721,28 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         return deploy_compose_path, docker_compose_path
 
+    def _check_compose_not_edited(self, environment: DeploymentEnvironment):
+        """
+        Refuses a compose file that was edited by hand since Opsmith rendered it.
+
+        ``release`` would deploy the edit, and the next ``update`` would render over it without a
+        word, so the change belongs where the file is rendered from. A file rendered before
+        Opsmith recorded what it rendered is not checked.
+
+        :param environment: The environment whose compose file is checked.
+        :raises TemplateInvalid: The file was edited.
+        """
+        deploy_compose_path, docker_compose_path = self._get_deploy_docker_compose_path(environment)
+        check_rendered(
+            deploy_compose_path,
+            docker_compose_path.name,
+            hint=(
+                "docker-compose.yml is rendered from .opsmith/deployments.yml. Make the change"
+                f" there, then run 'opsmith update --env {environment.name}'. To discard the"
+                " edit, restore the file from git, or delete it and run update, which renders it."
+            ),
+        )
+
     def _local_compose(self, environment: DeploymentEnvironment) -> str:
         """
         Reads the compose file the environment runs, from the working directory.
@@ -733,7 +756,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :param environment: The environment whose compose file is read.
         :return: The file's text.
         :raises InvalidArgument: The working directory has no compose file for the environment.
+        :raises TemplateInvalid: The compose file was edited by hand.
         """
+        self._check_compose_not_edited(environment)
         _, docker_compose_path = self._get_deploy_docker_compose_path(environment)
         if not docker_compose_path.exists():
             raise InvalidArgument(
@@ -2773,6 +2798,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             )
 
         env_state = MonolithicDeploymentState.load(env_state_path)
+
+        # Before anything is fetched or built: an edited compose file would be rendered over.
+        self._check_compose_not_edited(environment)
 
         # Detect changes
         has_changes, changes = self._detect_configuration_changes(

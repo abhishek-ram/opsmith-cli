@@ -3,7 +3,7 @@ provider "aws" {
 }
 
 resource "aws_ecr_repository" "registry" {
-  name = var.registry_name
+  name         = var.registry_name
   force_delete = var.force_delete
 
   image_tag_mutability = "MUTABLE"

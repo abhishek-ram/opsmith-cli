@@ -16,8 +16,8 @@ locals {
   ami_id = jsondecode(data.aws_ssm_parameter.ecs_optimized_ami.value)["image_id"]
 
   common_tags = {
-    Project     = var.app_name
-    ManagedBy   = "Opsmith"
+    Project   = var.app_name
+    ManagedBy = "Opsmith"
   }
 }
 
@@ -198,7 +198,7 @@ resource "aws_security_group" "instance_sg" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
-  tags = merge(local.common_tags,{
+  tags = merge(local.common_tags, {
     Name = "${var.app_name}-${var.environment}-sg"
   })
 }
@@ -210,8 +210,8 @@ resource "aws_iam_role" "ec2_role" {
     Version = "2012-10-17",
     Statement = [
       {
-        Action    = "sts:AssumeRole",
-        Effect    = "Allow",
+        Action = "sts:AssumeRole",
+        Effect = "Allow",
         Principal = {
           Service = "ec2.amazonaws.com"
         }
@@ -241,10 +241,10 @@ resource "aws_iam_instance_profile" "ec2_instance_profile" {
 }
 
 resource "aws_instance" "app_server" {
-  ami           = local.ami_id
-  instance_type = var.instance_type
-  subnet_id     = aws_subnet.public.id
-  iam_instance_profile = aws_iam_instance_profile.ec2_instance_profile.name
+  ami                    = local.ami_id
+  instance_type          = var.instance_type
+  subnet_id              = aws_subnet.public.id
+  iam_instance_profile   = aws_iam_instance_profile.ec2_instance_profile.name
   vpc_security_group_ids = [aws_security_group.instance_sg.id]
 
   depends_on = [
@@ -255,7 +255,7 @@ resource "aws_instance" "app_server" {
 
   root_block_device {
     volume_type           = "gp3"
-    encrypted            = true
+    encrypted             = true
     delete_on_termination = true
 
     tags = merge(local.common_tags, {

@@ -24,7 +24,7 @@ resource "aws_s3_bucket_public_access_block" "this" {
 resource "aws_acm_certificate" "cert" {
   domain_name       = var.domain_name
   validation_method = "DNS"
-  provider = aws.us_east_1
+  provider          = aws.us_east_1
 
   lifecycle {
     create_before_destroy = true

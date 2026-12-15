@@ -75,8 +75,8 @@ opsmith/
                    render the strategy-neutral service model deterministically
   infra_provisioners/
                    terraform + ansible wrappers, gain backend configuration
-  templates/       terraform modules, ansible playbooks, compose templates; the package defaults that
-                   project overlays under .opsmith/templates replace (phase 3)
+  templates/       terraform modules, ansible playbooks, compose templates; the package defaults,
+                   copied into each environment's directory and edited there (phase 3)
   prompts/         markdown prompt files (phase 6)
 ```
 
@@ -88,7 +88,7 @@ Principles that hold across phases:
 - **Strategies render and plan, the model estimates.** Given the service model, the bindings and a capacity estimate, a strategy produces artifacts and a machine plan deterministically. Same input, same output. How many machines and of what kind is the strategy's decision: one VM for monolithic, node pools for a future Kubernetes strategy.
 - **Recipes are configuration, not a new format.** A recipe is a partial `deployments.yml` that any strategy can render.
 - **State lives in the user's cloud account.** A per-app bucket holds Terraform state and a copy of the config, with locking.
-- **Customization is explicit and upgrade-safe.** Any shipped template can be replaced by an overlay in the project or an environment, with provenance so drift from a newer default is detected; native override mechanisms of Compose, Terraform and Ansible extend without replacing. Generated directories are rebuilt on every run and are never edited by hand.
+- **Customization is in place and upgrade-safe.** Every template an environment uses is a file in that environment's directory, edited where it is found. A file that matches a default Opsmith has shipped follows the current default; any other file is kept, and when its default changes the run stops until the two are reconciled. Files added beside Opsmith's are merged by Compose, Terraform and Ansible themselves and never conflict. Rendered files, such as the compose file, are never edited by hand.
 
 ## Cross-cutting conventions
 
@@ -199,7 +199,7 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `update.confirm_infra_changes` | `update` | `--answer update.confirm_infra_changes=true` |
 | `dockerfile.edit` | fix editor | exit 4 headless, with the path and the validate command |
 | `recipe.input.<KEY>` | `recipe add` (phase 5) | `--input KEY=VALUE` |
-| `template.reset.confirm`, `template.adopt.confirm` | `template reset`, `template adopt` (phase 3) | `--answer template.reset.confirm=true`, `--answer template.adopt.confirm=true` |
+| `env.customizations_from` | `env create` (phase 3), when another environment has edited or added files | `--answer env.customizations_from=<env>` |
 
 ### Ownership of `.opsmith/`
 
@@ -207,9 +207,10 @@ Every path under `.opsmith/` belongs to exactly one category, declared in code b
 
 | Category | Paths | Who edits |
 |----------|-------|-----------|
-| owned | `deployments.yml`, `docker/<slug>/Dockerfile`, `templates/**`, `overrides/**`, `files/**`, `recipes/**`, and the same three directories under `environments/<env>/` | people and agents |
-| generated | `environments/<env>/<module>/**` working directories, `backend.tf`, `ansible.cfg`, marker files | opsmith only; rebuilt on every run |
-| state | `environments/<env>/state.yml`, Terraform state, `.sync.json` | opsmith only; never by hand |
+| owned | `deployments.yml`, `docker/<slug>/Dockerfile`, `files/**`, `environments/<env>/files/**`, `recipes/**`, and the extension files a person adds to a working directory: Terraform overrides, Ansible hooks, `docker-compose.override.yml` | people and agents |
+| template | every file Opsmith copies from the package into `environments/<env>/<module>/`: Terraform modules, playbooks, `ansible.cfg`, the compose snippets | people and agents; opsmith replaces a file only while it is untouched |
+| rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml` | opsmith only; written from the configuration |
+| state | `environments/<env>/state.yml`, `.opsmith-manifest.json`, `.opsmith-base/**`, `opsmith.auto.tfvars.json`, `backend.tf`, Terraform state, `.sync.json` | opsmith only; never by hand |
 
 What Opsmith *remembers* is not in the repository at all. The answers an environment has given,
 the secrets it holds until the environment itself does, and the steps a run has finished live
@@ -287,4 +288,4 @@ Tracked here, resolved inside the phase that owns them.
 - Phase 5: policy for recipe slugs colliding with detected services. Current answer: fail with a `--slug-prefix` hint.
 - Phase 1: exact skill directories per harness at implementation time; conventions are still moving.
 - Phase 5: whether recipes may ship overlays or override files. Current answer: no, recipes use `files/` only.
-- Phase 3: whether Opsmith should propose a structured fix to `deployments.yml` after a failed deploy and apply it after a confirmation, and whether the working directory's compose file stays committed now that `release` deploys it (a checkout with an older copy would deploy that). Current answer: phase 2's validation stops at the model's diagnosis, `reason` and `fix_in`, and a person or a harness makes the change and runs `update`.
+- Phase 3: whether Opsmith should propose a structured fix to `deployments.yml` after a failed deploy and apply it after a confirmation, and whether the working directory's compose file stays committed now that `release` deploys it (a checkout with an older copy would deploy that). Resolved in the phase 3 spec as revised on 2026-12-11: nothing proposes a fix, since phase 2's validation stops at the model's diagnosis, `reason` and `fix_in`; and the compose file stays committed, with its hash recorded so that an edit to it is refused. A checkout with an older copy still deploys that copy.

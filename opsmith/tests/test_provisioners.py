@@ -14,28 +14,45 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from opsmith.core.errors import EXIT_CODES, AnsibleFailed, TerraformFailed
+from opsmith.core.errors import (
+    EXIT_CODES,
+    AnsibleFailed,
+    TemplateDrift,
+    TerraformFailed,
+)
 from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR, ProvisionerFactory
+from opsmith.core.templates import FileHash, Manifest
 from opsmith.infra_provisioners.ansible_provisioner import AnsibleProvisioner
 from opsmith.infra_provisioners.terraform_provisioner import (
     PlannedChange,
     PlannedChangeList,
 )
-from opsmith.tests.conftest import hint_of
+from opsmith.tests.conftest import hint_of, template_tree
+
+#: What AnsibleProvisioner wrote into every working directory before ansible.cfg was a template.
+LEGACY_ANSIBLE_CFG = "[defaults]\nhost_key_checking = False\ndeprecation_warnings = False\n"
+
+#: An earlier version of the test tree's main.tf, which the tree's hashes.json lists as shipped.
+OLD_MAIN_TF = 'resource "null_resource" "old_vm" {}\n'
 
 
 @pytest.fixture
 def templates_dir(tmp_path: Path) -> Path:
     """
-    A template tree with one lower-case provider directory, as the packaged one has.
+    A template tree with one lower-case provider directory, as the packaged one has, the shared
+    ansible.cfg, and a list of shipped hashes holding one earlier version of main.tf.
 
     :param tmp_path: pytest's per-test temporary directory.
     :return: The root of the tree.
     """
-    template = tmp_path / "templates" / "virtual_machine" / "aws"
-    template.mkdir(parents=True)
-    (template / "main.tf").write_text('resource "null_resource" "vm" {}\n')
-    return tmp_path / "templates"
+    return template_tree(
+        tmp_path / "templates",
+        {
+            "virtual_machine/aws/main.tf": 'resource "null_resource" "vm" {}\n',
+            "ansible/ansible.cfg": LEGACY_ANSIBLE_CFG,
+        },
+        history={"virtual_machine/aws/main.tf": [OLD_MAIN_TF]},
+    )
 
 
 @pytest.fixture
@@ -201,13 +218,104 @@ def test_a_missing_playbook_is_reported_as_a_mapped_error(factory, tmp_path: Pat
     assert raised.value.details["playbook"].endswith("main.yml")
 
 
-def test_the_ansible_provisioner_writes_its_config(factory, tmp_path: Path):
-    """The generated ansible.cfg is what turns off host key checking for a fresh VM."""
+def test_ansible_cfg_arrives_with_the_playbook_and_not_before(factory, tmp_path: Path):
+    """
+    ansible.cfg is what turns off host key checking for a fresh VM. It is a template now, copied
+    beside every playbook, so building a provisioner writes nothing and copying the template
+    brings it.
+    """
     working_dir = tmp_path / "run"
 
-    factory.ansible(working_dir)
+    provisioner = factory.ansible(working_dir)
+    assert not (working_dir / "ansible.cfg").exists()
 
-    assert "host_key_checking = False" in (working_dir / "ansible.cfg").read_text()
+    provisioner.copy_template("virtual_machine", "aws")
+
+    assert (working_dir / "ansible.cfg").read_text() == LEGACY_ANSIBLE_CFG
+
+
+def test_the_packaged_ansible_cfg_is_what_every_existing_directory_holds():
+    """
+    Every working directory a playbook ever ran in holds the three lines AnsibleProvisioner used to
+    write. The template is exactly those lines, so every existing copy is untouched and none is
+    rewritten.
+    """
+    packaged = (PACKAGE_TEMPLATES_DIR / "ansible" / "ansible.cfg").read_text(encoding="utf-8")
+
+    assert packaged == LEGACY_ANSIBLE_CFG
+
+
+def test_an_edited_template_survives_the_next_copy_and_is_named(factory, events, tmp_path: Path):
+    """
+    A file that matches no default Opsmith shipped was edited. The next copy keeps it, and says
+    so in an event's data, so a file edited by accident never stays edited silently.
+    """
+    working_dir = tmp_path / "run"
+    provisioner = factory.terraform(working_dir, step="vm")
+    provisioner.copy_template("virtual_machine", "aws")
+    edited = 'resource "null_resource" "vm" { triggers = { a = "b" } }\n'
+    (working_dir / "main.tf").write_text(edited)
+    events.events.clear()
+
+    provisioner.copy_template("virtual_machine", "aws")
+
+    assert (working_dir / "main.tf").read_text() == edited
+    kept = [event for event in events.events if "kept" in event.data]
+    assert [event.data["kept"] for event in kept] == [["main.tf"]]
+    assert {event.step for event in events.events} == {"vm"}
+
+
+def test_an_untouched_copy_of_an_older_default_is_replaced(factory, tmp_path: Path):
+    """A file that matches a default Opsmith shipped before is untouched, and follows the current one."""
+    working_dir = tmp_path / "run"
+    working_dir.mkdir()
+    (working_dir / "main.tf").write_text(OLD_MAIN_TF)
+
+    factory.terraform(working_dir).copy_template("virtual_machine", "aws")
+
+    assert (working_dir / "main.tf").read_text() == 'resource "null_resource" "vm" {}\n'
+
+
+def test_a_conflict_stops_the_copy_with_exit_code_2(factory, templates_dir: Path, tmp_path: Path):
+    """
+    An edit made to an older default, whose default has since changed, is a conflict: the copy
+    raises TemplateDrift, which exits 2, and the edit is still there.
+    """
+    working_dir = tmp_path / "run"
+    working_dir.mkdir()
+    manifest = Manifest()
+    manifest.record_template(
+        "main.tf",
+        "virtual_machine/aws/main.tf",
+        FileHash.of_template(OLD_MAIN_TF.encode(), "virtual_machine/aws/main.tf"),
+    )
+    manifest.save(working_dir)
+    (working_dir / "main.tf").write_text('resource "null_resource" "mine" {}\n')
+
+    with pytest.raises(TemplateDrift) as raised:
+        factory.terraform(working_dir).copy_template("virtual_machine", "aws")
+
+    assert EXIT_CODES[raised.value.code] == 2
+    assert [conflict["path"] for conflict in raised.value.details["conflicts"]] == ["main.tf"]
+    assert (working_dir / "main.tf").read_text() == 'resource "null_resource" "mine" {}\n'
+
+
+def test_a_missing_shared_template_is_not_blamed_on_the_provider(
+    events, templates_dir: Path, tmp_path: Path
+):
+    """
+    The ansible directory every playbook shares has no provider variant, so its absence is an
+    incomplete install rather than a provider that ships no template for the step.
+    """
+    (templates_dir / "ansible" / "ansible.cfg").unlink()
+    (templates_dir / "ansible").rmdir()
+    factory = ProvisionerFactory(events=events, templates_dir=templates_dir)
+
+    with pytest.raises(AnsibleFailed) as raised:
+        factory.ansible(tmp_path / "run").copy_template("virtual_machine", "aws")
+
+    assert raised.value.details["template"] == "ansible"
+    assert "Reinstall" in hint_of(raised.value)
 
 
 def test_playbook_variables_never_reach_the_process_table(tmp_path: Path, events):

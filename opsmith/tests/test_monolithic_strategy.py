@@ -36,10 +36,12 @@ from opsmith.core.errors import (
     InvalidArgument,
     MissingAnswerError,
     PendingActionError,
+    TemplateInvalid,
     UnknownEnvironment,
 )
 from opsmith.core.interaction import HeadlessInteraction
 from opsmith.core.results import ResourceKind
+from opsmith.core.templates import MANIFEST_NAME, Manifest, write_rendered
 from opsmith.deployment_strategies.base import IMAGE_TAG
 from opsmith.deployment_strategies.monolithic.compose import (
     COMPOSE_RENDERER_VERSION,
@@ -843,6 +845,29 @@ def test_the_last_environment_in_a_region_takes_its_registry_even_if_it_recorded
     registries = [r for r in result.destroyed if r.kind == ResourceKind.CONTAINER_REGISTRY]
     assert [registry.address for registry in registries] == [REGISTRY_URL]
     assert not registry_dir.exists()
+
+
+def test_the_registry_template_is_copied_into_a_directory_that_already_holds_files(
+    strategy, deployment_config, environment, provisioners, ctx
+):
+    """
+    The region's registry used to be copied only into an empty directory, so a registry set up
+    once never received a template fix. It is copied on every run that applies it now, like
+    every other module, and an edit to it is kept by the copy itself.
+    """
+    registry_dir = (
+        ctx.deployments_path / "environments" / "global" / "FAKE-us-test-1" / "container_registry"
+    )
+    registry_dir.mkdir(parents=True)
+    (registry_dir / "main.tf").write_text("# copied by an earlier version\n")
+    (registry_dir / "terraform.tfstate").write_text("{}")
+
+    strategy.deploy(deployment_config, environment)
+
+    actions = provisioners.actions("terraform")
+    assert actions.index("terraform:copy_template:container_registry") < actions.index(
+        "terraform:apply:container_registry"
+    )
 
 
 def test_a_failed_playbook_raises_an_error_the_cli_can_map(
@@ -1988,13 +2013,14 @@ def test_release_deploys_the_working_directorys_compose_file_byte_for_byte(
     """
     A release renders nothing: it deploys the compose file in the working directory exactly as
     it is, and fetches only the env file. The two copies differ only when another checkout
-    deployed since, which is the case set up here, so the file that reaches the machine shows
-    which one was deployed. The renderer fails if it is called at all.
+    deployed since, which is the case set up here - this checkout's file is written as a render
+    would write it, so it is not an edit - and the file that reaches the machine shows which one
+    was deployed. The renderer fails if it is called at all.
     """
     strategy.deploy(deployment_config, environment)
     working = _working_compose(ctx)
     local = working.read_text(encoding="utf-8") + "# deployed from this checkout\n"
-    working.write_text(local, encoding="utf-8")
+    write_rendered(working.parent, working.name, local)
     remote_machine.files[MACHINE_COMPOSE] = "services: {}\n"
     env_before = remote_machine.files[MACHINE_ENV]
     provisioners.calls.clear()
@@ -2033,6 +2059,90 @@ def test_a_release_from_a_checkout_without_the_compose_file_is_refused(
     assert "opsmith update --env prod" in (raised.value.hint or "")
     assert provisioners.calls == []
     assert len(remote_machine.deploys) == deploys_before
+
+
+def _edit_the_compose_file(ctx: OpsmithContext) -> str:
+    """
+    Edits the working directory's compose file by hand, as a person adding a label would.
+
+    :param ctx: The context whose working directory holds the file.
+    :return: The file's text before the edit.
+    """
+    working = _working_compose(ctx)
+    rendered = working.read_text(encoding="utf-8")
+    compose = yaml.safe_load(rendered)
+    compose["services"][SERVICE_SLUG]["labels"] = ["added.by=hand"]
+    working.write_text(yaml.safe_dump(compose), encoding="utf-8")
+    return rendered
+
+
+def test_a_deploy_records_the_compose_file_it_rendered(
+    strategy, deployment_config, environment, ctx
+):
+    """
+    The render is recorded beside the deploy playbook's own entries, which is what lets a later
+    command tell a hand edit from Opsmith's own file.
+    """
+    strategy.deploy(deployment_config, environment)
+
+    manifest = Manifest.load(_working_compose(ctx).parent)
+    assert manifest.files["docker-compose.yml"].kind == "rendered"
+    assert (_working_compose(ctx).parent / MANIFEST_NAME).is_file()
+
+
+def test_a_release_with_an_edited_compose_file_is_refused_before_anything_is_built(
+    strategy, deployment_config, environment, provisioners, remote_machine, ctx
+):
+    """
+    release would deploy a hand edit to the compose file, and the next update would silently
+    render over it. It is refused before anything is built or fetched, with a hint naming where
+    the change belongs - and restoring the file is enough to release again.
+    """
+    strategy.deploy(deployment_config, environment)
+    rendered = _edit_the_compose_file(ctx)
+    deploys_before = len(remote_machine.deploys)
+    provisioners.calls.clear()
+
+    with pytest.raises(TemplateInvalid) as raised:
+        strategy.release(deployment_config, environment)
+
+    assert EXIT_CODES[raised.value.code] == 2
+    assert "deployments.yml" in (raised.value.hint or "")
+    assert "opsmith update --env prod" in (raised.value.hint or "")
+    assert raised.value.details["issues"][0]["path"] == str(_working_compose(ctx))
+    assert provisioners.calls == []
+    assert len(remote_machine.deploys) == deploys_before
+
+    _working_compose(ctx).write_text(rendered, encoding="utf-8")
+    result = strategy.release(deployment_config, environment)
+
+    assert result.validated is True
+    assert remote_machine.last_deploy["compose"] == rendered
+
+
+def test_an_update_with_an_edited_compose_file_is_refused_and_deleting_it_clears_that(
+    strategy, deployment_config, environment, provisioners, remote_machine, ctx
+):
+    """
+    update refuses the edit too, before fetching anything, rather than rendering over it.
+    Deleting the file is the other way out: update counts a missing file as a change and renders
+    it again.
+    """
+    strategy.deploy(deployment_config, environment)
+    rendered = _edit_the_compose_file(ctx)
+    provisioners.calls.clear()
+
+    with pytest.raises(TemplateInvalid):
+        strategy.update(deployment_config, environment)
+
+    assert provisioners.calls == []
+
+    _working_compose(ctx).unlink()
+    result = strategy.update(deployment_config, environment)
+
+    assert result.applied is True
+    assert _working_compose(ctx).read_text(encoding="utf-8") == rendered
+    assert remote_machine.files[MACHINE_COMPOSE] == rendered
 
 
 def test_an_update_renders_a_compose_file_the_checkout_does_not_have(
@@ -2240,7 +2350,8 @@ def _with_a_slow_starting_api(ctx: OpsmithContext, remote_machine: FakeMachine) 
         "retries": 5,
         "start_period": "400s",
     }
-    working.write_text(yaml.safe_dump(compose), encoding="utf-8")
+    # As an earlier render would have written it, so it is not refused as an edit.
+    write_rendered(working.parent, working.name, yaml.safe_dump(compose))
 
     expected = health_wait_seconds(working.read_text(encoding="utf-8"))
     assert expected != health_wait_seconds(remote_machine.files[MACHINE_COMPOSE])
@@ -2285,6 +2396,21 @@ def test_env_vars_from_a_checkout_without_the_compose_file_is_refused(
 
     assert raised.value.details == {"environment": "prod", "path": str(working)}
     assert "opsmith update --env prod" in (raised.value.hint or "")
+    assert provisioners.calls == []
+
+
+def test_env_vars_with_an_edited_compose_file_is_refused(
+    strategy, deployment_config, environment, interact, provisioners, ctx
+):
+    """env vars redeploys the working directory's compose file, so it refuses an edit too."""
+    _with_a_third_party_key(deployment_config, interact)
+    strategy.deploy(deployment_config, environment)
+    _edit_the_compose_file(ctx)
+    provisioners.calls.clear()
+
+    with pytest.raises(TemplateInvalid):
+        strategy.set_env_vars(deployment_config, environment, {"STRIPE_KEY": "sk_live_new"})
+
     assert provisioners.calls == []
 
 
@@ -2564,7 +2690,8 @@ def test_a_release_skips_an_init_job_whose_service_the_deployed_compose_file_lac
     strategy.deploy(deployment_config, environment)
     compose = yaml.safe_load(_working_compose(ctx).read_text(encoding="utf-8"))
     del compose["services"][SERVICE_SLUG]
-    _working_compose(ctx).write_text(yaml.safe_dump(compose), encoding="utf-8")
+    working = _working_compose(ctx)
+    write_rendered(working.parent, working.name, yaml.safe_dump(compose))
     deployment_config.services[0].init_jobs = [MIGRATE]
     provisioners.calls.clear()
 
@@ -3079,6 +3206,22 @@ def test_a_resize_from_a_checkout_without_the_compose_file_changes_nothing(
         strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
 
     assert raised.value.details == {"environment": "prod", "path": str(working)}
+    assert provisioners.calls == []
+    state = MonolithicDeploymentState.load(
+        ctx.deployments_path / "environments" / "prod" / "state.yml"
+    )
+    assert state.require_virtual_machine().instance_type == "t4g.medium"
+
+
+def test_a_resize_with_an_edited_compose_file_changes_nothing(
+    strategy, deployment_config, deployed_env, provisioners, ctx, interact, _offer_a_larger_machine
+):
+    """A resize redeploys the working directory's compose file, so an edit stops it first."""
+    _edit_the_compose_file(ctx)
+
+    with pytest.raises(TemplateInvalid):
+        strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
     assert provisioners.calls == []
     state = MonolithicDeploymentState.load(
         ctx.deployments_path / "environments" / "prod" / "state.yml"

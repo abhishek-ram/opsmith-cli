@@ -333,7 +333,7 @@ Reconcile a deployed environment with the configuration as it now stands.
 |---|---|
 | 0 | success |
 | 1 | `INTERNAL` |
-| 2 | `CAPACITY_UNSATISFIABLE`, `INVALID_ARGUMENT`, `INVALID_CONFIG`, `UNKNOWN_ENVIRONMENT`, `UNKNOWN_SERVICE` |
+| 2 | `CAPACITY_UNSATISFIABLE`, `INVALID_ARGUMENT`, `INVALID_CONFIG`, `TEMPLATE_DRIFT`, `TEMPLATE_INVALID`, `UNKNOWN_ENVIRONMENT`, `UNKNOWN_SERVICE` |
 | 3 | `INTERACTION_CANCELLED`, `MISSING_ANSWER` |
 | 4 | `ANSIBLE_FAILED`, `DEPLOY_UNHEALTHY`, `DOCKER_FAILED`, `EDIT_REQUIRED`, `TERRAFORM_FAILED` |
 | 5 | `CLOUD_CREDENTIALS`, `CLOUD_PERMISSION` |
@@ -349,6 +349,8 @@ Reconcile a deployed environment with the configuration as it now stands.
 | `INVALID_ARGUMENT` | 2 | The source directory is not inside a git repository. |
 | `INVALID_ARGUMENT` | 2 | git is not installed, or is not on the PATH. |
 | `INVALID_CONFIG` | 2 | The deployment configuration is missing, unparsable or fails validation. |
+| `TEMPLATE_DRIFT` | 2 | An edited template's default changed in this version of Opsmith, so the run stopped. |
+| `TEMPLATE_INVALID` | 2 | A file Opsmith tracks in a working directory cannot be used as it is. |
 | `UNKNOWN_ENVIRONMENT` | 2 | The named deployment environment does not exist or has never been deployed. |
 | `UNKNOWN_SERVICE` | 2 | The named service is not present in the deployment configuration. |
 | `INTERACTION_CANCELLED` | 3 | A person was asked something and declined to answer. |

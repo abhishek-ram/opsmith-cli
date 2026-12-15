@@ -87,6 +87,52 @@ class CapacityUnsatisfiable(OpsmithError):
     code: ClassVar[str] = "CAPACITY_UNSATISFIABLE"
 
 
+class TemplateDrift(OpsmithError):
+    """An edited template's default changed in this version of Opsmith, so the run stopped.
+
+    A file in a working directory that matches no default Opsmith has shipped was edited, and is
+    kept. When the default it was edited from changes, Opsmith cannot tell whether the edit still
+    holds, so nothing in the directory is changed until a person or a harness reconciles the two.
+    Every conflict in the directory is named, with the three files a merge needs: the edited file,
+    the default it started from (when a copy of it was captured) and the new default.
+    """
+
+    code: ClassVar[str] = "TEMPLATE_DRIFT"
+
+    def __init__(self, working_dir: str, conflicts: List[Dict[str, Any]]):
+        """
+        :param working_dir: The working directory the conflicts are in.
+        :param conflicts: One entry per conflicting file: ``path`` (relative to the working
+            directory), ``template`` (its path in the template tree), ``base`` (the path of the
+            copy of the default it was edited from, or None when none was captured) and
+            ``default`` (the path of the new default in the installed package).
+        """
+        paths = ", ".join(conflict["path"] for conflict in conflicts)
+        super().__init__(
+            message=(
+                f"Opsmith's default changed for {len(conflicts)} edited file(s) in"
+                f" {working_dir}: {paths}."
+            ),
+            hint=(
+                "Merge Opsmith's change into each file by hand, comparing the base and the new"
+                " default named in the details, and run again. Or delete the file to take"
+                " Opsmith's new default instead."
+            ),
+            details={"working_dir": working_dir, "conflicts": conflicts},
+        )
+
+
+class TemplateInvalid(OpsmithError):
+    """A file Opsmith tracks in a working directory cannot be used as it is.
+
+    Raised when a rendered file, such as docker-compose.yml, was edited by hand, and when the
+    record of what Opsmith wrote to a working directory does not parse. ``details.issues`` lists
+    each problem as ``{path, message}``.
+    """
+
+    code: ClassVar[str] = "TEMPLATE_INVALID"
+
+
 # --- exit code 3: the run needs an answer it does not have --------------------------------
 
 
@@ -360,6 +406,8 @@ EXIT_CODES: Dict[str, int] = {
     "UNKNOWN_ENVIRONMENT": 2,
     "UNKNOWN_SERVICE": 2,
     "CAPACITY_UNSATISFIABLE": 2,
+    "TEMPLATE_DRIFT": 2,
+    "TEMPLATE_INVALID": 2,
     "INTERACTION_CANCELLED": 3,
     "MISSING_ANSWER": 3,
     "TERRAFORM_FAILED": 4,
@@ -377,5 +425,5 @@ EXIT_CODES: Dict[str, int] = {
 EDIT_REQUIRED sits in the external-tool band because that is where the migration plan puts a fix
 editor that cannot be opened, even though the band is otherwise about terraform, ansible and
 docker: a document that will not validate and cannot be edited is the same kind of stop. Codes
-owned by later phases (UNKNOWN_RECIPE, TEMPLATE_*, STATE_*) are not declared yet.
+owned by later phases (UNKNOWN_RECIPE, STATE_*) are not declared yet.
 """

@@ -5,8 +5,8 @@ provider "google" {
 
 locals {
   common_labels = {
-    project     = var.app_name
-    managed_by   = "opsmith"
+    project    = var.app_name
+    managed_by = "opsmith"
   }
 }
 
@@ -161,7 +161,7 @@ resource "google_compute_instance" "vm" {
   labels = merge(
     local.common_labels,
     {
-      app  = var.app_name
+      app = var.app_name
     },
   )
 
@@ -170,9 +170,9 @@ resource "google_compute_instance" "vm" {
     auto_delete = true
     initialize_params {
       # A boot image is built for one architecture, so an ARM machine boots the ARM build.
-      image  = var.instance_arch == "arm64" ? "debian-cloud/debian-12-arm64" : "debian-cloud/debian-12"
-      size   = var.boot_disk_size_gb
-      type   = var.boot_disk_type
+      image = var.instance_arch == "arm64" ? "debian-cloud/debian-12-arm64" : "debian-cloud/debian-12"
+      size  = var.boot_disk_size_gb
+      type  = var.boot_disk_type
     }
   }
 
@@ -188,15 +188,15 @@ resource "google_compute_instance" "vm" {
   # Strong instance hardening
   shielded_instance_config {
     enable_secure_boot          = true
-    enable_vtpm                = true
+    enable_vtpm                 = true
     enable_integrity_monitoring = true
   }
 
   # Prefer OS Login; avoid embedding SSH keys in metadata
   metadata = {
-    ssh-keys = "dev:${var.ssh_pub_key}"
-    enable-oslogin           = "FALSE"
-    block-project-ssh-keys   = "TRUE"
+    ssh-keys               = "dev:${var.ssh_pub_key}"
+    enable-oslogin         = "FALSE"
+    block-project-ssh-keys = "TRUE"
   }
 
   service_account {

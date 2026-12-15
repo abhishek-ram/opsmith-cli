@@ -31,6 +31,24 @@ repos:
         language: system
         pass_filenames: false
         files: ^(opsmith/(cli|core)/|opsmith/types\.py|scripts/build_skill_refs\.py)
+      - id: terraform-fmt
+        name: terraform fmt the templates
+        # A client's `terraform fmt` must change nothing in Opsmith's files, which are compared
+        # as text. It stops the run on failure, so the hash hook below never records the hash of
+        # a file that is about to be reformatted.
+        entry: terraform fmt -check -recursive opsmith/templates
+        language: system
+        pass_filenames: false
+        files: ^opsmith/templates/.*\.tf$
+        fail_fast: true
+      - id: build-template-hashes
+        name: add the templates' hashes to hashes.json
+        # Regenerates rather than complaining, as build-skill-refs does. CI enforces it through
+        # test_template_hashes.py.
+        entry: uv run python scripts/build_template_hashes.py
+        language: system
+        pass_filenames: false
+        files: ^(opsmith/templates/|opsmith/core/templates\.py|scripts/build_template_hashes\.py)
       - id: mypy
         name: mypy
         # Run through uv rather than mirrors-mypy: the pydantic plugin has to import the same

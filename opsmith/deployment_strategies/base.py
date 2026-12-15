@@ -235,8 +235,9 @@ class BaseDeploymentStrategy(abc.ABC):
         }
         env_vars = cloud_provider_instance.provider_detail.model_dump(mode="json")
 
-        if not any(registry_infra_path.iterdir()):
-            tf.copy_template("container_registry", provider_name)
+        # Copied on every run that applies it, like every other module: an untouched copy follows
+        # the package's template, and an edited one is kept.
+        tf.copy_template("container_registry", provider_name)
 
         tf.init_and_apply(variables, env_vars=env_vars)
 

@@ -1,0 +1,1069 @@
+{
+  "templates": {
+    "ansible/ansible.cfg": [
+      {
+        "data": null,
+        "text": "a52e4e19f152ba861f2d80d2c86103e738a5e964b2eec1c7136fb94957ca7e63"
+      }
+    ],
+    "cloud_storage_cleanup/aws/main.yml": [
+      {
+        "data": "667fdf1cfa2ca642d9946db2bf746b8518527faff127812cbe68b528f80c763c",
+        "text": "cdb6363e58e03eb2d748ce1d38a15a26ae91b40d9b46a067cd5c03885c772d34"
+      }
+    ],
+    "cloud_storage_cleanup/gcp/main.yml": [
+      {
+        "data": "3a36694abd0384d9396ccc24db1ee5b159e18336837fa21f63d68c41819e8d71",
+        "text": "3d93102e2f0bbe819274dd89e93028ea920c9e849055de2055227dc468831f0f"
+      },
+      {
+        "data": "f15dcb095a51d8c95dd3171dd4ee507a2bd1ab68f1999643d6793de62850a3f6",
+        "text": "185207b9796797250b249899ad404b82c89044a4169e9f69f799ac7795b60770"
+      },
+      {
+        "data": "cb2afd7d3bb8607a47f2b44bb560a16c44e0267c0e239105b2801799a878e7ae",
+        "text": "24835e7d78e4c5adb9b93322cff80766c566d251f3eb7ec6e0ac3679aa859297"
+      }
+    ],
+    "container_registry/aws/main.tf": [
+      {
+        "data": null,
+        "text": "924e40cfe1d745cbefecc5cd816e54dad3acefc2e5f8358fd0460bfc985bc8e8"
+      },
+      {
+        "data": null,
+        "text": "4efff42d049b18a55da5cf340fc8cb5cc518038743ed0fd05128891b78bc2ace"
+      },
+      {
+        "data": null,
+        "text": "b2f7301679960c0d24704a0b4603fa9c30214ac1e1ca79f4b48a261e9565f4ae"
+      },
+      {
+        "data": null,
+        "text": "d91fff485aafe1541ca6bb2e9e2c44e576311f887119e2f6a57bb61bc880f166"
+      }
+    ],
+    "container_registry/aws/outputs.tf": [
+      {
+        "data": null,
+        "text": "2dfecc1a074fd570369e3a7f2ec6301b29302c77ab0064d57b37afc298baf488"
+      }
+    ],
+    "container_registry/aws/variables.tf": [
+      {
+        "data": null,
+        "text": "497591c8dd554fea0516afe60a90628cc21c3c55102b3d7aa568e8bf5a1f73f4"
+      },
+      {
+        "data": null,
+        "text": "f0e960912a034440f8a3ad009b4b98ad42901a67cf426a85e20b1f9b07b9d388"
+      }
+    ],
+    "container_registry/gcp/main.tf": [
+      {
+        "data": null,
+        "text": "0b8f9c7a5e368d8d52f9f49f45bc4eafb000e2e3c394a34c86ed01994819fcc2"
+      },
+      {
+        "data": null,
+        "text": "dc102ab0dd2e30be1cc6837a61d63dc6981eea5798956befb67a2e4719d57f72"
+      }
+    ],
+    "container_registry/gcp/outputs.tf": [
+      {
+        "data": null,
+        "text": "e3c4e7ceaefc51b8ae9c42bffdef20c8e0fb787dec8c21d563470c5a20c4b9ac"
+      }
+    ],
+    "container_registry/gcp/variables.tf": [
+      {
+        "data": null,
+        "text": "d6a37f0a39050fd8234d1b394ebfe03527b752b31a61bf7b2d4d9d90cb6e1004"
+      },
+      {
+        "data": null,
+        "text": "2bdc2858800204ac240ef08adf4786ce62c58839cf1929fecdea31576648faf8"
+      }
+    ],
+    "docker_build_push/aws/main.yml": [
+      {
+        "data": "3892e08ef4e27f6bc0f7a525cffcdb6f17b9dfac6ae70487706b4c515f26e206",
+        "text": "f9bb2c244799df0aeb3f42df6dd76b190ee07207aa07b8d1c4134308e86ccd4b"
+      },
+      {
+        "data": "41cf6fc8279bf54926342467baa5474c2a1313a94544e3148feac464b16cb511",
+        "text": "291ad0a8622c2dca1a1c9e20bf6ec56b7d907bf05ade4f1d9fde54983cdeb2ea"
+      },
+      {
+        "data": "603b11e8b14cd63faa1ce260cfdfcbe0a6c6bda357561bcb05d06c2ab9243bef",
+        "text": "6317333cee69a90e53c39cb58b14b79e3078afb86256829c76e370f3768eb6f3"
+      },
+      {
+        "data": "1771e2c8c94626aae89067571376d9c076386972621c0dd2ab3b72d6e9ef5c82",
+        "text": "a40b09e910c59b69cc771dc8dcb650d9b14ed1383ae81fd8597c343910c3c4eb"
+      },
+      {
+        "data": "476d84e2a23a6f3650c8afeb2a63bede76f3e81d91a6ae23d52d5169a5fce8f1",
+        "text": "565323531391b407768038d731ca3f8db839e092b50e4d250dbc3114016eeec4"
+      },
+      {
+        "data": "98bba414e823895d79963e9abcde33d31ae7f40ed85b3abbec696b3d4d8c9188",
+        "text": "ef03c80b6626cca07efd3e3d709023c17de40de00db316e063a63a21a39e47d5"
+      },
+      {
+        "data": "d0f2064255d53c5d4ea95b1dc8fce3d1eb65cdaddf36217a1f921bf179cfa9c7",
+        "text": "583f91cdcf3e479839e632411b67ca4a76a83df0f1f65bdb431561d1a0eb912b"
+      }
+    ],
+    "docker_build_push/gcp/main.yml": [
+      {
+        "data": "3a40ad0b11a3bf346e1ce213ddb696e83ea719c82d7e8429af5bba024ad2ec47",
+        "text": "fe24a8db7470a3cae64e9fece7cfd212586c0779aa96d9cddb3408736e8abf2f"
+      },
+      {
+        "data": "47594093d1afd47923a32728143a705b746ba62e66eda1a70aed6d19c4db846d",
+        "text": "af9c2a29a805b47b5f533c73e257d0adac225c2d2e99db404d79d9579a1f8336"
+      },
+      {
+        "data": "216abc7d050c8d62694c129238b5982d2930e3713edfa0595e8f3412e8e44ec0",
+        "text": "6e525fd91db05daf847b3c17cbabcc7653d22d3aac4152abaecbda0fbc2ef514"
+      },
+      {
+        "data": "9958abcdda44690ee1941c93aad18cbf0617df701f71c3ddf67baf8b7c4844f0",
+        "text": "9fe656a5f4ed4a9ac019e43d708f68c56685a31b2635195e45a48b31249dfb3a"
+      },
+      {
+        "data": "970d659d2e28de4ad24333bbfe66664a7901b1f194dd72d265f5c0cc648414df",
+        "text": "21e6a6e5921aa7a181d588bad3b365400cc7653020ebc7f1623e0e1a215e46fb"
+      },
+      {
+        "data": "be11696c87296fcca3dd3c4d40199ceed81f821d9e6ca461dc3dadcf129dd128",
+        "text": "c9dafca2e4f771babe2ce4cc500cab3e7cdf5ac7e45d97338cc48841b5db987e"
+      },
+      {
+        "data": "e22081de2b0ce6ce2f1640c3ad389548072602f1afc6ad83bed395a8999b8fa3",
+        "text": "feaa68e76f081adc4a7c80ee942f2e95311b5b50ac8d01c1b36b12b634ec7084"
+      }
+    ],
+    "docker_compose_deploy/aws/inventory.yml": [
+      {
+        "data": "f94b42e7c961f67ceea154205de7457f99f2ffb9d5dd8d0a350209771d7cff77",
+        "text": "4f70ea5633ca80373573fc28a9ac5cda7e7fb2e745afc6153d7a649ba2065402"
+      },
+      {
+        "data": "fe032f715338631cb61781afe33a6daf5f05119b31a8312fe24070599fa0588f",
+        "text": "09e552c0f18ca5f4ac37e732f4aa4f2c8e46109856bee652286cd107fa731ff5"
+      },
+      {
+        "data": "9e03dcab9cdb92eef9965c7c7ebda559feb354fb683c476bdcc959318dbb7337",
+        "text": "0dcdcbae2cfebc285a05a7dac4713ca2e1d18316a637dd4d805dad870519f0ed"
+      }
+    ],
+    "docker_compose_deploy/aws/main.yml": [
+      {
+        "data": "cfa1858e6935a034f996bd5c88a69f23df2e7c7380f66a123c2721284c131046",
+        "text": "9896d2a54a4748c6a766abf89259c11a8ab55fa814c54c1f3407ee6dee0bcfd9"
+      },
+      {
+        "data": "9301558a2d7813c810e5dba1e3d753dff61bd0cf0910d0fce353dd90b34864f4",
+        "text": "75e8e759e470d8b3b435b146c36864ad7fff9a2642db21526c87911eb71bb019"
+      },
+      {
+        "data": "1d45fbafc4f650a00c57550083caf055bb713e1b2ccecbd0c8324e0c45d5c3b9",
+        "text": "059b480c0f317ba30b40e8d26f72f06f53348e5ecd031920674b0f562682e1fe"
+      },
+      {
+        "data": "7a39c68023fd3b9f570c5d126ca8f10aaf75740db318af144e28199f82e890c4",
+        "text": "836731bfda4e3427ed373ffa9ea2af79b8e1a899c1ab9856a699690d1590b450"
+      },
+      {
+        "data": "735fc2e7a3471327a7d05db04aa0bc261a6cf1cb66ccc15e77983e2cc1d485c5",
+        "text": "0b6adb6fe3ef4345bbbf83412ced6976bbfe7e3465191c1aeded4ee49d38ca0b"
+      },
+      {
+        "data": "0c784834562d4c8b0dc14c0c968200aa0fb9f9062a295ff7bfa908d6e082df2f",
+        "text": "a67b38baeceb0731f02a6f00547661f5d7f59e3e67dff5baee9aa2b7f184c8ad"
+      },
+      {
+        "data": "9dc41b9d05e9cb8862c214bdb9b7b54598b96f8e6632ad0036425efbbb21e4b8",
+        "text": "7a839d4d40ada672ffef0f09adfa601ad43fe3e47e4e569af3463927346aadab"
+      },
+      {
+        "data": "61136c6a07283cc00d6f3a8d0449e06c0cb1f0406c2fb3019eb30f6685f69c0c",
+        "text": "0399952060280611b231a5c435aa7086aa4a2cb0a2bd556606274dc7cf2483be"
+      },
+      {
+        "data": "808b19be205e24f22ba7a8a7470752807a36e2b6be30eb136e2d8e700339bc49",
+        "text": "a004ef2abadcdab4bf133ec191763314bb4dbcef187ecc79731b7107f696db45"
+      },
+      {
+        "data": "51cd48c5f0478d66633c36f8db65c7683c7b9af9fbc5bc9169c8060208d16efb",
+        "text": "0300aa94149b22239de940b8b5182c770741bb4a4f8475bea43ceba7d2a9835a"
+      },
+      {
+        "data": "3f73c97b7999696c34f4c5f5050dd4c41bba67bf407166045c1822be5662c5c7",
+        "text": "561bae7adcf2a2ba472c72e469b60cd9dd8aefb950c64b3290a748ab32465442"
+      }
+    ],
+    "docker_compose_deploy/gcp/inventory.yml": [
+      {
+        "data": "ba949993b4eefa1d08bde72a6c521dc9c03860361299723fe7cb3b863b7c7dfb",
+        "text": "5c68eb4ab2c2f71fb41192cad8b0db30a7e75f84d373aca1dd0252638a8f8997"
+      }
+    ],
+    "docker_compose_deploy/gcp/main.yml": [
+      {
+        "data": "01c8dad752e7e51347be164204743862501533511625fd854aa69bc33fed060f",
+        "text": "1cfa0d90347677f9e7501694220f0e8da602888adc530227d16107e479c83666"
+      },
+      {
+        "data": "8d95a4f2c37cc2d3aec07eee003d15ed8356c0186c179e91e57c2d82dc8ca6e9",
+        "text": "9617cfd0292f4819aace47944f8b0f5d6a6c5aec2556efc99e5ff3dd9d0fd37a"
+      },
+      {
+        "data": "0863c58f8a863e9eb83f7806a0911fe341402da269148217c7b8438b0fa67870",
+        "text": "791a79c697e3933b4efad8aea2dcc1d38cb790db4ded483f65a218ccced68004"
+      },
+      {
+        "data": "3dd2d31a8d0b9e840f63c9cba947d4d0b332b652e6f6d60512eaf42d8990f15f",
+        "text": "fe2eff18496d28a409700f7faab82a31fbf89a387422f3be5f8c1259313605b6"
+      },
+      {
+        "data": "9ec85e34dd5ba320428ae48ac93369860ddca495f1dfd75b59cd629c711e71bb",
+        "text": "c08ef55b8ca33d47ff136e068cf4f37635e145d281b25309428648e1e827e47c"
+      },
+      {
+        "data": "e8c0617f1727357f85dd5b1729ae20a767e049cc137359071b0b83e15dc0cab6",
+        "text": "f96edc9b12e6b85d80062f85659bb38a16b63954f8a878cb804493f8a9af0642"
+      },
+      {
+        "data": "4f61b2171d372aafb1a9cfe1c52e3e79af7a0c32a7c355c461619c6f1c8b28bc",
+        "text": "3fbed7b2f12c9491914d973e62b39a1e64fad6c012f3d0449583d3b23e590956"
+      },
+      {
+        "data": "7cbfa38d801b159d3153ed23f21200f7dfe0ad39d35968bfc704712db217bc29",
+        "text": "802bc2f913d4bbd1a2b7bb6a63b29cab6affebbe3fd99cd07a08320823f5dff6"
+      },
+      {
+        "data": "932f89822720e766e6d824e4e059c01082f459535a84b81c6b45f904a996ec50",
+        "text": "65344c17899291693ec7798e75fd5d5d715455c578d43d922f33029313c8de99"
+      },
+      {
+        "data": "13e17f2d785248f15262b1249c446b9ca381d5422058b71211ae9b819b117f86",
+        "text": "eb0d69cfcf55a4afd4eaeb36c592ff158ce3d7bc6d3e71c6ca7781e5c6f8548d"
+      },
+      {
+        "data": "cf5a64c1af3b2d59c703da0c988ba0509d92e777444e998c644df67c74c0162b",
+        "text": "92e9d4177469e36fcbecec3bc7c0777d6bfff94b6ae328582cd071624e8676e9"
+      }
+    ],
+    "docker_compose_health/aws/inventory.yml": [
+      {
+        "data": "f94b42e7c961f67ceea154205de7457f99f2ffb9d5dd8d0a350209771d7cff77",
+        "text": "4f70ea5633ca80373573fc28a9ac5cda7e7fb2e745afc6153d7a649ba2065402"
+      },
+      {
+        "data": "fe032f715338631cb61781afe33a6daf5f05119b31a8312fe24070599fa0588f",
+        "text": "09e552c0f18ca5f4ac37e732f4aa4f2c8e46109856bee652286cd107fa731ff5"
+      },
+      {
+        "data": "9e03dcab9cdb92eef9965c7c7ebda559feb354fb683c476bdcc959318dbb7337",
+        "text": "0dcdcbae2cfebc285a05a7dac4713ca2e1d18316a637dd4d805dad870519f0ed"
+      }
+    ],
+    "docker_compose_health/aws/main.yml": [
+      {
+        "data": "8b9a7a261842de7799852d2d5bb28eb4e19e3337f377bcc97604aa72e8b3e22d",
+        "text": "5169b5d5f2dc49a96c91775dbd7edf7715e079db39e336d42d918a6dce0441d3"
+      }
+    ],
+    "docker_compose_health/gcp/inventory.yml": [
+      {
+        "data": "ba949993b4eefa1d08bde72a6c521dc9c03860361299723fe7cb3b863b7c7dfb",
+        "text": "5c68eb4ab2c2f71fb41192cad8b0db30a7e75f84d373aca1dd0252638a8f8997"
+      }
+    ],
+    "docker_compose_health/gcp/main.yml": [
+      {
+        "data": "8b9a7a261842de7799852d2d5bb28eb4e19e3337f377bcc97604aa72e8b3e22d",
+        "text": "5169b5d5f2dc49a96c91775dbd7edf7715e079db39e336d42d918a6dce0441d3"
+      }
+    ],
+    "docker_compose_run/aws/inventory.yml": [
+      {
+        "data": "f94b42e7c961f67ceea154205de7457f99f2ffb9d5dd8d0a350209771d7cff77",
+        "text": "4f70ea5633ca80373573fc28a9ac5cda7e7fb2e745afc6153d7a649ba2065402"
+      },
+      {
+        "data": "fe032f715338631cb61781afe33a6daf5f05119b31a8312fe24070599fa0588f",
+        "text": "09e552c0f18ca5f4ac37e732f4aa4f2c8e46109856bee652286cd107fa731ff5"
+      },
+      {
+        "data": "9e03dcab9cdb92eef9965c7c7ebda559feb354fb683c476bdcc959318dbb7337",
+        "text": "0dcdcbae2cfebc285a05a7dac4713ca2e1d18316a637dd4d805dad870519f0ed"
+      }
+    ],
+    "docker_compose_run/aws/main.yml": [
+      {
+        "data": "2cefb52b3e1cb52ed9487b8bd2311b8bbf6e37f495a00c01e7b8455c85f914ac",
+        "text": "8b9085a31891b02c7902b1fc8314d405e4c92cd2b01910f00d39c51ae7d5145f"
+      },
+      {
+        "data": "1bee24f20730300228744647948bd2859472d5db812b35c40840178d0ad57d08",
+        "text": "d1667bfcac0f1b47861b147adf2f98e4e39974e0937e77632cd69094517403b0"
+      },
+      {
+        "data": "5fc9baf31560d06ff7e528c4282d85b726bbfb6779933e0f8e5bc83405260f86",
+        "text": "f739a917b1014737ddaa73f6a2b647a5f54d181aef8795254b35581babc23af2"
+      },
+      {
+        "data": "4a3efe46b753b52541dedf1f9b6a5c70016e652a7c326d4f924d3727982658fc",
+        "text": "eca61d3edf65733f092fbd1092980c2f6d300ee88e35ce6c974ebbcc65697238"
+      },
+      {
+        "data": "6f8782a6688f97340406af119d3d5ed11af89ba7db19ceab63be67f48feca2df",
+        "text": "dbab3c11aae98dddd8936c6b593d697d32163317f372cad08471021868e88a4e"
+      },
+      {
+        "data": "a244171d26b2b8c10a3f02177276090c9419458ed4a09d8d386314e42f958120",
+        "text": "e087085218cde75f0e9708e2a606fed0345d3f6cb33e4fd09315dd95fcd9140d"
+      }
+    ],
+    "docker_compose_run/gcp/inventory.yml": [
+      {
+        "data": "ba949993b4eefa1d08bde72a6c521dc9c03860361299723fe7cb3b863b7c7dfb",
+        "text": "5c68eb4ab2c2f71fb41192cad8b0db30a7e75f84d373aca1dd0252638a8f8997"
+      }
+    ],
+    "docker_compose_run/gcp/main.yml": [
+      {
+        "data": "2cefb52b3e1cb52ed9487b8bd2311b8bbf6e37f495a00c01e7b8455c85f914ac",
+        "text": "8b9085a31891b02c7902b1fc8314d405e4c92cd2b01910f00d39c51ae7d5145f"
+      },
+      {
+        "data": "1bee24f20730300228744647948bd2859472d5db812b35c40840178d0ad57d08",
+        "text": "d1667bfcac0f1b47861b147adf2f98e4e39974e0937e77632cd69094517403b0"
+      },
+      {
+        "data": "5fc9baf31560d06ff7e528c4282d85b726bbfb6779933e0f8e5bc83405260f86",
+        "text": "f739a917b1014737ddaa73f6a2b647a5f54d181aef8795254b35581babc23af2"
+      },
+      {
+        "data": "4a3efe46b753b52541dedf1f9b6a5c70016e652a7c326d4f924d3727982658fc",
+        "text": "eca61d3edf65733f092fbd1092980c2f6d300ee88e35ce6c974ebbcc65697238"
+      },
+      {
+        "data": "4b64aeec7de7f4e15f928d9f6ca4132842668ad0dbed26b4c3593c6373be01aa",
+        "text": "78a83ead4d93f3133d461cfe361de82e5ff254e16ce1845bd74802324b46adef"
+      },
+      {
+        "data": "09435c42eccbad41c9695ea94a3f6a523af647554791a3d6af617cda836ddd40",
+        "text": "e6bd8f9d0c278eedf3ac9c796652db565319257553755d627ad8455a9c6b9449"
+      }
+    ],
+    "docker_compose_snippets/base.yml": [
+      {
+        "data": null,
+        "text": "dca4c6308878e9d2460e116b8599bd41a95d06f194705304456483323824ef27"
+      },
+      {
+        "data": null,
+        "text": "57867ef0dac2b52943d5744a986cdd5ccbc7aadd68effbb4bcbc62e6f1aa6c0d"
+      },
+      {
+        "data": null,
+        "text": "c563810d0c1c9020afcd4b60f98ae2895567be10b41d5c7987ca5793ea9246a7"
+      },
+      {
+        "data": null,
+        "text": "cbc427ce7049f76cf6f8def9b81bf2d9c7f8fb254c21c60cc32091a9898c3804"
+      },
+      {
+        "data": null,
+        "text": "7c2e37260022d60f25583fa994499938a7dbbcae8bfbef5fcc356f0c6a301aba"
+      }
+    ],
+    "docker_compose_snippets/elasticsearch.yml": [
+      {
+        "data": null,
+        "text": "0447b0df4ec15607eff74ac37ec50a77d75fde35000405a314ce9f8d1c47c7c3"
+      },
+      {
+        "data": null,
+        "text": "ffbfd4ebbe1f3f22b74eecff894f4eed2752cf055e5ba884b35a7c75ccc4a069"
+      },
+      {
+        "data": null,
+        "text": "32f2024ee000b3adc0ed3c7e747fd8b7d91eb78491dd6c75077b97f3a374b504"
+      },
+      {
+        "data": null,
+        "text": "26ca5e57214d79ded79d38a25c89236c477beaf632946c3d95058d8331c1fdaf"
+      },
+      {
+        "data": null,
+        "text": "8ec909c4a0f991011190ba0928f4d8ae61fab8244fd38552a15556cc4d16c259"
+      }
+    ],
+    "docker_compose_snippets/kafka.yml": [
+      {
+        "data": null,
+        "text": "71ba2040ac8785d763492d3077a7eba85256189553a407622e8dd6514cf8e1eb"
+      },
+      {
+        "data": null,
+        "text": "a355b1adf3a4519171d1c4081654572d8653a6b686f9e4e978d01a37428f717f"
+      },
+      {
+        "data": null,
+        "text": "a8b6e476fdc26427cc98615b67ce782288931b946ef113782b992add0be7582f"
+      },
+      {
+        "data": null,
+        "text": "52bd343511bcc873791e0bd6582fe693be0fd412eb388fd19a4b3320dd0fec5c"
+      },
+      {
+        "data": null,
+        "text": "08445e1850c0689c5447096494143abf2c04352da0cfd6cf06737718af2f827b"
+      }
+    ],
+    "docker_compose_snippets/mongodb.yml": [
+      {
+        "data": null,
+        "text": "4f2598d3a66c8c72fe2dbd50330ac47605990758bcde47d113fdc73b23b7a786"
+      },
+      {
+        "data": null,
+        "text": "12e69f4b36512fb09de3447c1b24d222f1de7a69251804c395f4de9c2c253511"
+      },
+      {
+        "data": null,
+        "text": "f29088dbe03c61523caf5ae7312402d04d8768d1da80fd6978c4943937fafc2d"
+      },
+      {
+        "data": null,
+        "text": "d56ddfdfc393349f3fbcccbdca07d879977d1f284f3036027fbcdb7c4b9d7524"
+      },
+      {
+        "data": null,
+        "text": "2ff50818063c81cfc15ea98c0ccf8c5938700fc3e19e783e6b14a67147b0c5f6"
+      }
+    ],
+    "docker_compose_snippets/mysql.yml": [
+      {
+        "data": null,
+        "text": "5a43f810d391954ce353a6ec7b17f5399a2493403593ded7d28ddb66bd731d7d"
+      },
+      {
+        "data": null,
+        "text": "4fefb5465f78db5273a55abededb6c18eba49f1f76aac8147884534b764ec1a0"
+      },
+      {
+        "data": null,
+        "text": "105bad608f6f425d9c462851abaec10d88251f77a8e61ece1e063f4dba4839c9"
+      },
+      {
+        "data": null,
+        "text": "0416e2161975332904a1b3a1e2f30fcbc1a1348417ba7d4ad1fa44e13aa726c8"
+      },
+      {
+        "data": null,
+        "text": "48f4a21832ac58f4a62258e2eb9a0751654feabe580eec7ca39a08fed8cd170a"
+      }
+    ],
+    "docker_compose_snippets/postgresql.yml": [
+      {
+        "data": null,
+        "text": "f2d24e275c573c8e081bfa935d48cefe4f00bc8e9da9e2eefcf23128deaa85c6"
+      },
+      {
+        "data": null,
+        "text": "bad301e30596aee9d03ac2312612abbbdc8991048a43034ff20961bae07e4ae3"
+      },
+      {
+        "data": null,
+        "text": "9ce848668071f709da8071afa15fefd0af078bf94304b238eee3bddf11f593c9"
+      },
+      {
+        "data": null,
+        "text": "cf173c39dbb9c03cfff0abd3032c9faf6892cfc2c7ad84753c208407add553a9"
+      },
+      {
+        "data": null,
+        "text": "8d55e97069e9a9eb39b48f85de638e7f38b86eb37d7ef3a82bc3be3d1b58bdf7"
+      },
+      {
+        "data": null,
+        "text": "3a7c550ea8284601d64444ae2efc83cb28704400b322f32c1413d2c2e5d1e6d8"
+      }
+    ],
+    "docker_compose_snippets/rabbitmq.yml": [
+      {
+        "data": null,
+        "text": "af238f36dcb43e32db093803ba80863e154627412a09ab57af790763897e06f3"
+      },
+      {
+        "data": null,
+        "text": "1f6f832137eaee838ffbc484c5d2437e0fd47d39affe99736ae83bf11ae079b2"
+      },
+      {
+        "data": null,
+        "text": "a1bd30ddaf12f721666b64731dcccabba815f243f269e2fd187d99dff37fd87c"
+      },
+      {
+        "data": null,
+        "text": "9e0743a60f2895018482c048b475585b8f8378e7a12c41c6b1bc189c0702f180"
+      },
+      {
+        "data": null,
+        "text": "7866f00992adb46603d6dd2fb826877f4eaf8e3b661882e0242ff164feaeaf86"
+      }
+    ],
+    "docker_compose_snippets/redis.yml": [
+      {
+        "data": null,
+        "text": "c1aae07ccfdd2454cebf8c990aaee036102b2901df8dc3798e90f04a4cf7c575"
+      },
+      {
+        "data": null,
+        "text": "aade89918928b6a7c736e856b5b772a81740dc61261eb19bde65b6edad5081a2"
+      },
+      {
+        "data": null,
+        "text": "d80d90aa675f73194f58bf84dae613fd06c138e95a3a4bd071f9be5a295233a3"
+      },
+      {
+        "data": null,
+        "text": "b1d951760a4bed07a4f052cb235527d000769aa63338e7e781b66a69d920353d"
+      },
+      {
+        "data": null,
+        "text": "440f9e6ce5bdc24eb1ea44b92dcec539b453891db70fe97096208fe38abc3881"
+      }
+    ],
+    "docker_compose_snippets/services/container.yml.j2": [
+      {
+        "data": null,
+        "text": "470c0789fed840008ebb1d619c645b5cb69c5271db6299640317e3258788f29f"
+      },
+      {
+        "data": null,
+        "text": "4c2ceb6a3c3d7aba255ee56de5b23c0e184e82c0541a166e8c8bb4c4c225258e"
+      }
+    ],
+    "docker_compose_snippets/traefik.yml": [
+      {
+        "data": null,
+        "text": "1daa8549b840da1ee3f8ef4e79e22d5fa2da41ea1a261568491bb390ea0820b6"
+      },
+      {
+        "data": null,
+        "text": "ba7b1e1e19e2fd88a40082cd3f5cb36cd5c976a75c9413b965b0651bdde6565e"
+      },
+      {
+        "data": null,
+        "text": "ff37158dc9fca742e6ddeaf8bba05e9c2a2184217b0b8e5d82f35fd71a095dc5"
+      },
+      {
+        "data": null,
+        "text": "408cd6ddc9b744b0946b54e0be521a73a736b3a206cfee57de3829c299a73da9"
+      }
+    ],
+    "docker_compose_snippets/weaviate.yml": [
+      {
+        "data": null,
+        "text": "1a3115dbbad482f59a1fcfcdd9f553f0e39600ff5c6bba0133239ab71cf29032"
+      },
+      {
+        "data": null,
+        "text": "9a2937b1c4b1d9648b1bd2130526f30f585ee0c88b7c971d24b5b66cd1de984f"
+      },
+      {
+        "data": null,
+        "text": "f28e4d662d0443ca4c099b7fceabf17607026df2775c3237d91c0fa2692afc21"
+      },
+      {
+        "data": null,
+        "text": "fb760ac112800984d5b94fa8eff77ea1e799e7fb8694c7d20b33819a60519a2e"
+      },
+      {
+        "data": null,
+        "text": "beb27b883766c2139996482e4c90f8e37b5686024d43e1fdeb59b89f15ccbb65"
+      },
+      {
+        "data": null,
+        "text": "d8940d48716ff278f4d1112a9532528c87aca99eaa0e7fafdd656984a920f0f1"
+      }
+    ],
+    "fetch_remote_files/aws/inventory.yml": [
+      {
+        "data": "f94b42e7c961f67ceea154205de7457f99f2ffb9d5dd8d0a350209771d7cff77",
+        "text": "4f70ea5633ca80373573fc28a9ac5cda7e7fb2e745afc6153d7a649ba2065402"
+      },
+      {
+        "data": "fe032f715338631cb61781afe33a6daf5f05119b31a8312fe24070599fa0588f",
+        "text": "09e552c0f18ca5f4ac37e732f4aa4f2c8e46109856bee652286cd107fa731ff5"
+      },
+      {
+        "data": "9e03dcab9cdb92eef9965c7c7ebda559feb354fb683c476bdcc959318dbb7337",
+        "text": "0dcdcbae2cfebc285a05a7dac4713ca2e1d18316a637dd4d805dad870519f0ed"
+      }
+    ],
+    "fetch_remote_files/aws/main.yml": [
+      {
+        "data": "0b97ce71706cb3bf5c75b1bb016851bae3a9e3a26cd6953b5907c01cc694a2b0",
+        "text": "bf68d9666f303f47bede6f474b444ba3ce5a2a67f9c74c565a1a0289728dbad0"
+      },
+      {
+        "data": "03633f2eee07f60ce35b5a0eec2a0870ef96b49c7ee5327a08fc3ead3f29b827",
+        "text": "5387acf85bcab584c13bcad9cc21a09bad0795f2c066093eef40f0965cb2fc41"
+      }
+    ],
+    "fetch_remote_files/gcp/inventory.yml": [
+      {
+        "data": "ba949993b4eefa1d08bde72a6c521dc9c03860361299723fe7cb3b863b7c7dfb",
+        "text": "5c68eb4ab2c2f71fb41192cad8b0db30a7e75f84d373aca1dd0252638a8f8997"
+      }
+    ],
+    "fetch_remote_files/gcp/main.yml": [
+      {
+        "data": "0b97ce71706cb3bf5c75b1bb016851bae3a9e3a26cd6953b5907c01cc694a2b0",
+        "text": "bf68d9666f303f47bede6f474b444ba3ce5a2a67f9c74c565a1a0289728dbad0"
+      },
+      {
+        "data": "03633f2eee07f60ce35b5a0eec2a0870ef96b49c7ee5327a08fc3ead3f29b827",
+        "text": "5387acf85bcab584c13bcad9cc21a09bad0795f2c066093eef40f0965cb2fc41"
+      }
+    ],
+    "frontend_bucket_cert/aws/main.tf": [
+      {
+        "data": null,
+        "text": "05f7eb3130577809d864d3166237e42fcabe3ad9511659cb8123633964ff70d4"
+      },
+      {
+        "data": null,
+        "text": "39e4f09f3048756ec92c31ab96eef3102c46f3ea9fe221c10fa6c39690aed435"
+      }
+    ],
+    "frontend_bucket_cert/aws/outputs.tf": [
+      {
+        "data": null,
+        "text": "23e523176a6dc5f694d0cfdcd2d7ba0b4bafb655b35bedf8f5195a54ae381965"
+      },
+      {
+        "data": null,
+        "text": "13fe70cf628c1602969202353dcc691972f4e1e337770649cae3e981178692bb"
+      }
+    ],
+    "frontend_bucket_cert/aws/variables.tf": [
+      {
+        "data": null,
+        "text": "497591c8dd554fea0516afe60a90628cc21c3c55102b3d7aa568e8bf5a1f73f4"
+      },
+      {
+        "data": null,
+        "text": "8ce28eb460a1278ecaa2bce930dd6bf0e154eb956a9e5fbee2354d8913277f39"
+      },
+      {
+        "data": null,
+        "text": "8975db4de57113459741445f6865900c8197583af433212fd20d4d3372490a72"
+      }
+    ],
+    "frontend_bucket_cert/gcp/main.tf": [
+      {
+        "data": null,
+        "text": "6c7ca7a8403c98b3c75321491f9ba77d0f188754a62c840f639fb764becee8e9"
+      },
+      {
+        "data": null,
+        "text": "aad39bd5ef8bd94b692de8c995e273475e86da5fed326db0bbefc87bf861eb9e"
+      },
+      {
+        "data": null,
+        "text": "b3762b6f7dbd3834f9fbf942fffab52cfdef288277c8c9d9b9a937454f3c0fb8"
+      }
+    ],
+    "frontend_bucket_cert/gcp/outputs.tf": [
+      {
+        "data": null,
+        "text": "92f7538daf785b4435bbe9f0d7e2c05831baf9a88456106c0e4165b65c33a8f1"
+      },
+      {
+        "data": null,
+        "text": "6610acefd2837aa23fc0425d6ca72b643d7edab89046c9e394dbfd305d87ad32"
+      }
+    ],
+    "frontend_bucket_cert/gcp/variables.tf": [
+      {
+        "data": null,
+        "text": "79017b52a7361124711b4d0c5061d73c2b243c9a9737ae9d58df6b09b958c997"
+      },
+      {
+        "data": null,
+        "text": "892a7aee8b6dda49b3e4ef93d47c8e1989099ac8013c017d54d27463b3b82f86"
+      }
+    ],
+    "frontend_cdn/aws/main.tf": [
+      {
+        "data": null,
+        "text": "75c07797b7e51a7bbd8b2dd4786cb910076b2497232c9cb9b308a625ec51a656"
+      },
+      {
+        "data": null,
+        "text": "414295bee5b6d676dcfabafd3e7b893e32973e9e27f1057f37dc69cddf007a3c"
+      },
+      {
+        "data": null,
+        "text": "f32db2789ed863304ff799021173ec1668f1a6e4579a129230ebef767dcf5d69"
+      },
+      {
+        "data": null,
+        "text": "bb35e58f476d701ef4ac618a151c323d5ce1eea89b20d4c5d9c1a1ac0517d85f"
+      }
+    ],
+    "frontend_cdn/aws/outputs.tf": [
+      {
+        "data": null,
+        "text": "3a605e26f9556a38dfef23ac5a8d1daf7e2b2fe4c146f4a97398ccf5a01ae1ea"
+      },
+      {
+        "data": null,
+        "text": "be8f0f79f18dc04e69ee809a75a83a2d7b8c0491276d21ad820880785296d75b"
+      },
+      {
+        "data": null,
+        "text": "21bc898d46a8fa5ad28e1edf34f8498ebdbc4408f46a3882c2f126afa52f7696"
+      }
+    ],
+    "frontend_cdn/aws/variables.tf": [
+      {
+        "data": null,
+        "text": "497591c8dd554fea0516afe60a90628cc21c3c55102b3d7aa568e8bf5a1f73f4"
+      },
+      {
+        "data": null,
+        "text": "8ce28eb460a1278ecaa2bce930dd6bf0e154eb956a9e5fbee2354d8913277f39"
+      },
+      {
+        "data": null,
+        "text": "6fedcb3ca4aeafc7e6ae3c3b2a34420915ab8bc0dad962e323cb6032a3eab9d4"
+      },
+      {
+        "data": null,
+        "text": "ec738514be3324877077810c1439026152401dd33155d8fe85d705b12ab75064"
+      }
+    ],
+    "frontend_cdn/gcp/main.tf": [
+      {
+        "data": null,
+        "text": "a946725fe53b482274c77ad40fe9be9856400f5c9021b0c3988cb0face0f56ab"
+      },
+      {
+        "data": null,
+        "text": "ac91290eec703b22f0a496040509479bcff7756705cc6d32d6792b3009217f80"
+      },
+      {
+        "data": null,
+        "text": "3376c9a6495b9a4ac2373f862181802d89aa31171412190a71f7b06bb17a0914"
+      },
+      {
+        "data": null,
+        "text": "f1e8cc2cf3e57f52f7c85117f012a1d8d4c10788b7de33e94051dbe9c2b0eaa4"
+      },
+      {
+        "data": null,
+        "text": "4ac227aca0098215b2384827d5d7a9d07e89ca6b15443bfdaeb2a08cada9c836"
+      }
+    ],
+    "frontend_cdn/gcp/outputs.tf": [
+      {
+        "data": null,
+        "text": "5389680f65612cd15d15ed48a79d15e6a8fbafc397caff5b461825397127d35e"
+      },
+      {
+        "data": null,
+        "text": "f7b7663bf49c9bd09d691c265ce23c8f0e7e4a50bb6a96dd653a0913526d3dc0"
+      },
+      {
+        "data": null,
+        "text": "d12a8371ccd5c6d58195d25297ee7438189199452c37fa899f9e1fca1d453766"
+      }
+    ],
+    "frontend_cdn/gcp/variables.tf": [
+      {
+        "data": null,
+        "text": "79017b52a7361124711b4d0c5061d73c2b243c9a9737ae9d58df6b09b958c997"
+      },
+      {
+        "data": null,
+        "text": "92c0306850a20d0f7cb4f91f12c8cafaa01838dc445e0ea60c486312eaaa5a51"
+      },
+      {
+        "data": null,
+        "text": "f4a02db4d05aa0ae3b882b17ec7b01924d326b5efe6cab8cbfb94b8695ea3fcf"
+      }
+    ],
+    "frontend_deploy/aws/main.yml": [
+      {
+        "data": "4977528a7adf3705c1a8e3728ca33f042da2159a4389f0c5f6a22e01dfde3a17",
+        "text": "3f3c3bfd7ea92441d23ebae1ef08f82a88317a9886208bffefa1cf5bd14ed5e6"
+      },
+      {
+        "data": "1cc9a79efc38bf9b8e2ea1ea2c478bb10144e43219added1a1e974af6c4c2bfe",
+        "text": "2d96eedc7d1573ae99676c75c94623c4fc37bb43641f15e047ee2fc44a3078ec"
+      },
+      {
+        "data": "33b376f47adc93c8c7f6ff49cf2c067915cf83eb58ac85a0dd7c752d131a18e2",
+        "text": "7514126c08a7ce22eccea7121391bbf6fcb898720a07493f577209f5b610abb2"
+      },
+      {
+        "data": "6d2e44897a528e0625e74a51b9a4d13a7ddd11eb9605d8a5420ef55296045b13",
+        "text": "0a29bc5fd4d579b5e15862a07d8be7c1f2f5d121808711991eaf0a2e7f163aca"
+      }
+    ],
+    "frontend_deploy/gcp/main.yml": [
+      {
+        "data": "a37b7f779b1ae1c04621b1043e0fc7b5f3ec943546a4e8d48c48466e8bab90ba",
+        "text": "348a2e3ed59e4bd7fe28a3fe28836133bb56e2fbbba50b44b7e739708b4a8a35"
+      },
+      {
+        "data": "59e2c40001053967cad4186a5e8da51525801fb8af7488d6d552024539213811",
+        "text": "da5ece9e01b1c840bc15d31471bce4e6338be8ed11d9de8dbcbfc5aa15381058"
+      },
+      {
+        "data": "13d164ca94c09b532602f4770126f0fd5149f13b990150f24decb0922e4fae67",
+        "text": "76a83bcf64e12b4a713c02f93cc661cc696be5d015ef29f3f8590d84e675ac80"
+      },
+      {
+        "data": "cdaaf8b1d7eaffdcf28b137b41919d2c1eb55e385d51d96f6951941cfce5f509",
+        "text": "a223c3f491a678e77b6fc64fa0275865d78448f9109646d8fe50b7c1b2cdb58d"
+      }
+    ],
+    "virtual_machine/aws/main.tf": [
+      {
+        "data": null,
+        "text": "b5aeefe4a2a3cb759cfd9a42ddc849d2de61ee00ef99f0142ed7dc7db9c8b363"
+      },
+      {
+        "data": null,
+        "text": "d5852f23b4410b355778d6c251182fbae4e2fccbad20cc7694ddcbb3b40007e6"
+      },
+      {
+        "data": null,
+        "text": "1edba4741a009ec7f69b3780cfbc129ecb36fe340ac8e59e1475c5d0a91bcc52"
+      },
+      {
+        "data": null,
+        "text": "fcee346b65c35cc218bbba9978c4e92c68161197c9fdb2ef3bb65e108c8327a8"
+      },
+      {
+        "data": null,
+        "text": "e4b61fd8ceb5b5813c960bddd07e67637b267a87936d413e8c6ea650e79e4605"
+      },
+      {
+        "data": null,
+        "text": "36984728a78d65e207509330e4ac020d4d0fc026cca77a99c8c1117a35291b74"
+      },
+      {
+        "data": null,
+        "text": "35c41e4ff54cb6170839ac6099ff23426420d28113ab12346da6b75dabc0c4cb"
+      },
+      {
+        "data": null,
+        "text": "7182af30e6a659d1842a4d1cf22d53a6c5ba0494df14214f4ef078832a29ac10"
+      },
+      {
+        "data": null,
+        "text": "9078f45c1e8a25385baf0223621d1e005ecdb051f7c28e81fa5d193587f6238e"
+      }
+    ],
+    "virtual_machine/aws/outputs.tf": [
+      {
+        "data": null,
+        "text": "7053f6a8e5a93fe41b89074bb6d32339fbad5679ca2f4279541697505211fb0f"
+      },
+      {
+        "data": null,
+        "text": "95519098e323f5beb0791c5bb4de9675acf3851116ade9ba7f84cd6ad4f6bfd6"
+      },
+      {
+        "data": null,
+        "text": "bb5c59b239e041f91b238d814de720f8e5a9701f283b58f1e13e00235df0f52d"
+      },
+      {
+        "data": null,
+        "text": "f0457c28f6dfdd0eb4a148ec5b3d2078f2c92031eb3020c4a819cd3f38026174"
+      },
+      {
+        "data": null,
+        "text": "00a9bc687946c1a8a998140b31c3190983fcc90aff6e90ae92ed33f21cb4b90d"
+      }
+    ],
+    "virtual_machine/aws/variables.tf": [
+      {
+        "data": null,
+        "text": "ddddecf744f3550b18b4597d061f8bf0e6f06b334ce41cdbe2abf81519db9e66"
+      },
+      {
+        "data": null,
+        "text": "e08cde080db8b73df6850f4997ac471f1567669b4fc830e8da0f066341e3a0c6"
+      }
+    ],
+    "virtual_machine/gcp/main.tf": [
+      {
+        "data": null,
+        "text": "57eb51fda6d0c4dff0f73c00935268253d40146b4933d0a0fa4935d900928ffa"
+      },
+      {
+        "data": null,
+        "text": "9e92bbbd19f9490552247089673503c648eddcd10093e74f0686b54d11cb3fb7"
+      },
+      {
+        "data": null,
+        "text": "be5dd09d855f131b5cf17b1cfbd4db5de92edd34649854aaf455056e441cea84"
+      },
+      {
+        "data": null,
+        "text": "e150ff31c9c3575044b6d72359275271cdce814a043bfd2bd96f319dad9f3ccc"
+      },
+      {
+        "data": null,
+        "text": "2f14fbdcb7b5f09fd3b14bb84111ab862414a79c52d35ac465079f26c8100650"
+      },
+      {
+        "data": null,
+        "text": "26f0a8774c022f49ace7516ca50eb4506105acddd4e0403bae5088bba8638901"
+      },
+      {
+        "data": null,
+        "text": "d2c370c13a03bca5da947a1bd8a13f3cf06d47a5d9c0f54a22c30cd487e70174"
+      },
+      {
+        "data": null,
+        "text": "6f45800b4b2f9c39a81714641e96b2ccf57bef146c3df993d248a6167dc7e474"
+      }
+    ],
+    "virtual_machine/gcp/outputs.tf": [
+      {
+        "data": null,
+        "text": "5fc977266966d0c5132c96eb3825c7dc09651848c8bbe18f37508003b713db4c"
+      },
+      {
+        "data": null,
+        "text": "eac04129bcf241866f4de726c9be3a1035ed831c7b53f7bd62a0a51dd9e4509f"
+      },
+      {
+        "data": null,
+        "text": "8eaa8679d6949e53d2508af08755554ca5978b35cb7d851baf431c80a1543a6d"
+      },
+      {
+        "data": null,
+        "text": "4b676c4b0360ad804bde0d5e4f4e2f9bf9fdc07bf0431278eb6e008b335ee34b"
+      },
+      {
+        "data": null,
+        "text": "808c9b82e504f6859222fd60eee2bd27e39cec0af26f8ad8db8ae8342e221020"
+      }
+    ],
+    "virtual_machine/gcp/variables.tf": [
+      {
+        "data": null,
+        "text": "d6a37f0a39050fd8234d1b394ebfe03527b752b31a61bf7b2d4d9d90cb6e1004"
+      },
+      {
+        "data": null,
+        "text": "5a4768feb2bfdbdabfdb205acb1275f19631c310c1092dca18fa17bcc1ed972a"
+      },
+      {
+        "data": null,
+        "text": "2c904eb1a9d4170d98e87e7066b709b836f2e57c76fe39b34393640f096df3cf"
+      },
+      {
+        "data": null,
+        "text": "8683dde1f214c3cbc5b79a16a9babbac8d6f684e4125a332bd0ac635c5f156a5"
+      }
+    ],
+    "virtual_machine_setup/aws/inventory.yml": [
+      {
+        "data": "f94b42e7c961f67ceea154205de7457f99f2ffb9d5dd8d0a350209771d7cff77",
+        "text": "4f70ea5633ca80373573fc28a9ac5cda7e7fb2e745afc6153d7a649ba2065402"
+      },
+      {
+        "data": "fe032f715338631cb61781afe33a6daf5f05119b31a8312fe24070599fa0588f",
+        "text": "09e552c0f18ca5f4ac37e732f4aa4f2c8e46109856bee652286cd107fa731ff5"
+      },
+      {
+        "data": "9e03dcab9cdb92eef9965c7c7ebda559feb354fb683c476bdcc959318dbb7337",
+        "text": "0dcdcbae2cfebc285a05a7dac4713ca2e1d18316a637dd4d805dad870519f0ed"
+      }
+    ],
+    "virtual_machine_setup/aws/main.yml": [
+      {
+        "data": "0e0adf287c0ab59c11d4ff18ae1bfb8b2bd995e7c29bf1e212ca2d44db19ea36",
+        "text": "6479e8900fa32638bdf794fc5ad90592cf3e5cc1ca58d876d4628c04030ad075"
+      },
+      {
+        "data": "8ade7628e3665f15247d5dd414c0d9dfc050e02fb7791977cb24f91c0201ee21",
+        "text": "e1ec32ade60c2531df226cf9931c6d9ecef70cdd7039325ff0c9f302e38a9692"
+      },
+      {
+        "data": "02a02e5c3869827e87f361c85671f1090af91e684be5051049562d3b8380baae",
+        "text": "8fc79abedbbc86f54e8e6557c78ca681528507999704d6f0e622f68cb4c4acf0"
+      },
+      {
+        "data": "1da3c9e90a1cb290a057e0d487b7d0a8d86548c346a92a062b429ec1533d9d00",
+        "text": "0da4093eca1201a6a8e7f9eec93ed3150d16a868b2774dc93b9071479849dea1"
+      },
+      {
+        "data": "795b0a00070521b5c80898f3f45f9982c9b55348a92ab00c85a816572da07136",
+        "text": "6bfa2a937eb0bd95b007e894a4a25040ca5300899b3800e1bf148b9bab6d8211"
+      },
+      {
+        "data": "e3a1983bd3e4d2ff01cd7da266f4cffad632ab0db24e940e9fdfd84394ca59ec",
+        "text": "e5af2a9811276d23dbeb66d1bbabf5bdbab4fdc50eb296c2a57afcba6e131917"
+      },
+      {
+        "data": "ad60466654b29f4734a81a5ec5fb577d934490d028680922acbc48de2e957485",
+        "text": "d03558315b314e32e968add30fe8f05eac99603777842c3eac023820c1eb3406"
+      },
+      {
+        "data": "0b1c671a2c6b2cea6bffd38b75a80a32bfb8a623c1346ee2e72825bd18951a25",
+        "text": "c8f6b183f4e1b5d5b36bcc25b12c1d6022e4f206e74d6e7431d3195d715f900a"
+      },
+      {
+        "data": "10c1114a97de76b3484c91354316a78af8b20480fbbf3b17da21b77427163a58",
+        "text": "a5f0d009f9d5a9815751ae2e138906a8240710d8bbccdb4dced84d8a8ef6cf7d"
+      }
+    ],
+    "virtual_machine_setup/gcp/inventory.yml": [
+      {
+        "data": "5a9719b24d5afc7605f6a694b355318c11f6d4d994a707591654f13662fb348e",
+        "text": "44767d436f1e6620b87d2f79b69411cf3c8c41c6abe9c21624c1cf6bbbf63c21"
+      },
+      {
+        "data": "ba949993b4eefa1d08bde72a6c521dc9c03860361299723fe7cb3b863b7c7dfb",
+        "text": "5c68eb4ab2c2f71fb41192cad8b0db30a7e75f84d373aca1dd0252638a8f8997"
+      }
+    ],
+    "virtual_machine_setup/gcp/main.yml": [
+      {
+        "data": "d476a7285e3955b6641cd0de6e126584ac7b1548ed549358b3e1f3b5a33682bf",
+        "text": "337b3f2c979f7ac30130676c54ecacac49032ef9fa9e2b14fb610d97656725d9"
+      },
+      {
+        "data": "de6cad82a289ad1ee0002168a24ae8d477ffe8d3bfa63be944bea39684686a7b",
+        "text": "2877036d6327942f6f6c0c8996620d184d58d68de30bd60788f4cc00e81d2918"
+      },
+      {
+        "data": "bc4411fcd31c25b2be02d0983f9548128ea6e3e29818457b0da7a2a35a211b15",
+        "text": "187de3669df333c1dc9aec1668453b74617d3b36171ebb3fe6ee0841c851f38c"
+      },
+      {
+        "data": "ab3062fcb4117b997620e8d0426a3724eccffad9e319eed2e7ee3c2cba62c3a5",
+        "text": "2b6cd207fbcc0442a6b8860ca4346c8afc2fe21f21d5735accf05f10f6b6a10a"
+      }
+    ]
+  },
+  "version": 1
+}

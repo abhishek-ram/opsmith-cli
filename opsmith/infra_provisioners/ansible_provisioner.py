@@ -12,7 +12,7 @@ import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Mapping, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional
 
 from opsmith.core.errors import AnsibleFailed
 from opsmith.core.events import EventSink
@@ -38,11 +38,13 @@ class AnsibleProvisioner(BaseInfrastructureProvisioner):
             templates_dir=templates_dir,
             error_class=AnsibleFailed,
         )
-        ansible_cfg_path = self.working_dir / "ansible.cfg"
-        with open(ansible_cfg_path, "w", encoding="utf-8") as f:
-            f.write("[defaults]\n")
-            f.write("host_key_checking = False\n")
-            f.write("deprecation_warnings = False\n")
+
+    def _shared_template_dirs(self) -> List[str]:
+        """
+        :return: ``ansible``, whose ``ansible.cfg`` - which turns off host key checking for a
+            fresh machine - arrives with every playbook and can be edited like it.
+        """
+        return ["ansible"]
 
     def run_playbook(
         self,

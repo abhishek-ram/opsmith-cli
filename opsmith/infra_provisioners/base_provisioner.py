@@ -8,13 +8,13 @@ a bare :class:`subprocess.CalledProcessError`, so the CLI can map it to an exit 
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Type
 
 from opsmith.core.errors import OpsmithError
 from opsmith.core.events import EventSink
+from opsmith.core.templates import materialize
 
 #: How many trailing lines of a failed command's output travel in the error's details. Enough to
 #: show what went wrong without putting a whole terraform plan into a JSON envelope.
@@ -59,9 +59,21 @@ class BaseInfrastructureProvisioner:
         self.error_class = error_class
         self.working_dir.mkdir(parents=True, exist_ok=True)
 
+    def _shared_template_dirs(self) -> List[str]:
+        """
+        :return: Template directories copied beside every template this tool runs, with no
+            provider variant. None by default.
+        """
+        return []
+
     def copy_template(self, template_name: str, provider: str):
         """
-        Copies templates to the working directory.
+        Brings the template's files in the working directory up to date, keeping any edit.
+
+        An untouched file follows the package's default; an edited one is kept, and named in an
+        event so it never stays edited silently; an edited one whose default changed stops the
+        run with :class:`~opsmith.core.errors.TemplateDrift`, changing nothing. Files that are no
+        template - extension files, Terraform state - are left alone.
 
         The provider is lower-cased here and nowhere else, because the template directories on
         disk are lower-case and callers pass a mix of ``name()`` and ``name().lower()``.
@@ -69,9 +81,12 @@ class BaseInfrastructureProvisioner:
         :param template_name: The template tree to copy, such as "virtual_machine".
         :param provider: The cloud provider whose variant to copy, in any casing.
         :raises OpsmithError: The template directory does not exist.
+        :raises TemplateDrift: An edited file's default has changed.
+        :raises TemplateInvalid: The working directory's manifest does not parse.
         """
-        template_dir = self.templates_dir / template_name / provider.lower()
-        if not template_dir.exists() or not template_dir.is_dir():
+        provider_dir = f"{template_name}/{provider.lower()}"
+        template_dir = self.templates_dir / provider_dir
+        if not template_dir.is_dir():
             raise self.error_class(
                 f"{self.command_name} templates for {provider.upper()} not found.",
                 hint=(
@@ -81,10 +96,37 @@ class BaseInfrastructureProvisioner:
                 details={"template_dir": str(template_dir), "template": template_name},
             )
 
-        # Use shutil.copytree to copy the contents of the template directory
-        shutil.copytree(template_dir, self.working_dir, dirs_exist_ok=True)
+        shared_dirs = self._shared_template_dirs()
+        for shared_dir in shared_dirs:
+            if not (self.templates_dir / shared_dir).is_dir():
+                raise self.error_class(
+                    f"The {shared_dir} templates every {self.command_name} step uses are missing.",
+                    hint="The template tree is incomplete. Reinstall Opsmith.",
+                    details={
+                        "template_dir": str(self.templates_dir / shared_dir),
+                        "template": shared_dir,
+                    },
+                )
 
-        self.events.log(self.step, f"{self.command_name} files copied to: {self.working_dir}")
+        result = materialize(self.templates_dir, [provider_dir, *shared_dirs], self.working_dir)
+
+        self.events.log(
+            self.step,
+            f"{self.command_name} files copied to: {self.working_dir}",
+            working_dir=str(self.working_dir),
+            written=result.written,
+            removed=result.removed,
+        )
+        if result.kept:
+            self.events.log(
+                self.step,
+                (
+                    f"Kept {len(result.kept)} edited file(s) in {self.working_dir}:"
+                    f" {', '.join(result.kept)}"
+                ),
+                working_dir=str(self.working_dir),
+                kept=result.kept,
+            )
 
     def _run_command(
         self, command: List[str], env: Optional[Dict[str, str]] = None
