@@ -5,7 +5,7 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-21
 
 The customization layer, [phase 3](docs/specs/2026-09-04-phase-3-customization.md) of the
 [migration to 1.0](docs/notes/2026-09-04-migration-plan.md). Every file Opsmith deploys an
