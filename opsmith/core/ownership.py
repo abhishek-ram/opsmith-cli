@@ -16,8 +16,8 @@ decided by the template tree and the working directory's manifest, which is why 
 printed but never matched by pattern.
 
 The extension files - the files a person adds beside Opsmith's, which the tool merges by itself -
-are declared here and nowhere else. A row arrives with the part of Opsmith that makes it true:
-the Terraform files from the start, the hooks when a playbook declares them.
+are declared here and nowhere else: the Terraform files, and the hooks of each playbook that
+includes them.
 """
 
 import os
@@ -39,6 +39,7 @@ from opsmith.core.templates import (
     Manifest,
     WorkingDirectory,
 )
+from opsmith.infra_provisioners.terraform_provisioner import INPUTS_FILE, PLAN_FILE
 from opsmith.settings import settings
 from opsmith.templates.registry import TEMPLATES, TemplateRegistry, TemplateSpec
 
@@ -103,6 +104,24 @@ def extension_globs(template: TemplateSpec) -> List[str]:
     if template.kind == "ansible" and template.hooks:
         return list(HOOK_FILES)
     return []
+
+
+def _extension_description(template: TemplateSpec, glob: str) -> str:
+    """
+    :param template: A registered template.
+    :param glob: One of the extension patterns of its working directories.
+    :return: What a file matching it is, and what picks it up.
+    """
+    if glob in HOOK_FILES:
+        return (
+            f"A list of tasks you add for the {template.name} playbook, which includes it"
+            f" {'first' if glob == HOOK_FILES[0] else 'last'} when it exists. Opsmith never"
+            " touches it."
+        )
+    return (
+        f"A file you add beside the {template.name} {template.kind} files."
+        f" {template.kind.capitalize()} picks it up by itself, and Opsmith never touches it."
+    )
 
 
 class Ownership(BaseModel):
@@ -225,6 +244,15 @@ class OwnershipList(BaseModel):
                 description="A file a service mounts with files[].source, deployed as it is.",
             ),
             Ownership(
+                pattern=rooted(f"{ENVIRONMENTS_DIR}/*/files/**"),
+                category="owned",
+                editable_by_agents=True,
+                description=(
+                    "A file a service mounts with files[].source, for this environment only. It is"
+                    " looked for here before .opsmith/files/."
+                ),
+            ),
+            Ownership(
                 pattern=rooted(f"{ENVIRONMENTS_DIR}/*/state.yml"),
                 category="state",
                 editable_by_agents=False,
@@ -270,10 +298,20 @@ class OwnershipList(BaseModel):
                 description="The provider versions terraform init chose.",
             ),
             Ownership(
-                pattern=rooted("**/opsmith.tfplan"),
+                pattern=rooted(f"**/{PLAN_FILE}"),
                 category="state",
                 editable_by_agents=False,
                 description="The plan Opsmith saved before applying it.",
+            ),
+            Ownership(
+                pattern=rooted(f"**/{INPUTS_FILE}"),
+                category="state",
+                editable_by_agents=False,
+                description=(
+                    "The values Opsmith last applied a Terraform module with, so that terraform"
+                    " plan typed in the directory asks for nothing. Ignored by git, and written"
+                    " again before every apply."
+                ),
             ),
             Ownership(
                 pattern=rooted(f"{ENVIRONMENTS_DIR}/*/docker_compose_deploy/docker-compose.yml"),
@@ -298,11 +336,7 @@ class OwnershipList(BaseModel):
                         category="owned",
                         editable_by_agents=True,
                         extension=True,
-                        description=(
-                            f"A file you add beside the {template.name} {template.kind} files."
-                            f" {template.kind.capitalize()} picks it up by itself, and Opsmith"
-                            " never touches it."
-                        ),
+                        description=_extension_description(template, glob),
                     )
                 )
 

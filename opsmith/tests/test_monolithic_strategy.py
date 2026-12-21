@@ -34,6 +34,7 @@ from opsmith.core.errors import (
     DeployUnhealthy,
     InteractionCancelled,
     InvalidArgument,
+    InvalidConfig,
     MissingAnswerError,
     PendingActionError,
     TemplateInvalid,
@@ -1706,17 +1707,19 @@ def running(
     An environment already running what the configuration describes, created before capacity
     planning existed.
 
-    Its state records a machine, the configuration's snapshots and the current renderer, and no
-    capacity plan. The render of the configuration is on the machine and in the working
-    directory, with the env file beside it on the machine - as the last deploy left them.
+    Its state records a machine, the configuration's snapshots, the current renderer and the
+    snippets it rendered from, and no capacity plan. The render of the configuration is on the
+    machine and in the working directory, with the env file beside it on the machine, and the
+    environment's copy of the snippets is in place - as the last deploy left them.
 
     :return: The configuration, holding the environment.
     """
     _write_state_file(ctx)
     state_path = ctx.deployments_path / "environments" / "prod" / "state.yml"
     env_state = MonolithicDeploymentState.load(state_path)
+    rendered_from = MonolithicDeploymentStrategy(ctx)._prepare_compose_inputs(environment)
     MonolithicDeploymentStrategy._save_deployment_state(
-        env_state, deployment_config, state_path, rendered=True
+        env_state, deployment_config, state_path, rendered_from=rendered_from
     )
 
     images = {
@@ -3413,3 +3416,195 @@ def test_a_resize_terraform_would_make_by_replacing_the_machine_is_refused(
         ctx.deployments_path / "environments" / "prod" / "state.yml"
     )
     assert state.require_virtual_machine().instance_type == "t4g.medium"
+
+
+# --- the environment's own snippets and files (phase 3c) ----------------------------------------
+
+#: The line of the container snippet an edit is added after.
+IMAGE_LINE = "  image: {{ image | tojson }}\n"
+
+
+def _environment_dir(ctx: OpsmithContext) -> Path:
+    """:return: The prod environment's directory under .opsmith/environments/."""
+    return ctx.deployments_path / "environments" / "prod"
+
+
+def _container_snippet(ctx: OpsmithContext) -> Path:
+    """:return: The prod environment's copy of the snippet every container service is made from."""
+    return _environment_dir(ctx) / "docker_compose_snippets" / "services" / "container.yml.j2"
+
+
+def _built_or_deployed(provisioners: FakeProvisionerFactory) -> List[str]:
+    """:return: The recorded actions that built an image or touched the stack on the machine."""
+    return [
+        label
+        for label in provisioners.actions()
+        if label.endswith((":docker_build_push", ":docker_compose_deploy"))
+    ]
+
+
+def test_an_edited_snippet_is_a_change_update_renders_and_records(
+    strategy, deployment_config, environment, remote_machine, ctx
+):
+    """
+    The stack is rendered from the environment's own copy of the snippets, so an edit there is a
+    change: update renders it into the stack, deploys it and records what it rendered from, so
+    the next update has nothing to do. The edit is kept rather than put back.
+    """
+    strategy.deploy(deployment_config, environment)
+    snippet = _container_snippet(ctx)
+    snippet.write_text(
+        snippet.read_text().replace(IMAGE_LINE, IMAGE_LINE + "  stop_grace_period: 30s\n")
+    )
+
+    result = strategy.update(deployment_config, environment)
+
+    assert result.applied is True
+    assert result.changes["compose_modified"] == ["compose templates"]
+    deployed = yaml.safe_load(remote_machine.files[MACHINE_COMPOSE])
+    assert deployed["services"][SERVICE_SLUG]["stop_grace_period"] == "30s"
+    assert "stop_grace_period" in snippet.read_text()
+    assert _running_state(ctx).compose_inputs_digest == strategy._compose_inputs_digest(environment)
+    assert strategy.update(deployment_config, environment).applied is False
+
+
+def test_an_environment_that_recorded_no_snippets_is_rendered_from_them_once(
+    strategy, deployment_config, environment, ctx
+):
+    """
+    An environment last deployed before it had snippets of its own recorded nothing to compare
+    them with, so its first update renders the stack from them, and the one after has nothing
+    to do.
+    """
+    strategy.deploy(deployment_config, environment)
+    state_path = _environment_dir(ctx) / "state.yml"
+    state = yaml.safe_load(state_path.read_text())
+    state["compose_inputs_digest"] = None
+    state_path.write_text(yaml.safe_dump(state))
+
+    first = strategy.update(deployment_config, environment)
+
+    assert first.applied is True
+    assert first.changes["compose_modified"] == ["compose templates"]
+    assert strategy.update(deployment_config, environment).applied is False
+
+
+def test_an_edited_proxy_snippet_is_deployed_by_update_and_kept_by_release(
+    strategy, deployment_config, environment, remote_machine, ctx
+):
+    """
+    Acceptance criterion 1: traefik.yml in the environment's snippets is what the proxy's
+    config is rendered from. update deploys the edit, a second update finds nothing to do, and a
+    release, which sends no proxy config, leaves the edited one on the machine.
+    """
+    strategy.deploy(deployment_config, environment)
+    snippet = _environment_dir(ctx) / "docker_compose_snippets" / "traefik.yml"
+    snippet.write_text(snippet.read_text() + "ping:\n  entryPoint: web\n")
+    machine_traefik = "/home/ubuntu/app/traefik.yml"
+
+    assert strategy.update(deployment_config, environment).applied is True
+    assert yaml.safe_load(remote_machine.files[machine_traefik])["ping"] == {"entryPoint": "web"}
+    assert strategy.update(deployment_config, environment).applied is False
+
+    strategy.release(deployment_config, environment)
+
+    assert remote_machine.last_deploy["traefik"] is None
+    assert "ping" in yaml.safe_load(remote_machine.files[machine_traefik])
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        pytest.param(IMAGE_LINE + "  labels: {{ not closed\n", id="template"),
+        pytest.param(IMAGE_LINE + "  labels: [not closed\n", id="yaml"),
+        pytest.param("someone_else:\n  image: x\n", id="not-the-service"),
+    ],
+)
+def test_a_snippet_that_does_not_render_stops_update_before_anything_is_built(
+    strategy, deployment_config, environment, provisioners, remote_machine, ctx, broken
+):
+    """
+    A snippet that is not a template, is not YAML once rendered, or no longer defines the
+    service it is for is refused with its path before an image is built or the machine is
+    touched. Deleting it takes the default back, and the stack is as it was.
+    """
+    strategy.deploy(deployment_config, environment)
+    snippet = _container_snippet(ctx)
+    if broken.startswith(IMAGE_LINE):
+        snippet.write_text(snippet.read_text().replace(IMAGE_LINE, broken))
+    else:
+        snippet.write_text(broken)
+    deploys = len(remote_machine.deploys)
+    provisioners.calls.clear()
+
+    with pytest.raises(TemplateInvalid) as raised:
+        strategy.update(deployment_config, environment)
+
+    assert EXIT_CODES[raised.value.code] == 2
+    assert [issue["path"] for issue in raised.value.details["issues"]] == [str(snippet)]
+    assert _built_or_deployed(provisioners) == []
+    assert len(remote_machine.deploys) == deploys
+
+    snippet.unlink()
+    assert strategy.update(deployment_config, environment).applied is False
+    assert snippet.is_file()
+
+
+def test_env_create_refuses_a_snippet_that_does_not_render_before_anything_is_created(
+    strategy, deployment_config, environment, provisioners, ctx
+):
+    """
+    The stack is rendered for real only once the machine exists, so env create renders it once
+    beforehand: a snippet put in place by hand that does not render is refused with nothing
+    created, and so nothing to clean up.
+    """
+    broken = _container_snippet(ctx)
+    broken.parent.mkdir(parents=True)
+    broken.write_text("someone_else:\n  image: x\n")
+
+    with pytest.raises(TemplateInvalid) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    assert [issue["path"] for issue in raised.value.details["issues"]] == [str(broken)]
+    assert provisioners.actions("terraform") == []
+    assert _built_or_deployed(provisioners) == []
+
+
+def test_an_environments_own_file_is_mounted_rather_than_the_shared_one(
+    strategy, deployment_config, environment, remote_machine, ctx
+):
+    """
+    A file a service mounts is looked for in the environment's own files/ first, so one
+    environment can mount a different file by the same name than the rest, which share
+    .opsmith/files/.
+    """
+    shared = ctx.deployments_path / "files"
+    shared.mkdir(parents=True)
+    (shared / "logging.conf").write_text("level=info\n")
+    own = _environment_dir(ctx) / "files"
+    own.mkdir(parents=True)
+    (own / "logging.conf").write_text("level=debug\n")
+    deployment_config.services[0].files = [
+        FileMount(path="/etc/app/logging.conf", source="logging.conf")
+    ]
+
+    strategy.deploy(deployment_config, environment)
+
+    assert remote_machine.last_deploy["files"] == {f"files/{SERVICE_SLUG}/0": "level=debug\n"}
+
+
+def test_a_source_that_climbs_out_of_the_files_directories_is_refused(
+    strategy, deployment_config, environment, ctx
+):
+    """
+    A source is a path inside files/. One that climbs out through .. is in neither place, even
+    when a file is there - so nothing else in the environment's directory can be mounted.
+    """
+    _environment_dir(ctx).mkdir(parents=True)
+    (_environment_dir(ctx) / "notes.txt").write_text("not for the machine\n")
+    deployment_config.services[0].files = [FileMount(path="/etc/app/notes", source="../notes.txt")]
+
+    with pytest.raises(InvalidConfig) as raised:
+        strategy.deploy(deployment_config, environment)
+
+    assert raised.value.details == {"path": "services.0.files.0.source", "source": "../notes.txt"}

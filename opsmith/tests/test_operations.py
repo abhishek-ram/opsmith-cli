@@ -40,6 +40,7 @@ from opsmith.core.questions import Question
 from opsmith.core.results import (
     DestroyResult,
     EnvCreateResult,
+    EnvResizeResult,
     EnvStatusResult,
     ReleaseResult,
     Resource,
@@ -194,6 +195,11 @@ class RecordingStrategy(BaseDeploymentStrategy):
             stdout_tail="out",
             stderr_tail="err",
         )
+
+    def resize(self, deployment_config, environment, instance_type=None) -> EnvResizeResult:
+        """Records the call and reports that nothing needed changing."""
+        RecordingStrategy.calls.append(("resize", environment.name))
+        return EnvResizeResult(environment=environment.name, applied=False, reason="Nothing to do.")
 
     def destroy(self, deployment_config, environment) -> DestroyResult:
         """Records the call and reports the machine torn down."""
@@ -578,6 +584,76 @@ def test_update_saves_new_domains_before_the_strategy_runs(
     }
     assert domains["admin"] == "admin.example.test"
     assert RecordingStrategy.calls == [("update", "prod")]
+
+
+@pytest.mark.parametrize(
+    "operation, expected",
+    [
+        ("create", ("deploy", "qa")),
+        ("update", ("update", "prod")),
+        ("resize", ("resize", "prod")),
+    ],
+)
+def test_every_operation_that_applies_terraform_updates_the_gitignore_first(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    deployed: DeploymentEnvironment,
+    interact: FakeInteraction,
+    git_repo: FakeGitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    expected: tuple,
+):
+    """
+    Creating, updating and resizing an environment each bring the .gitignore up to date before
+    the strategy runs, so the inputs file a Terraform apply leaves behind is ignored in a project
+    an older Opsmith set up.
+    """
+    monkeypatch.setattr(
+        git_repo, "ensure_gitignore", lambda: RecordingStrategy.calls.append(("gitignore",))
+    )
+    interact.answers.update(
+        {
+            "env.cloud_provider": "RECORDING",
+            "env.name": "qa",
+            "env.strategy": "Recording",
+            "env.domain_email": "ops@example.test",
+            f"env.domain.{API_SLUG}": "api.example.test",
+            f"env.domain.{WEB_SLUG}": "www.example.test",
+        }
+    )
+
+    if operation == "create":
+        operations.create_environment(ctx, deployment_config)
+    elif operation == "update":
+        operations.update(ctx, deployment_config, "prod")
+    else:
+        operations.resize_environment(ctx, deployment_config, "prod")
+
+    assert RecordingStrategy.calls == [("gitignore",), expected]
+
+
+def test_creating_an_environment_without_deploying_it_leaves_the_gitignore_alone(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    interact: FakeInteraction,
+    git_repo: FakeGitRepo,
+):
+    """--no-deploy applies no Terraform, so there is nothing for the .gitignore to cover yet."""
+    interact.answers.update(
+        {
+            "env.cloud_provider": "RECORDING",
+            "env.name": "staging",
+            "env.strategy": "Recording",
+            "env.domain_email": "ops@example.test",
+            f"env.domain.{API_SLUG}": "api.example.test",
+            f"env.domain.{WEB_SLUG}": "www.example.test",
+        }
+    )
+
+    operations.create_environment(ctx, deployment_config, deploy=False)
+
+    assert git_repo.ensure_gitignore_calls == 0
 
 
 def test_run_passes_the_service_and_command_straight_through(

@@ -24,6 +24,7 @@ from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR, ProvisionerFactory
 from opsmith.core.templates import FileHash, Manifest
 from opsmith.infra_provisioners.ansible_provisioner import AnsibleProvisioner
 from opsmith.infra_provisioners.terraform_provisioner import (
+    INPUTS_FILE,
     PlannedChange,
     PlannedChangeList,
 )
@@ -504,3 +505,78 @@ def test_a_plan_reports_every_change_it_would_make_and_nothing_it_would_leave(
 
         provisioner.apply_plan()
         assert run_command.call_args.args[0][-1] == "opsmith.tfplan"
+
+
+# --- the inputs file a person applies their own edit with --------------------------------------
+
+#: A module declaring what the machine's module declares on AWS, one variable per line.
+DECLARING_MODULE = "".join(
+    f'variable "{name}" {{}}\n'
+    for name in ("app_name", "environment", "instance_type", "region", "ssh_pub_key")
+)
+
+#: What Opsmith passes the module: its variables, and the provider's details, two of which no
+#: module on AWS declares.
+VARIABLES = {"app_name": "acme", "environment": "prod", "instance_type": "t4g.small"}
+PROVIDER_DETAILS = {"region": "eu-west-1", "account_id": "123456789012", "ssm_plugin": "/bin/ssm"}
+
+
+def _module(factory: ProvisionerFactory, tmp_path: Path):
+    """:return: A terraform provisioner whose directory holds a module declaring the above."""
+    provisioner = factory.terraform(tmp_path / "virtual_machine")
+    (provisioner.working_dir / "variables.tf").write_text(DECLARING_MODULE)
+    return provisioner
+
+
+def test_an_apply_leaves_the_values_it_applied_with_for_a_hand_run_plan(factory, tmp_path: Path):
+    """
+    Before it runs Terraform, an apply writes every value the module declares, the provider's
+    details included, so a plan typed in the directory asks for nothing. A provider detail the
+    module does not declare is left out, since Terraform would warn about it on every run.
+    """
+    provisioner = _module(factory, tmp_path)
+
+    with patch.object(provisioner, "_run_command"):
+        provisioner.init_and_apply(VARIABLES, env_vars=PROVIDER_DETAILS)
+
+    text = (provisioner.working_dir / INPUTS_FILE).read_text()
+    assert json.loads(text) == {**VARIABLES, "region": "eu-west-1"}
+    assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
+
+
+def test_a_plan_writes_the_inputs_file_and_a_destroy_writes_nothing(factory, tmp_path: Path):
+    """
+    A plan applies too, through the plan it saves, so it writes the file; a destroy runs with the
+    files that created what it destroys, so the directory is as it was.
+    """
+    provisioner = _module(factory, tmp_path)
+    inputs = provisioner.working_dir / INPUTS_FILE
+
+    with patch.object(provisioner, "_run_command"):
+        provisioner.destroy(VARIABLES, env_vars=PROVIDER_DETAILS)
+        assert not inputs.exists()
+        with patch("subprocess.run", return_value=_planned()):
+            provisioner.plan(VARIABLES, env_vars=PROVIDER_DETAILS)
+
+    assert json.loads(inputs.read_text())["instance_type"] == "t4g.small"
+
+
+def test_every_declared_value_goes_on_the_command_line_so_the_file_cannot_change_it(
+    factory, tmp_path: Path
+):
+    """
+    A -var outranks an auto.tfvars file and a TF_VAR_ variable does not, so the region, which
+    the module declares, is passed with -var; the details it does not declare stay TF_VAR_
+    variables, which Terraform ignores, where a -var would be an error.
+    """
+    provisioner = _module(factory, tmp_path)
+
+    with patch.object(provisioner, "_run_command") as run_command:
+        provisioner.init_and_apply(VARIABLES, env_vars=PROVIDER_DETAILS)
+
+    command = run_command.call_args_list[-1].args[0]
+    environment = run_command.call_args_list[-1].kwargs["env"]
+    assert "region=eu-west-1" in command
+    assert "instance_type=t4g.small" in command
+    assert "TF_VAR_region" not in environment
+    assert environment == {"TF_VAR_account_id": "123456789012", "TF_VAR_ssm_plugin": "/bin/ssm"}

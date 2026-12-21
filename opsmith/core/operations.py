@@ -1168,6 +1168,9 @@ def create_environment(
             ),
         )
 
+    # Before anything applies Terraform, so the files it leaves in a working directory that must
+    # not be committed are ignored in a project whose .gitignore an older Opsmith wrote.
+    ctx.git_repo.ensure_gitignore()
     result = strategy_for(ctx, environment).deploy(deployment_config, environment)
 
     config_path = deployment_config.save(ctx.deployments_path)
@@ -1414,6 +1417,7 @@ def update(
     config_path = deployment_config.save(ctx.deployments_path)
     ctx.events.log(STEP_CONFIG, f"Domain configuration updated in: {config_path}")
 
+    ctx.git_repo.ensure_gitignore()
     result = strategy_for(ctx, environment).update(deployment_config, environment)
     ctx.events.log(
         STEP_SETUP, f"Configuration update for '{environment_name}' environment completed."
@@ -1550,6 +1554,7 @@ def resize_environment(
     bind_environment(ctx, environment_name)
 
     found, instance_type = ctx.interact.supplied("env.instance_type")
+    ctx.git_repo.ensure_gitignore()
     result = strategy_for(ctx, environment).resize(
         deployment_config,
         environment,

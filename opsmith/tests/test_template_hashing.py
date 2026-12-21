@@ -5,10 +5,17 @@ the expected values here are computed independently with hashlib, not read back 
 """
 
 import hashlib
+from pathlib import Path
 
 import pytest
 
-from opsmith.core.templates import FileHash, normalise_text
+from opsmith.core.templates import (
+    BASE_DIR,
+    MANIFEST_NAME,
+    FileHash,
+    directory_digest,
+    normalise_text,
+)
 
 
 def _sha(text: str) -> str:
@@ -133,3 +140,56 @@ def test_two_files_match_by_text_or_by_data_when_both_have_it(left, right, expec
     """The same text always matches; different text matches only when both parsed to the same."""
     assert left.matches(right) is expected
     assert right.matches(left) is expected
+
+
+# --- the digest of a directory of snippets -------------------------------------------------------
+
+
+def _snippets(tmp_path: Path) -> Path:
+    """
+    :return: An environment's snippets directory with two snippets in it.
+    """
+    snippets = tmp_path / "docker_compose_snippets"
+    (snippets / "services").mkdir(parents=True)
+    (snippets / "base.yml").write_text("services: {}\n")
+    (snippets / "services" / "container.yml.j2").write_text("{{ slug }}:\n  image: x\n")
+    return snippets
+
+
+def test_the_digest_ignores_what_is_no_change_to_the_snippets(tmp_path: Path):
+    """
+    Line endings, trailing whitespace, the manifest, the base copies and a hidden file an editor
+    leaves behind change nothing that is rendered, so they leave the digest as it was.
+    """
+    snippets = _snippets(tmp_path)
+    before = directory_digest(snippets)
+
+    (snippets / "base.yml").write_bytes(b"services: {}   \r\n\r\n")
+    (snippets / MANIFEST_NAME).write_text("{}\n")
+    (snippets / BASE_DIR).mkdir()
+    (snippets / BASE_DIR / "base.yml").write_text("services: {x: 1}\n")
+    (snippets / ".DS_Store").write_bytes(b"\x00")
+
+    assert directory_digest(snippets) == before
+
+
+def test_the_digest_changes_with_a_snippet(tmp_path: Path):
+    """An edited snippet, and a new one, each change what the stack is rendered from."""
+    snippets = _snippets(tmp_path)
+    before = directory_digest(snippets)
+
+    (snippets / "base.yml").write_text("services: {}\nnetworks: {}\n")
+    edited = directory_digest(snippets)
+    (snippets / "extra.yml").write_text("x: 1\n")
+    added = directory_digest(snippets)
+
+    assert len({before, edited, added}) == 3
+
+
+def test_a_missing_directory_is_an_empty_one(tmp_path: Path):
+    """An environment last rendered before it had snippets of its own still has a digest."""
+    missing = tmp_path / "nowhere"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    assert directory_digest(missing) == directory_digest(empty)

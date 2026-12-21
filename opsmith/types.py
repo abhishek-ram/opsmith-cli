@@ -949,6 +949,14 @@ class MonolithicDeploymentState(BaseModel):
             " static sites."
         ),
     )
+    compose_inputs_digest: Optional[str] = Field(
+        None,
+        description=(
+            "The digest of the environment's compose snippets when the deployed stack was"
+            " rendered from them. None until a stack has been rendered from the environment's"
+            " own snippets, which an update then counts as a change once."
+        ),
+    )
     capacity_plan: Optional[CapacityRecord] = Field(
         None,
         description=(

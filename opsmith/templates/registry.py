@@ -310,6 +310,7 @@ TEMPLATES = TemplateRegistry(
                 "app_name": _APP_NAME,
                 "environment_name": _ENVIRONMENT_NAME,
             },
+            hooks=True,
         ),
         TemplateSpec(
             name="docker_build_push",
@@ -325,6 +326,7 @@ TEMPLATES = TemplateRegistry(
                 "registry_url": "The registry the image is pushed to.",
                 "platform": "The platform to build for, such as linux/amd64.",
             },
+            hooks=True,
         ),
         TemplateSpec(
             name="fetch_remote_files",
@@ -374,6 +376,7 @@ TEMPLATES = TemplateRegistry(
                 "compose_pull": "When Compose pulls images, as docker_compose_v2's pull.",
                 "compose_recreate": "Which containers Compose recreates, as its recreate.",
             },
+            hooks=True,
         ),
         TemplateSpec(
             name="docker_compose_run",

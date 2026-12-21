@@ -18,11 +18,20 @@
     # compose_recreate: which containers Compose recreates, as docker_compose_v2's `recreate`;
     #   always by default, auto when only the .env changed, so only a container whose resolved
     #   configuration changed is recreated
+    # hooks/pre.yml and hooks/post.yml beside this playbook, when they exist, are lists of tasks
+    #   run first and last. They may use every variable above, and run on every deploy, so they
+    #   must be idempotent
     # How many earlier versions of each deployed file are kept on the machine. Each deploy backs
     # up the file it replaces, so ten still holds the last working file after several failed
     # deploys in a row.
     backups_kept: 10
   tasks:
+    # Tasks you add in hooks/pre.yml beside this playbook run before everything else here.
+    # Opsmith never writes that file, so it survives every run and every upgrade.
+    - name: Run the pre hook, when the environment has one
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/hooks/pre.yml"
+      when: (playbook_dir ~ '/hooks/pre.yml') is file
+
     - name: Ensure destination directory exists
       ansible.builtin.file:
         path: "{{ dest_docker_compose | dirname }}"
@@ -165,6 +174,11 @@
         recreate: "{{ compose_recreate | default('always') }}"
         remove_orphans: yes
       become_user: "{{ ansible_user }}"
+
+    # Tasks you add in hooks/post.yml beside this playbook run after everything else here.
+    - name: Run the post hook, when the environment has one
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/hooks/post.yml"
+      when: (playbook_dir ~ '/hooks/post.yml') is file
 
     # Nothing is judged here. The init jobs run next, each through docker_compose_run, and then
     # docker_compose_health waits for the healthchecks and reports what it finds.

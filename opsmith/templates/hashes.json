@@ -114,6 +114,10 @@
       {
         "data": "d0f2064255d53c5d4ea95b1dc8fce3d1eb65cdaddf36217a1f921bf179cfa9c7",
         "text": "583f91cdcf3e479839e632411b67ca4a76a83df0f1f65bdb431561d1a0eb912b"
+      },
+      {
+        "data": "8f9cd06b691fe787e868ad83b7a13845edafafea15a2952aa96987ff091b2236",
+        "text": "d2a97c0960e8c2ef0eb9014e46ab2108a725cd8ed6e2ddd12fa95dc65d69e4d1"
       }
     ],
     "docker_build_push/gcp/main.yml": [
@@ -144,6 +148,10 @@
       {
         "data": "e22081de2b0ce6ce2f1640c3ad389548072602f1afc6ad83bed395a8999b8fa3",
         "text": "feaa68e76f081adc4a7c80ee942f2e95311b5b50ac8d01c1b36b12b634ec7084"
+      },
+      {
+        "data": "ae2edf53ba730d04193ed94e9cc25dec43e1a6a9c8531c39e9b7c188b869e4fd",
+        "text": "c6cea0eec2239c8841091f1ce8a59b7856b95e9ea18d276d3b5c775c8cb3858e"
       }
     ],
     "docker_compose_deploy/aws/inventory.yml": [
@@ -204,6 +212,10 @@
       {
         "data": "3f73c97b7999696c34f4c5f5050dd4c41bba67bf407166045c1822be5662c5c7",
         "text": "561bae7adcf2a2ba472c72e469b60cd9dd8aefb950c64b3290a748ab32465442"
+      },
+      {
+        "data": "f5d8a3253c41e8fe76a2c0cda6079540b335ec24569b8812c3a8ab1221673973",
+        "text": "86a6609a78290c224f20005e55be41f46d7073038801b8ee1299c2e4451114a3"
       }
     ],
     "docker_compose_deploy/gcp/inventory.yml": [
@@ -256,6 +268,10 @@
       {
         "data": "cf5a64c1af3b2d59c703da0c988ba0509d92e777444e998c644df67c74c0162b",
         "text": "92e9d4177469e36fcbecec3bc7c0777d6bfff94b6ae328582cd071624e8676e9"
+      },
+      {
+        "data": "8e5e354ce261bd22f696b9afd9da3e35447bb0945d7abf536437b9b71d73bf95",
+        "text": "e70ce430d90e6131daab364d25ccce4e0cca42c25b05e07d20f998a5291c463e"
       }
     ],
     "docker_compose_health/aws/inventory.yml": [
@@ -1034,6 +1050,10 @@
       {
         "data": "10c1114a97de76b3484c91354316a78af8b20480fbbf3b17da21b77427163a58",
         "text": "a5f0d009f9d5a9815751ae2e138906a8240710d8bbccdb4dced84d8a8ef6cf7d"
+      },
+      {
+        "data": "2cdd1c99685833917dbc452d4e65a1d4aa1ccafde940a6a60ae1b8987bf91db4",
+        "text": "9b1328115b2f53bc5225d6a23447dfb85e91d1a6b44119222563197b4da55a53"
       }
     ],
     "virtual_machine_setup/gcp/inventory.yml": [
@@ -1062,6 +1082,10 @@
       {
         "data": "ab3062fcb4117b997620e8d0426a3724eccffad9e319eed2e7ee3c2cba62c3a5",
         "text": "2b6cd207fbcc0442a6b8860ca4346c8afc2fe21f21d5735accf05f10f6b6a10a"
+      },
+      {
+        "data": "2bd830f3ea232f5c72ab6ec842f282a56546e0fc7363cc17f0103350d60e5a3d",
+        "text": "76ef01ec135ad66bf5fe5b3f2b7950071f0dba9b4e9e5bf01442bdb0ad5d781d"
       }
     ]
   },

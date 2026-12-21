@@ -190,7 +190,7 @@ class BaseDeploymentStrategy(abc.ABC):
         self.agent_deps = AgentDeps(src_dir=ctx.src_dir)
         self.src_dir = ctx.src_dir
         self.deployments_path = ctx.deployments_path
-        self.templates_dir = Path(__file__).parent.parent / "templates"
+        self.templates_dir = ctx.templates_dir
 
     @property
     def agent(self) -> Agent[AgentDeps, str]:

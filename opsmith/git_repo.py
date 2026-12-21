@@ -7,6 +7,19 @@ from typing import Any, ContextManager, Iterator, List, Optional, Protocol, Tupl
 
 from opsmith.core.errors import GitNotAvailable, InvalidArgument, NotAGitRepository
 from opsmith.core.events import STEP_BUILD, STEP_SETUP, EventSink, resolve_sink
+from opsmith.infra_provisioners.terraform_provisioner import INPUTS_FILE
+
+#: The comment Opsmith's block in ``.gitignore`` starts with.
+GITIGNORE_HEADER = "# Opsmith"
+
+#: What Opsmith keeps out of the repository: Terraform's state and downloads, and the values a
+#: module was last applied with, which are per machine.
+GITIGNORE_PATTERNS = [
+    "**/.terraform/",
+    "**/*.tfstate",
+    "**/*.tfstate.backup",
+    f"**/{INPUTS_FILE}",
+]
 
 
 def _import_git() -> Any:
@@ -245,30 +258,42 @@ class GitRepo:
             yield Path(temp_dir)
 
     def ensure_gitignore(self):
-        """Ensures that Terraform state files are included in .gitignore."""
+        """
+        Ensures that ``.gitignore`` holds every pattern of Opsmith's block.
+
+        A file with none of them gains the whole block. A file holding some - one an older
+        Opsmith wrote the block into - gains only the ones it is missing, under the same
+        comment, so a pattern added to the block reaches an existing project. A file holding all
+        of them is not written.
+        """
         gitignore_path = Path(self.repo.working_dir) / ".gitignore"
-
-        ignore_block = [
-            "",
-            "# Opsmith",
-            "# Ignore Terraform state files and directories",
-            "**/.terraform/",
-            "**/*.tfstate",
-            "**/*.tfstate.backup",
-        ]
-        ignore_block_str = "\n".join(ignore_block) + "\n"
-
-        sentinel = "**/.terraform/"
 
         content = ""
         if gitignore_path.exists():
             with open(gitignore_path, "r", encoding="utf-8") as f:
                 content = f.read()
 
-        if sentinel in content:
+        present = {line.strip() for line in content.splitlines()}
+        missing = [pattern for pattern in GITIGNORE_PATTERNS if pattern not in present]
+        if not missing:
             return
 
-        with open(gitignore_path, "a", encoding="utf-8") as f:
-            f.write(ignore_block_str)
+        if len(missing) == len(GITIGNORE_PATTERNS):
+            lines = [
+                "",
+                GITIGNORE_HEADER,
+                "# Ignore Terraform state and Opsmith's per-machine files",
+            ]
+        else:
+            lines = ["", GITIGNORE_HEADER]
+        lines += missing
 
-        self.events.log(STEP_SETUP, ".gitignore has been updated to ignore Terraform state files.")
+        prefix = "\n" if content and not content.endswith("\n") else ""
+        with open(gitignore_path, "a", encoding="utf-8") as f:
+            f.write(prefix + "\n".join(lines) + "\n")
+
+        self.events.log(
+            STEP_SETUP,
+            f".gitignore has been updated to ignore {', '.join(missing)}.",
+            patterns=missing,
+        )

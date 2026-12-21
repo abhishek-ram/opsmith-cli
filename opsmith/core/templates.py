@@ -30,6 +30,7 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError
 
 from opsmith.core.errors import InvalidArgument, TemplateDrift, TemplateInvalid
+from opsmith.core.events import EventSink
 from opsmith.settings import settings
 from opsmith.templates.registry import TEMPLATES, TemplateSpec
 from opsmith.utils import package_version
@@ -510,6 +511,31 @@ class MaterializeResult(BaseModel):
         default_factory=list, description="Untouched files of templates no longer shipped."
     )
 
+    def report(self, events: EventSink, step: str, working_dir: Path, label: str):
+        """
+        Says what the pass did, and names every edited file it kept, so a file edited by accident
+        never stays edited silently.
+
+        :param events: Where progress is reported.
+        :param step: The step the events belong to.
+        :param working_dir: The working directory the pass was over.
+        :param label: What the files are, such as "Terraform" or "Compose snippet".
+        """
+        events.log(
+            step,
+            f"{label} files copied to: {working_dir}",
+            working_dir=str(working_dir),
+            written=self.written,
+            removed=self.removed,
+        )
+        if self.kept:
+            events.log(
+                step,
+                f"Kept {len(self.kept)} edited file(s) in {working_dir}: {', '.join(self.kept)}",
+                working_dir=str(working_dir),
+                kept=self.kept,
+            )
+
 
 def _decide_default(
     shipped: ShippedHashes,
@@ -843,6 +869,38 @@ def check_rendered(working_dir: Path, name: str, hint: str):
             ]
         },
     )
+
+
+#: What a digest line holds for an extra file that is not there.
+
+
+def directory_digest(directory: Path) -> str:
+    """
+    Says, in one value, what a directory of templates holds.
+
+    It is what lets a change to an edited template count as a change to what is rendered from
+    it. Each file is hashed as normalised text, so a change to line endings or trailing
+    whitespace alone is no change. Hidden files and directories are left out, which leaves out
+    the manifest and the base copies Opsmith keeps there, and anything an editor leaves behind.
+
+    :param directory: The directory, such as an environment's ``docker_compose_snippets/``. A
+        directory that does not exist holds nothing.
+    :return: The sha256 of one ``<path>\t<text hash>`` line per visible file under the
+        directory, by its path relative to it, sorted.
+    """
+    lines: List[str] = []
+    if directory.is_dir():
+        for current, _, filenames in _visible_walk(directory):
+            for filename in filenames:
+                if filename.startswith("."):
+                    continue
+                path = current / filename
+                if not path.is_file():
+                    continue
+                text_hash = FileHash.of(path.read_bytes(), structured=False).text
+                lines.append(f"{path.relative_to(directory).as_posix()}\t{text_hash}")
+
+    return _sha256("".join(line + "\n" for line in sorted(lines)))
 
 
 class TemplateIssue(BaseModel):

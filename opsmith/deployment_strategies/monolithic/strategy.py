@@ -65,12 +65,18 @@ from opsmith.core.results import (
     RunResult,
     UpdateResult,
 )
-from opsmith.core.templates import check_rendered, write_rendered
+from opsmith.core.templates import (
+    check_rendered,
+    directory_digest,
+    materialize,
+    write_rendered,
+)
 from opsmith.deployment_strategies.base import BaseDeploymentStrategy
 from opsmith.deployment_strategies.monolithic.capacity import plan_machine
 from opsmith.deployment_strategies.monolithic.compose import (
     COMPOSE_RENDERER_VERSION,
     FILES_DIR,
+    SNIPPETS_DIR,
     AnswerKind,
     ComposeBundle,
     ComposeRenderer,
@@ -617,8 +623,75 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :return: The compose file, the proxy's config, the env file and the mounted files.
         """
         self.events.step(STEP_COMPOSE, "Rendering the compose stack from the configuration...")
-        return ComposeRenderer(self.templates_dir).render(
+        return ComposeRenderer(self._environment_dir(environment)).render(
             deployment_config, environment, environment_state, images, answers
+        )
+
+    def _environment_dir(self, environment: DeploymentEnvironment) -> Path:
+        """
+        :param environment: An environment.
+        :return: Its directory under ``.opsmith/environments/``, which may not exist yet.
+        """
+        return self.deployments_path / "environments" / environment.name
+
+    def _snippets_dir(self, environment: DeploymentEnvironment) -> Path:
+        """
+        :param environment: An environment.
+        :return: Where its copy of the compose snippets is, which the stack is rendered from.
+        """
+        return self._environment_dir(environment) / SNIPPETS_DIR
+
+    def _compose_inputs_digest(self, environment: DeploymentEnvironment) -> str:
+        """
+        :param environment: An environment.
+        :return: The digest of what its stack is rendered from besides the configuration: its
+            compose snippets as they now stand.
+        """
+        return directory_digest(self._snippets_dir(environment))
+
+    def _prepare_compose_inputs(self, environment: DeploymentEnvironment) -> str:
+        """
+        Brings an environment's compose snippets up to date before its stack is rendered.
+
+        An untouched snippet follows the package's default, and an edited one is kept and named.
+
+        :param environment: The environment about to be rendered.
+        :return: The digest of the snippets, as the stack will be rendered from them.
+        :raises TemplateInvalid: The manifest does not parse.
+        :raises TemplateDrift: An edited snippet's default has changed since the edit.
+        """
+        snippets_dir = self._snippets_dir(environment)
+        result = materialize(self.templates_dir, [SNIPPETS_DIR], snippets_dir)
+        result.report(self.events, STEP_COMPOSE, snippets_dir, "Compose snippet")
+        return self._compose_inputs_digest(environment)
+
+    def _check_stack_before_creating(
+        self,
+        deployment_config: DeploymentConfig,
+        environment: DeploymentEnvironment,
+        answers: Mapping[str, str],
+    ):
+        """
+        Renders the stack once before anything is created, and throws the render away.
+
+        The stack that is deployed can only be rendered once the machine exists, since the
+        machine's architecture chooses the infrastructure images, and the images once the
+        registry does. So without this, a snippet that does not render would stop ``env create``
+        with a registry, images and a machine already made.
+        This render has no machine, so it renders for x86_64, no plan, so one container of each
+        service, and placeholders for the images; none of that changes whether it renders.
+
+        :param deployment_config: What the repository deploys.
+        :param environment: The environment being created.
+        :param answers: Every value the render reads, by env file key.
+        :raises TemplateInvalid: A snippet does not render.
+        """
+        placeholders = {
+            service.name_slug: f"{service.name_slug}:not-built-yet"
+            for service in deployment_config.services_built()
+        }
+        ComposeRenderer(self._environment_dir(environment)).render(
+            deployment_config, environment, MonolithicDeploymentState(), placeholders, answers
         )
 
     def _rendered_files_dir(self, environment: DeploymentEnvironment) -> Path:
@@ -685,15 +758,23 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 }
             )
 
-        sources_root = (self.deployments_path / FILES_DIR).resolve()
+        # The environment's own files are looked in first, so one environment can mount a
+        # different file under the same name.
+        sources_roots = [
+            (self._environment_dir(environment) / FILES_DIR).resolve(),
+            (self.deployments_path / FILES_DIR).resolve(),
+        ]
         for relative, source in bundle.file_sources.items():
             where, file_mount = mounts[relative]
-            origin = (sources_root / source).resolve()
-            if not origin.is_relative_to(sources_root) or not origin.is_file():
+            origin = self._mounted_file_source(sources_roots, source)
+            if origin is None:
                 raise InvalidConfig(
-                    f"The file '{source}' mounted at {file_mount.path} is not under"
-                    f" {sources_root}.",
-                    hint=f"Put the file under .opsmith/{FILES_DIR}/, or fix {where}.",
+                    f"The file '{source}' mounted at {file_mount.path} is in neither"
+                    f" {sources_roots[0]} nor {sources_roots[1]}.",
+                    hint=(
+                        f"Put the file under .opsmith/environments/{environment.name}/{FILES_DIR}/"
+                        f" or .opsmith/{FILES_DIR}/, or fix {where}."
+                    ),
                     details={"path": where, "source": source},
                 )
             target = files_dir / relative
@@ -709,6 +790,22 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             )
 
         return compose_files
+
+    @staticmethod
+    def _mounted_file_source(roots: List[Path], source: str) -> Optional[Path]:
+        """
+        Finds the file a ``files[].source`` names.
+
+        :param roots: The directories it may be in, in the order they are looked in, resolved.
+        :param source: The path the configuration gives, relative to a root.
+        :return: The first file by that path inside its root, or None. A path that leads out of a
+            root, through ``..`` or a link, is not in it.
+        """
+        for root in roots:
+            origin = (root / source).resolve()
+            if origin.is_relative_to(root) and origin.is_file():
+                return origin
+        return None
 
     def _get_deploy_docker_compose_path(
         self, environment: DeploymentEnvironment
@@ -737,9 +834,11 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             deploy_compose_path,
             docker_compose_path.name,
             hint=(
-                "docker-compose.yml is rendered from .opsmith/deployments.yml. Make the change"
-                f" there, then run 'opsmith update --env {environment.name}'. To discard the"
-                " edit, restore the file from git, or delete it and run update, which renders it."
+                "docker-compose.yml is rendered from .opsmith/deployments.yml and the snippets in"
+                f" .opsmith/environments/{environment.name}/{SNIPPETS_DIR}/. Make the change in"
+                f" one of those, then run 'opsmith update --env {environment.name}'. To discard"
+                " the edit, restore the file from git, or delete it and run update, which renders"
+                " it."
             ),
         )
 
@@ -1194,6 +1293,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         current_config: DeploymentConfig,
         deployed_state: MonolithicDeploymentState,
         environment: Optional[DeploymentEnvironment] = None,
+        compose_inputs_digest: Optional[str] = None,
     ) -> Tuple[bool, Dict[str, List]]:
         """
         Detects changes between the current configuration and the deployed snapshots.
@@ -1206,6 +1306,11 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         last rendered, or has never rendered it, so a change to what the renderer writes reaches
         the environment on its next update even though its configuration did not change.
 
+        It is also counted as changed when the environment's compose snippets differ from what
+        the deployed stack was rendered from, or that was never recorded, so an edit to one
+        reaches the environment through ``update``. That needs the digest of the snippets as they
+        now stand; without one they are not compared.
+
         The capacity is counted as changed when the plan has to be made again - see
         :func:`~opsmith.core.capacity.replan_reasons` - which needs the environment, for its
         workload; without one it never is.
@@ -1213,6 +1318,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :param current_config: The configuration as it now stands.
         :param deployed_state: The environment's state, holding what was last deployed.
         :param environment: The environment, for its workload.
+        :param compose_inputs_digest: The digest of the environment's compose snippets as they
+            now stand.
         :return: Whether anything changed, and the changes by kind. ``fields_modified`` names each
             changed field as ``services.<slug>.<field>`` or ``infra.<instance>.<field>``; it
             explains the ``*_modified`` entries rather than deciding whether there are changes.
@@ -1285,6 +1392,13 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         ):
             changes["compose_modified"].append("docker-compose.yml")
 
+        if (
+            container_services(current_config)
+            and compose_inputs_digest is not None
+            and compose_inputs_digest != deployed_state.compose_inputs_digest
+        ):
+            changes["compose_modified"].append("compose templates")
+
         if environment is not None:
             changes["capacity_modified"] = replan_reasons(
                 current_config, environment, deployed_state.capacity_plan
@@ -1324,8 +1438,13 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :param environment: The environment being released to.
         :param env_state: Its state, holding what was last deployed.
         """
+        # The snippets as they stand, not materialized: a release renders nothing, and is not
+        # stopped by a conflict in a file it does not read.
         has_changes, changes = self._detect_configuration_changes(
-            deployment_config, env_state, environment
+            deployment_config,
+            env_state,
+            environment,
+            compose_inputs_digest=self._compose_inputs_digest(environment),
         )
         if not has_changes:
             return
@@ -1375,7 +1494,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_state: MonolithicDeploymentState,
         deployment_config: DeploymentConfig,
         env_state_path: Path,
-        rendered: bool,
+        rendered_from: Optional[str],
     ):
         """
         Saves the environment's state, with snapshots of the configuration it now runs.
@@ -1383,8 +1502,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         :param env_state: The state to save.
         :param deployment_config: What was deployed.
         :param env_state_path: Where the state is kept.
-        :param rendered: Whether the stack was rendered by this run, which records the renderer's
-            version. A stack with no container service was not.
+        :param rendered_from: When this run rendered the stack, the digest of the snippets it
+            rendered it from, which is recorded with the renderer's version. None when it did not, as for a stack with no container service.
         """
         env_state.deployed_services = [
             s.model_dump(mode="json") for s in deployment_config.services
@@ -1392,8 +1511,9 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_state.deployed_infra_deps = [
             i.model_dump(mode="json") for i in deployment_config.infra_deps
         ]
-        if rendered:
+        if rendered_from is not None:
             env_state.compose_renderer_version = COMPOSE_RENDERER_VERSION
+            env_state.compose_inputs_digest = rendered_from
         env_state.save(env_state_path)
 
     def _prompt_for_build_env_vars(self, service: ServiceInfo) -> dict:
@@ -1844,10 +1964,19 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         env_state_path = self._get_env_state_path(environment.name)
 
         answers: Dict[str, str] = {}
+        compose_inputs_digest: Optional[str] = None
         if other_services:
+            # Before anything is asked, so an edited snippet whose default has changed since
+            # stops the run having asked nothing.
+            compose_inputs_digest = self._prepare_compose_inputs(environment)
+
             # A new machine holds no env file, so every value is new.
             self._bind_answers(environment)
             answers = self._collect_answers(deployment_config, machine_env={})
+
+            # Rendered once now, though the stack that is deployed is rendered once the machine
+            # exists, so a snippet that does not render costs nothing.
+            self._check_stack_before_creating(deployment_config, environment, answers)
 
         env_state = MonolithicDeploymentState()
         machine_type: Optional[MachineType] = None
@@ -1957,7 +2086,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         # Save config snapshots for change detection
         self._save_deployment_state(
-            env_state, deployment_config, env_state_path, rendered=bool(other_services)
+            env_state, deployment_config, env_state_path, rendered_from=compose_inputs_digest
         )
         # The plan is in the state now, so the estimate it came from is not needed to resume.
         forget_estimates(self.ctx)
@@ -2802,9 +2931,15 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         # Before anything is fetched or built: an edited compose file would be rendered over.
         self._check_compose_not_edited(environment)
 
+        # Before the changes are detected, so a default that changed in an upgrade is one of
+        # them, and an edited snippet counts as a change.
+        compose_inputs_digest: Optional[str] = None
+        if container_services(deployment_config):
+            compose_inputs_digest = self._prepare_compose_inputs(environment)
+
         # Detect changes
         has_changes, changes = self._detect_configuration_changes(
-            deployment_config, env_state, environment
+            deployment_config, env_state, environment, compose_inputs_digest=compose_inputs_digest
         )
 
         # A checkout without the compose file the environment runs cannot release it, and is sent
@@ -3019,7 +3154,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         # Update state with new config snapshots
         self._save_deployment_state(
-            env_state, deployment_config, env_state_path, rendered=bool(other_services)
+            env_state, deployment_config, env_state_path, rendered_from=compose_inputs_digest
         )
         forget_estimates(self.ctx)
 

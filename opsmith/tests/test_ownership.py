@@ -113,22 +113,48 @@ def test_a_terraform_file_beside_a_playbook_or_outside_its_scope_is_no_extension
     assert registry_in_an_environment.extension is False
 
 
-def test_no_hook_patterns_until_a_playbook_has_hooks():
+def test_the_hook_files_are_declared_for_each_playbook_that_includes_them_and_no_other():
     """
-    The hook files are declared for a playbook that includes hooks, and for no other - so none
-    are declared today, and they arrive with the flag rather than ahead of it.
+    A playbook that includes hooks takes hooks/pre.yml and hooks/post.yml in its working
+    directory, per service where the directory is; one that does not include them takes neither,
+    so a hook file there is a plain file nothing reads.
     """
-    declared = {rule.pattern.rsplit("/", 1)[-1] for rule in OWNERSHIP.extensions()}
-    assert declared == set(TERRAFORM_EXTENSION_GLOBS)
+    for name in HOOK_FILES:
+        assert _classified(f"{ENV}/docker_compose_deploy/{name}").extension is True
+        assert _classified(f"{ENV}/virtual_machine_setup/{name}").extension is True
+        assert _classified(f"{ENV}/docker_build_push/api/{name}").extension is True
+        assert _classified(f"{ENV}/docker_compose_run/{name}").extension is False
 
-    playbook = TEMPLATES.named("docker_compose_deploy")
-    assert playbook is not None
+    playbook = TEMPLATES.named("docker_compose_run")
+    assert playbook is not None and playbook.hooks is False
     with_hooks = TemplateRegistry(templates=[playbook.model_copy(update={"hooks": True})])
     rules = OwnershipList.from_registry(with_hooks).extensions()
-
     assert [rule.pattern for rule in rules] == [
-        f"{ENV.rsplit('/', 1)[0]}/*/docker_compose_deploy/{name}" for name in HOOK_FILES
+        f"{ENV.rsplit('/', 1)[0]}/*/docker_compose_run/{name}" for name in HOOK_FILES
     ]
+
+
+def test_the_terraform_inputs_file_is_state_though_it_looks_like_an_extension():
+    """
+    opsmith.auto.tfvars.json is the values Opsmith last applied with, rewritten before every
+    apply, so it is state - even though a person's own *.tfvars.json beside it is an extension.
+    """
+    inputs = _classified(f"{ENV}/virtual_machine/opsmith.auto.tfvars.json")
+    own = _classified(f"{ENV}/virtual_machine/firewall.auto.tfvars.json")
+
+    assert inputs.category == "state"
+    assert inputs.editable_by_agents is False
+    assert inputs.extension is False
+    assert own.extension is True
+
+
+def test_an_environments_own_files_are_owned():
+    """A file one environment mounts from its own files/ directory is the person's to edit."""
+    rule = _classified(f"{ENV}/files/nginx/site.conf")
+
+    assert rule.category == "owned"
+    assert rule.editable_by_agents is True
+    assert rule.extension is False
 
 
 def test_a_file_no_rule_names_is_owned_and_a_path_outside_is_refused():

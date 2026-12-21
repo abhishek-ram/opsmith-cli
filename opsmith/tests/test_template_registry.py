@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Set
 
 import pytest
+import yaml
 
 from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR, ProvisionerFactory
 from opsmith.core.templates import EXCLUDED_TEMPLATE_DIRS, Manifest
@@ -123,9 +124,53 @@ def test_only_ansible_yaml_is_compared_as_parsed_yaml():
     assert not TEMPLATES.structured("not_registered/aws/main.yml")
 
 
-def test_no_template_has_hooks_yet():
-    """The hook includes arrive with 3c; until then no playbook declares them."""
-    assert not [template.name for template in TEMPLATES.templates if template.hooks]
+def _hook_includes(task: dict) -> str:
+    """
+    :param task: A playbook task.
+    :return: The file it includes, or "" when it includes none.
+    """
+    return str(task.get("ansible.builtin.include_tasks", ""))
+
+
+@pytest.mark.parametrize("template", _by_kind("ansible"))
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_playbook_with_hooks_runs_them_first_and_last_and_no_other_has_them(
+    template: TemplateSpec, provider: str
+):
+    """
+    A playbook the registry says includes hooks runs hooks/pre.yml as the first task of its first
+    play and hooks/post.yml as the last task of its last play, each only when the file is there.
+    A playbook that does not include them names neither file anywhere, so a person who adds one
+    there is not misled into thinking it runs.
+    """
+    path = PACKAGE_TEMPLATES_DIR / template.name / provider / "main.yml"
+    plays = yaml.safe_load(path.read_text())
+
+    if not template.hooks:
+        assert "hooks/pre.yml" not in path.read_text()
+        assert "hooks/post.yml" not in path.read_text()
+        return
+
+    first = plays[0]["tasks"][0]
+    last = plays[-1]["tasks"][-1]
+    assert _hook_includes(first) == "{{ playbook_dir }}/hooks/pre.yml"
+    assert first["when"] == "(playbook_dir ~ '/hooks/pre.yml') is file"
+    assert _hook_includes(last) == "{{ playbook_dir }}/hooks/post.yml"
+    assert last["when"] == "(playbook_dir ~ '/hooks/post.yml') is file"
+    included = [_hook_includes(task) for play in plays for task in play.get("tasks", [])]
+    assert len([name for name in included if name.endswith("/hooks/pre.yml")]) == 1
+    assert len([name for name in included if name.endswith("/hooks/post.yml")]) == 1
+
+
+def test_the_playbooks_that_include_hooks_are_the_three_the_spec_names():
+    """
+    Each hook point is public, so which playbooks have one is a decision rather than a
+    consequence: the machine's setup, the image build and the compose deploy. The others hand
+    values back that Opsmith parses.
+    """
+    with_hooks = {template.name for template in TEMPLATES.templates if template.hooks}
+
+    assert with_hooks == {"virtual_machine_setup", "docker_build_push", "docker_compose_deploy"}
 
 
 def test_every_working_directory_has_a_pattern_and_only_ansible_is_shared():

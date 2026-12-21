@@ -34,7 +34,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from opsmith.cloud_providers.base import CpuArchitectureEnum
-from opsmith.core.errors import InvalidArgument, InvalidConfig
+from opsmith.core.errors import InvalidArgument, InvalidConfig, TemplateInvalid
 from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR
 from opsmith.core.render import (
     MissingValues,
@@ -418,15 +418,81 @@ class ComposeRenderer:
 
     def __init__(self, templates_dir: Optional[Path] = None):
         """
-        :param templates_dir: Where the templates are read from. The package's own by default.
+        :param templates_dir: The directory holding ``docker_compose_snippets/``: an environment's
+            own, where a person may have edited them, or the package's by default.
         """
-        directory = (templates_dir or PACKAGE_TEMPLATES_DIR) / SNIPPETS_DIR
+        self.directory = (templates_dir or PACKAGE_TEMPLATES_DIR) / SNIPPETS_DIR
         self.templates = jinja2.Environment(
-            loader=jinja2.FileSystemLoader(directory),
+            loader=jinja2.FileSystemLoader(self.directory),
             autoescape=False,
             undefined=jinja2.StrictUndefined,
             keep_trailing_newline=True,
         )
+
+    def _invalid(self, name: str, message: str) -> TemplateInvalid:
+        """
+        :param name: A snippet's path under the snippets directory, such as "postgresql.yml".
+        :param message: What is wrong with it.
+        :return: The error naming it, with what to do about it.
+        """
+        path = self.directory / name
+        return TemplateInvalid(
+            f"The compose snippet {path} cannot be used: {message}",
+            hint=(
+                f"Fix {name} and run the command again, or delete it to take Opsmith's default."
+                " The snippet is a Jinja template that must render to YAML."
+            ),
+            details={"issues": [{"path": str(path), "message": message}]},
+        )
+
+    def _render_text(self, name: str, **variables: Any) -> str:
+        """
+        Renders one snippet to text.
+
+        :param name: The snippet's path under the snippets directory.
+        :param variables: What it is rendered with.
+        :return: The rendered text.
+        :raises TemplateInvalid: The snippet is missing, does not parse as Jinja, or uses a
+            variable it is not given - which an edited snippet can.
+        """
+        try:
+            return self.templates.get_template(name).render(**variables)
+        except jinja2.TemplateError as error:
+            message = f"it does not render: {error}".replace("\n", " ")
+            raise self._invalid(name, message) from error
+
+    def _render_yaml(self, name: str, **variables: Any) -> Any:
+        """
+        Renders one snippet and parses what it renders to.
+
+        :param name: The snippet's path under the snippets directory.
+        :param variables: What it is rendered with.
+        :return: The parsed document.
+        :raises TemplateInvalid: The snippet does not render, or does not render to YAML.
+        """
+        text = self._render_text(name, **variables)
+        try:
+            return yaml.safe_load(text)
+        except yaml.YAMLError as error:
+            message = f"it does not render to YAML: {error}".replace("\n", " ")
+            raise self._invalid(name, message) from error
+
+    def _render_entry(self, name: str, key: str, **variables: Any) -> Dict[str, Any]:
+        """
+        Renders a snippet that defines one compose service, and returns that service.
+
+        :param name: The snippet's path under the snippets directory.
+        :param key: The service it has to define at its top level.
+        :param variables: What it is rendered with.
+        :return: The service's definition.
+        :raises TemplateInvalid: The snippet does not render to a mapping defining the service.
+        """
+        parsed = self._render_yaml(name, **variables)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get(key), dict):
+            raise self._invalid(
+                name, f"it does not render to a mapping defining the service '{key}'."
+            )
+        return parsed[key]
 
     def render(
         self,
@@ -516,8 +582,10 @@ class ComposeRenderer:
         :return: The stack every environment starts from: the proxy, the shared logging options
             and the network, as data.
         """
-        text = self.templates.get_template("base.yml").render(app_name=config.app_name_slug)
-        return yaml.safe_load(text) or {}
+        parsed = self._render_yaml("base.yml", app_name=config.app_name_slug) or {}
+        if not isinstance(parsed, dict):
+            raise self._invalid("base.yml", "it does not render to a mapping.")
+        return parsed
 
     def _infra_entry(
         self, dependency: InfrastructureDependency, app: str, architecture: CpuArchitectureEnum
@@ -528,11 +596,11 @@ class ComposeRenderer:
         :param architecture: The machine's architecture.
         :return: The instance's compose service, from its provider's snippet.
         """
-        template = self.templates.get_template(f"{dependency.provider.value}.yml")
-        parsed = yaml.safe_load(
-            template.render(**infra_snippet_variables(dependency, app, architecture))
+        return self._render_entry(
+            f"{dependency.provider.value}.yml",
+            dependency.instance,
+            **infra_snippet_variables(dependency, app, architecture),
         )
-        return parsed[dependency.instance]
 
     def _container_entry(
         self,
@@ -602,8 +670,7 @@ class ComposeRenderer:
             "routes": routes,
             "replicas": replicas,
         }
-        text = self.templates.get_template(CONTAINER_TEMPLATE).render(**variables)
-        return yaml.safe_load(text)[service.name_slug]
+        return self._render_entry(CONTAINER_TEMPLATE, service.name_slug, **variables)
 
     def _files(
         self, config: DeploymentConfig, ctx: RenderContext
@@ -693,11 +760,20 @@ class ComposeRenderer:
         longest = max(timeouts, default=0)
         entrypoint_timeout_s = longest if longest > TRAEFIK_DEFAULT_READ_TIMEOUT_S else None
 
-        return self.templates.get_template("traefik.yml").render(
+        # Deployed as text, but parsed here as well, so a snippet edited into something Traefik
+        # cannot read stops the run rather than the proxy.
+        text = self._render_text(
+            "traefik.yml",
             domain_email=environment.domain_email or "",
             servers_transports=transports,
             entrypoint_timeout_s=entrypoint_timeout_s,
         )
+        try:
+            yaml.safe_load(text)
+        except yaml.YAMLError as error:
+            message = f"it does not render to YAML: {error}".replace("\n", " ")
+            raise self._invalid("traefik.yml", message) from error
+        return text
 
 
 def env_file_text(env: Mapping[str, str]) -> str:

@@ -109,24 +109,7 @@ class BaseInfrastructureProvisioner:
                 )
 
         result = materialize(self.templates_dir, [provider_dir, *shared_dirs], self.working_dir)
-
-        self.events.log(
-            self.step,
-            f"{self.command_name} files copied to: {self.working_dir}",
-            working_dir=str(self.working_dir),
-            written=result.written,
-            removed=result.removed,
-        )
-        if result.kept:
-            self.events.log(
-                self.step,
-                (
-                    f"Kept {len(result.kept)} edited file(s) in {self.working_dir}:"
-                    f" {', '.join(result.kept)}"
-                ),
-                working_dir=str(self.working_dir),
-                kept=result.kept,
-            )
+        result.report(self.events, self.step, self.working_dir, self.command_name)
 
     def _run_command(
         self, command: List[str], env: Optional[Dict[str, str]] = None

@@ -2,6 +2,14 @@
   hosts: all
   become: true
   tasks:
+    # Tasks you add in hooks/pre.yml beside this playbook run before everything else here, and
+    # hooks/post.yml after it. They may use app_name, environment_name and the machine's details.
+    # This playbook runs once, when the machine is created; a task for a machine that already
+    # exists belongs in the docker_compose_deploy hooks.
+    - name: Run the pre hook, when the environment has one
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/hooks/pre.yml"
+      when: (playbook_dir ~ '/hooks/pre.yml') is file
+
     - name: Install Docker
       ansible.builtin.yum:
         name: docker
@@ -229,6 +237,10 @@
           -a fetch-config -m ec2 -s 
           -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json -s
       register: cw_start_result
+
+    - name: Run the post hook, when the environment has one
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/hooks/post.yml"
+      when: (playbook_dir ~ '/hooks/post.yml') is file
 
   handlers:
     - name: restart journald

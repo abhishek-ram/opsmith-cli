@@ -4,7 +4,9 @@
   gather_facts: no
 
   vars:
-    # These variables are expected to be passed via --extra-vars
+    # These variables are expected to be passed via --extra-vars. hooks/pre.yml and
+    # hooks/post.yml beside this playbook, when they exist, are lists of tasks run first and last,
+    # on this machine, and may use them too.
     # docker_path: "path/to/build/folder"
     # dockerfile_path: "Dockerfile"
     # image_url: "registry.com/my-repo:my-service-latest", named by the cloud provider in Python
@@ -19,6 +21,12 @@
     builder_name: "opsmith"
 
   tasks:
+    # Tasks you add in hooks/pre.yml beside this playbook run before everything else here.
+    # Opsmith never writes that file, so it survives every run and every upgrade.
+    - name: Run the pre hook, when the environment has one
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/hooks/pre.yml"
+      when: (playbook_dir ~ '/hooks/pre.yml') is file
+
     # The last inspect covers a concurrent run that created the builder first.
     - name: Ensure the Opsmith buildx builder exists
       shell: |
@@ -73,3 +81,8 @@
     - name: Print image URL
       debug:
         msg: "OPSMITH_OUTPUT_IMAGE_URL={{ image_url }}"
+
+    # Tasks you add in hooks/post.yml beside this playbook run after everything else here.
+    - name: Run the post hook, when the environment has one
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/hooks/post.yml"
+      when: (playbook_dir ~ '/hooks/post.yml') is file

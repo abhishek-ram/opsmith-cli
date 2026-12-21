@@ -1,9 +1,10 @@
 """Runs terraform in a working directory prepared from a template."""
 
 import json
+import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -13,6 +14,13 @@ from opsmith.infra_provisioners.base_provisioner import BaseInfrastructureProvis
 
 #: The file a reviewed plan is saved to, so what is applied is exactly what was reviewed.
 PLAN_FILE = "opsmith.tfplan"
+
+#: The values Opsmith last applied a module with. Terraform reads a ``*.auto.tfvars.json`` file by
+#: itself, so ``terraform plan`` typed in the working directory asks for nothing.
+INPUTS_FILE = "opsmith.auto.tfvars.json"
+
+#: A variable block in a Terraform file.
+_VARIABLE_BLOCK = re.compile(r'^variable\s+"([^"]+)"', flags=re.MULTILINE)
 
 
 class PlannedChange(BaseModel):
@@ -68,26 +76,83 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
             error_class=TerraformFailed,
         )
 
-    @staticmethod
+    def _declared_variables(self) -> Set[str]:
+        """
+        Lists the variables the module in the working directory declares.
+
+        :return: The name of every ``variable`` block in the directory's top-level ``.tf``
+            files, which includes any a person added in a file of their own.
+        """
+        names: Set[str] = set()
+        for path in sorted(self.working_dir.glob("*.tf")):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                names |= set(_VARIABLE_BLOCK.findall(text))
+        return names
+
     def _build_vars(
-        variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
-    ) -> tuple[list, dict]:
-        vars_list = []
+        self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
+    ) -> Tuple[List[str], Dict[str, str]]:
+        """
+        Says how each value reaches Terraform.
+
+        Every value the module declares goes on the command line with ``-var``, the provider's
+        details included, because ``-var`` outranks a ``*.auto.tfvars`` file and ``TF_VAR_``
+        does not: editing :data:`INPUTS_FILE` therefore changes nothing Opsmith applies. A
+        provider detail the module does not declare stays a ``TF_VAR_`` variable, which
+        Terraform ignores, where ``-var`` would be an error.
+
+        :param variables: The module's variables.
+        :param env_vars: The provider's details.
+        :return: The ``-var`` arguments, and the ``TF_VAR_`` environment variables.
+        """
+        declared = self._declared_variables()
+        vars_list: List[str] = []
         for key, value in variables.items():
             vars_list.extend(["-var", f"{key}={value}"])
 
-        tf_env_vars = {}
+        tf_env_vars: Dict[str, str] = {}
         for key, value in (env_vars or {}).items():
-            tf_env_vars[f"TF_VAR_{key}"] = str(value)
+            if key in variables:
+                continue
+            if key in declared:
+                vars_list.extend(["-var", f"{key}={value}"])
+            else:
+                tf_env_vars[f"TF_VAR_{key}"] = str(value)
 
         return vars_list, tf_env_vars
+
+    def _write_inputs(
+        self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
+    ):
+        """
+        Writes the values Opsmith applies the module with to :data:`INPUTS_FILE`, so a person
+        applying an edit of their own by hand uses the same ones.
+
+        Only the variables the module declares are written: Terraform warns about a value in a
+        variables file that no ``variable`` block declares. None of the values is a secret, since
+        cloud credentials come from the ambient environment.
+
+        :param variables: The module's variables.
+        :param env_vars: The provider's details.
+        """
+        declared = self._declared_variables()
+        values = {**(env_vars or {}), **variables}
+        inputs = {key: value for key, value in values.items() if key in declared}
+        text = json.dumps(inputs, indent=2, sort_keys=True, default=str) + "\n"
+        (self.working_dir / INPUTS_FILE).write_text(text, encoding="utf-8")
 
     def init_and_apply(
         self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
     ):
         """
         Initializes and applies the terraform configuration.
+
+        :param variables: The Terraform variables.
+        :param env_vars: The provider's details.
+        :raises TerraformFailed: terraform is missing, or the apply failed.
         """
+        self._write_inputs(variables, env_vars)
         self._run_command(["terraform", "init", "-no-color"])
         command = ["terraform", "apply", "-auto-approve", "-no-color"]
         vars_list, tf_env_vars = self._build_vars(variables, env_vars)
@@ -97,7 +162,12 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
 
     def destroy(self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None):
         """
-        Destroys the terraform-managed infrastructure.
+        Destroys the terraform-managed infrastructure, with the files that created it: nothing in
+        the working directory is written first.
+
+        :param variables: The Terraform variables.
+        :param env_vars: The provider's details.
+        :raises TerraformFailed: terraform is missing, or the destroy failed.
         """
         command = ["terraform", "destroy", "-auto-approve", "-no-color"]
         vars_list, tf_env_vars = self._build_vars(variables, env_vars)
@@ -114,10 +184,11 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         what was checked and what is applied.
 
         :param variables: The Terraform variables.
-        :param env_vars: Values passed as ``TF_VAR_`` environment variables.
+        :param env_vars: The provider's details.
         :return: Every resource the plan would change, with Terraform's actions for each.
         :raises TerraformFailed: terraform is missing, or the plan failed.
         """
+        self._write_inputs(variables, env_vars)
         self._run_command(["terraform", "init", "-no-color"])
         command = ["terraform", "plan", "-no-color", f"-out={PLAN_FILE}"]
         vars_list, tf_env_vars = self._build_vars(variables, env_vars)

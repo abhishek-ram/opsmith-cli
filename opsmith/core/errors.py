@@ -149,9 +149,10 @@ class TemplateDrift(OpsmithError):
 class TemplateInvalid(OpsmithError):
     """A file Opsmith tracks in a working directory cannot be used as it is.
 
-    Raised when a rendered file, such as docker-compose.yml, was edited by hand, and when the
-    record of what Opsmith wrote to a working directory does not parse. ``details.issues`` lists
-    each problem as ``{path, message}``.
+    Raised when a rendered file, such as docker-compose.yml, was edited by hand; when the record
+    of what Opsmith wrote to a working directory does not parse; and when a compose snippet does
+    not render.
+    ``details.issues`` lists each problem as ``{path, message}``.
     """
 
     code: ClassVar[str] = "TEMPLATE_INVALID"

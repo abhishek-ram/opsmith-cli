@@ -8,7 +8,7 @@ import git
 import pytest
 
 from opsmith.core.errors import GitNotAvailable, NotAGitRepository
-from opsmith.git_repo import GitRepo, _import_git
+from opsmith.git_repo import GITIGNORE_PATTERNS, GitRepo, _import_git
 
 #: The directory holding the ``opsmith`` package, for a subprocess that must import it fresh.
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -50,14 +50,63 @@ def test_subdirectory_of_a_repository_constructs(tmp_project: Path):
 
 
 def test_ensure_gitignore_is_idempotent(tmp_project: Path):
-    """Calling ensure_gitignore twice leaves exactly one opsmith block in .gitignore."""
+    """
+    Calling ensure_gitignore twice leaves exactly one opsmith block in .gitignore, and the
+    second call does not touch the file.
+    """
     repo = GitRepo(tmp_project)
 
     repo.ensure_gitignore()
+    content = (tmp_project / ".gitignore").read_text()
     repo.ensure_gitignore()
 
-    content = (tmp_project / ".gitignore").read_text()
-    assert content.count("**/.terraform/") == 1
+    assert (tmp_project / ".gitignore").read_text() == content
+    for pattern in GITIGNORE_PATTERNS:
+        assert content.splitlines().count(pattern) == 1
+
+
+#: The block every Opsmith before the inputs file wrote, after a project's own lines.
+OLDER_BLOCK = (
+    "node_modules/\n"
+    "\n"
+    "# Opsmith\n"
+    "# Ignore Terraform state files and directories\n"
+    "**/.terraform/\n"
+    "**/*.tfstate\n"
+    "**/*.tfstate.backup\n"
+)
+
+
+def test_a_project_with_an_older_block_gains_only_what_it_lacks(tmp_project: Path):
+    """
+    A pattern added to the block reaches a project an older Opsmith set up: only the missing
+    pattern is appended, under the block's comment, and everything already there is left alone.
+    """
+    gitignore = tmp_project / ".gitignore"
+    gitignore.write_text(OLDER_BLOCK)
+
+    GitRepo(tmp_project).ensure_gitignore()
+
+    content = gitignore.read_text()
+    assert content.startswith(OLDER_BLOCK)
+    added = content[len(OLDER_BLOCK) :].splitlines()
+    assert added == ["", "# Opsmith", "**/opsmith.auto.tfvars.json"]
+
+
+def test_a_project_with_none_of_the_block_gains_all_of_it(tmp_project: Path):
+    """
+    A .gitignore with none of the patterns gains the whole block after its own lines, even when
+    its last line has no newline.
+    """
+    gitignore = tmp_project / ".gitignore"
+    gitignore.write_text("node_modules/")
+
+    GitRepo(tmp_project).ensure_gitignore()
+
+    lines = gitignore.read_text().splitlines()
+    assert lines[0] == "node_modules/"
+    assert "# Opsmith" in lines
+    assert lines[-len(GITIGNORE_PATTERNS) :] == GITIGNORE_PATTERNS
 
 
 def test_git_repo_does_not_import_typer():

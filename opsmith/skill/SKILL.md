@@ -405,7 +405,9 @@ The command goes after `--`, so its own flags are not read as Opsmith's.
 
 Do not reach for these; they do not exist yet, and a command that does not exist is an exit 2:
 
-- There is no compose override file and no playbook hooks.
+- There is no compose override file. A file named `docker-compose.override.yml` is never copied
+  to the machine; a new service goes in `deployments.yml`, with an image `source` when it is a
+  published image.
 - There are no recipes for deploying packaged applications such as Odoo.
 - There is no MCP server. Drive the CLI through your shell.
 <!-- opsmith:future-end -->

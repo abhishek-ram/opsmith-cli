@@ -117,7 +117,7 @@ Installs Docker and the log shipper on a new machine.
 - **Working directory:** `.opsmith/environments/<env>/virtual_machine_setup/`
 - **Applied by:** `opsmith env create`
 - **Files:** aws: `inventory.yml`, `main.yml`; gcp: `inventory.yml`, `main.yml`; and `ansible.cfg`, from the `ansible` template, beside them
-- **Extension files you may add:** none
+- **Extension files you may add:** `hooks/pre.yml`, `hooks/post.yml`
 
 What Opsmith passes it:
 
@@ -134,7 +134,7 @@ Builds one service's image for the machine's platform and pushes it.
 - **Working directory:** `.opsmith/environments/<env>/docker_build_push/<slug>/`
 - **Applied by:** `opsmith env create`, `opsmith release`, `opsmith update`
 - **Files:** aws: `main.yml`; gcp: `main.yml`; and `ansible.cfg`, from the `ansible` template, beside them
-- **Extension files you may add:** none
+- **Extension files you may add:** `hooks/pre.yml`, `hooks/post.yml`
 
 What Opsmith passes it:
 
@@ -190,7 +190,7 @@ Deploys the compose stack, its .env, Traefik's config and mounted files.
 - **Working directory:** `.opsmith/environments/<env>/docker_compose_deploy/`
 - **Applied by:** `opsmith env create`, `opsmith release`, `opsmith update`, `opsmith env vars`, `opsmith env resize`
 - **Files:** aws: `inventory.yml`, `main.yml`; gcp: `inventory.yml`, `main.yml`; and `ansible.cfg`, from the `ansible` template, beside them
-- **Extension files you may add:** none
+- **Extension files you may add:** `hooks/pre.yml`, `hooks/post.yml`
 
 What Opsmith passes it:
 
