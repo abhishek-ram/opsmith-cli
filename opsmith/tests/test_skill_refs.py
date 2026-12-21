@@ -1,9 +1,10 @@
 """The Agent Skill says what the code says.
 
-Two of the skill's references are generated from the Typer application and the pydantic models, so
-a command, flag, exit code or schema field that changes without a regenerate must fail here rather
-than reach a harness as a lie. The prose half cannot be generated, so it is checked a different
-way: every command and flag it quotes has to resolve in the application.
+Four of the skill's references are generated - from the Typer application, the pydantic models, the
+template registry and the ownership manifest - so a command, flag, exit code, schema field,
+template or ownership rule that changes without a regenerate must fail here rather than reach a
+harness as a lie. The prose half cannot be generated, so it is checked a different way: every
+command and flag it quotes has to resolve in the application.
 """
 
 import re
@@ -24,6 +25,8 @@ from opsmith.cli.skill_refs import (
     walk_commands,
 )
 from opsmith.core.config import validate_config_data
+from opsmith.core.ownership import OwnershipList
+from opsmith.settings import OpsmithSettings
 from opsmith.templates.registry import TEMPLATES
 
 REGENERATE = "Run: uv run python scripts/build_skill_refs.py"
@@ -32,7 +35,7 @@ SKILL_DIR = agent_install.PACKAGE_SKILL_DIR
 SKILL_MD = SKILL_DIR / "SKILL.md"
 
 #: The hand-written half. Everything else under references/ is generated.
-HAND_WRITTEN = ("ownership.md", "references.md", "workflows.md")
+HAND_WRITTEN = ("references.md", "workflows.md")
 
 #: What wraps the part of the skill that names what a later release will add. Commands inside it
 #: are deliberately ones this release does not have.
@@ -240,3 +243,23 @@ def test_every_command_a_template_is_applied_by_exists():
     for template in TEMPLATES.templates:
         for command in template.applied_by:
             assert command in known, f"{template.name} is applied by '{command}', not a command"
+
+
+def test_every_ownership_rule_is_in_the_ownership_reference():
+    """
+    The ownership reference names every rule the code classifies paths by, so what an agent reads
+    before writing under .opsmith/ is what `opsmith paths` will say.
+
+    An extension rule is shown in a row for its directory, with the file it adds beside it, so its
+    directory and its file name are looked for rather than the whole pattern.
+    """
+    text = (SKILL_REFERENCES_DIR / "ownership.md").read_text(encoding="utf-8")
+    root = OpsmithSettings.model_fields["deployments_dir"].default
+
+    for rule in OwnershipList.from_registry(TEMPLATES, root=root).rules:
+        if rule.extension:
+            directory, _, name = rule.pattern.rpartition("/")
+            assert f"`{directory}/`" in text, f"no row for {directory}/"
+            assert f"`{name}`" in text, f"{name} is not listed"
+        else:
+            assert f"`{rule.pattern}`" in text, f"{rule.pattern} is not in ownership.md"

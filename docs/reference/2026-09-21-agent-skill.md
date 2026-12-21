@@ -14,8 +14,9 @@ opsmith/skill/
   references/
     commands.md               generated from the Typer application
     config-schema.md          generated from the pydantic models
-    ownership.md              hand-written
+    ownership.md              generated from the ownership manifest
     references.md             hand-written; the reference grammar and secret()
+    templates.md              generated from the template registry
     workflows.md              hand-written
 ```
 
@@ -40,6 +41,7 @@ closing a cycle.
 | `commands.md` | `typer.main.get_command(app)`, walked; `EXIT_CODES`; the error classes in `core/errors.py`; the result models named by each command's return annotation |
 | `config-schema.md` | `schema_to_markdown(config_json_schema())`, the same call `opsmith config schema --format markdown` makes |
 | `templates.md` | `TEMPLATES` in `opsmith/templates/registry.py`; each template's files from the packaged tree; the extension patterns from `core/ownership.py` |
+| `ownership.md` | `OwnershipList.from_registry(TEMPLATES, root=".opsmith")` and `CATEGORY_DESCRIPTIONS` in `core/ownership.py`; the answer store's file names from `core/answers.py`, `core/steps.py` and `core/capacity.py` |
 
 Adding a reference is adding one entry to `GENERATED_REFERENCES`. The freshness test iterates that
 mapping, so a later phase's reference inherits the check without the test being edited.
@@ -66,6 +68,10 @@ this release does not have is its whole purpose.
   an `Enum` default is rendered from its `.value`, commands are sorted, parameters keep declaration
   order, and no timestamp or absolute path is written.
 - **`--install-completion` and `--show-completion`** are Typer's, not Opsmith's, and are skipped.
+- **`ownership.md` is built for the default `.opsmith`**, not from the module-level `OWNERSHIP`,
+  which follows `OPSMITH_DEPLOYMENTS_DIR` and `.opsmith.conf.yml`. A committed file cannot depend
+  on the settings of whoever generated it. Extension rules are grouped into one row per working
+  directory, and `test_skill_refs.py` checks that every rule is in the file.
 - **The `run` caveat is derived.** Any command whose result model exposes `process_exit_code` gets
   the "this exits with the status of the command it ran" note, because that is exactly what
   `handle_errors` keys its pass-through exit on. A second such command inherits it.

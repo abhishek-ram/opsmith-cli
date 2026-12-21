@@ -14,10 +14,14 @@ uv run pytest                            # whole suite (what CI runs, on 3.12, 3
 uv run pytest opsmith/tests/test_monolithic_strategy.py::test_deploy_runs_the_provisioners_in_order
 uv run pytest -k "provisioner"           # by name
 
-pre-commit run --all-files               # isort, black --preview -l 100, flake8, codespell, mypy
+pre-commit run --all-files               # isort, black --preview -l 100, flake8, codespell, mypy,
+                                         # terraform fmt -check on the templates
 
 uv run python scripts/build_skill_refs.py          # regenerate the skill's generated references
 uv run python scripts/build_skill_refs.py --check  # what CI asserts, through test_skill_refs.py
+
+uv run python scripts/build_template_hashes.py          # add the current templates to hashes.json
+uv run python scripts/build_template_hashes.py --check  # what CI asserts, through test_template_hashes.py
 
 uv run opsmith --model anthropic:claude-sonnet-4-6 --api-key "$KEY" setup
 uv run opsmith --model ... --api-key ... --output json repomap   # machine-readable mode
@@ -64,13 +68,13 @@ and is the first thing a new user does.
 | Module | Holds |
 |--------|-------|
 | `cli/` | Everything that knows about a terminal: `app.py` (Typer assembly, global options, the error handler), `output.py` (renderers), `interaction.py` (`TerminalInteraction`), `state.py` (`CliState`), `flags.py` (the flag-to-answer table), `skill_refs.py` (the skill reference generator, here because it walks the Typer app), `agent_install.py` (where the skill goes in each harness), `commands/` (one per command, plus the `@requires` and `@no_model` declarations in its `__init__.py`) |
-| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py` |
+| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py`, `templates.py` (hashing, the manifest, materializing a working directory, the `template` commands' logic), `ownership.py` (what every path under `.opsmith/` is) |
 | `cloud_providers/` | AWS and GCP, plus the registry third parties plug into |
 | `deployment_strategies/` | `base.py` holds the shared steps; the `monolithic/` package composes them in `strategy.py`, `bindings.py` says what references resolve to on its one machine, and `compose.py` is the pure renderer from config, bindings and answers to a `ComposeBundle` |
 | `infra/` | `providers.py`, the registry of what Opsmith knows about each infrastructure provider: port, images, connection URL, the credential env keys each image reads, accepted settings, sizing |
 | `infra_provisioners/` | Terraform and Ansible wrappers; the only code that shells out |
-| `templates/` | Terraform modules, Ansible playbooks and compose snippets, by step and provider |
-| `skill/` | The Agent Skill, shipped in the package: `SKILL.md` and five references, three of them generated. `opsmith agent install` copies this directory to `<skills-root>/opsmith/` |
+| `templates/` | Terraform modules, Ansible playbooks and compose snippets, by step and provider; `registry.py`, which declares every template directory, and `hashes.json`, every version of every default ever shipped |
+| `skill/` | The Agent Skill, shipped in the package: `SKILL.md` and six references, four of them generated. `opsmith agent install` copies this directory to `<skills-root>/opsmith/` |
 | `agent.py`, `models.py`, `prompts.py` | The pydantic-ai agent, the LLM registry, the prompt templates |
 | `types.py` | The Pydantic models for `deployments.yml` and `state.yml` |
 | `service_detector.py`, `repo_map.py` | Detecting what a repository deploys, and the map fed to the model |
@@ -272,11 +276,22 @@ markers, and `handle_errors` exits with it after writing the success envelope.
 Provisioners come from `ctx.provisioner_factory.terraform(working_dir, step=...)` /
 `.ansible(...)`, never constructed directly — that is what lets `test_monolithic_strategy.py` run a
 whole deploy against fakes and assert the Terraform variables and Ansible extra-vars. Each
-provisioner copies `opsmith/templates/<step>/<provider>/` into its working directory;
-`copy_template` lower-cases the provider name, because call sites pass a mix of `name()` and
-`name().lower()` while the directories on disk are all lower-case. Working-directory names built
-from `name()` (`environments/global/AWS-us-east-1/`) keep the original casing — they address
-Terraform state in users' existing projects.
+provisioner's `copy_template` materializes `opsmith/templates/<step>/<provider>/` (plus
+`ansible/`, for `ansible.cfg`, beside every playbook) into its working directory through
+`materialize` in `opsmith/core/templates.py`, and never overwrites blindly. A file matching any
+version of its default listed in `opsmith/templates/hashes.json` is untouched and follows the
+current default; any other file is edited and kept, with the default it started from copied
+under `.opsmith-base/` and recorded in `.opsmith-manifest.json`; an edited file whose default has
+changed since is a conflict, and the pass raises `TemplateDrift` having written nothing. A file
+that is in no template directory and has no manifest entry - an extension file, Terraform state -
+is never touched. The manifest only remembers bases; the shipped hashes decide what is untouched,
+so a forged manifest cannot make an edit look like a default. A changed template therefore needs
+`scripts/build_template_hashes.py`, which `test_template_hashes.py` enforces. `copy_template`
+lower-cases the provider name, because call sites pass a mix of `name()` and `name().lower()`
+while the directories on disk are all lower-case. Working-directory names built from `name()`
+(`environments/global/AWS-us-east-1/`) keep the original casing — they address Terraform state in
+users' existing projects. `destroy` materializes no Terraform module before destroying with it:
+an environment is destroyed with the files that created it.
 
 ### Plugins
 
@@ -304,14 +319,17 @@ choosing the machine), judging a deploy over
 the facts code gathered and saying where its fix belongs, and - in `dockerfile validate` - judging whether a failed build or run is the
 Dockerfile's fault or something the Dockerfile cannot fix. Prompts live in `opsmith/prompts.py`;
 the detection prompt's field list is generated from `ServiceList`'s schema, so it cannot fall
-behind it. Phase 2 of the migration below moves the rendering and arithmetic out of the model;
-judgment stays. The compose file is no longer the model's: since 2d it is rendered.
+behind it. Rendering and arithmetic are code and judgment stays with the model: the compose file
+is rendered, not written by the model.
 
 ### `.opsmith/` is the user's, and is committed
 
-`deployments.yml`, `docker/<slug>/Dockerfile` and templates are owned by people and agents;
-`environments/<env>/<module>/` working directories are regenerated by opsmith on every run;
-`environments/<env>/state.yml` and Terraform state are opsmith's alone.
+`deployments.yml`, `docker/<slug>/Dockerfile` and extension files are owned by people and agents;
+the template files in `environments/<env>/<module>/` follow Opsmith's defaults until someone edits
+them; `docker_compose_deploy/docker-compose.yml` is rendered, and refused when edited;
+`environments/<env>/state.yml`, the manifests, base copies and Terraform state are opsmith's alone.
+`opsmith/core/ownership.py` is the one place that says so: `opsmith paths` prints it and the
+skill's `references/ownership.md` is generated from it, so a new kind of file gets its row there.
 `GitRepo.ensure_gitignore` holds Opsmith's block - the Terraform state patterns and
 `opsmith.auto.tfvars.json` - and appends whichever of `GITIGNORE_PATTERNS` the file lacks. It runs
 on `setup` and before `env create`, `update` and `env resize`, so a pattern added to the block
@@ -323,46 +341,28 @@ repository merely to be ignored: `answers.yml`, `secrets.yml`, `steps.yml` and t
 raises `UnknownEnvironment` without it and `destroy` removes the directory — so nothing that has
 to persist mid-run belongs in it. That is why the step ledger has its own file.
 
-## Work in progress: the migration to 1.0
+## Contributor docs
 
 `docs/` is contributor-facing and is the source of truth for planned work — read it before starting
 anything structural.
 
-- `docs/notes/2026-09-04-migration-plan.md` — start here. Defines the conventions every phase builds
-  against: the CLI contract, exit codes, the event schema, the interaction key table, `.opsmith/`
-  ownership, the testing standard.
-- `docs/specs/` — nine phase specs. Phase 0 (headless core) is split into seven parts, `0a`–`0g`,
-  each its own merge unit; its `README.md` is the index and records which acceptance criterion each
-  part proves. Phase 2 is split the same way, into nine parts, `2a`–`2i`.
+- `docs/notes/2026-09-04-migration-plan.md` — the plan for phases 0 to 8, through 1.4.0, and the
+  conventions they build against: the CLI contract, exit codes, the event schema, the interaction
+  key table and the testing standard. Read it before a spec: the specs refer to its conventions
+  rather than restating them.
+- `docs/specs/` — one spec per phase; its `README.md` is the index and gives the version each
+  ships as. A phase built in several merge units is a directory whose own `README.md` records
+  which acceptance criterion each part proves.
 - `docs/reference/` — how the system works today. Written in the present tense, maintained.
 
 A spec is written before the work and stops changing once it ships; do not amend one to match what
-was built. Parts `0a` (CLI split and errors), `0b` (context, events, provisioner injection),
-`0c` (model configuration, tool checks, the `config` commands), `0d` (the interaction API and its
-terminal implementation), `0e` (headless mode, the answer store, resume), `0f` (the headless
-subcommands and typed results) and `0g` (provider questions and `env plan`) have all landed.
-**Phase 0 is complete and shipped as 0.5.0, and phase 1 as 0.6.0.** 0.7.0 is no phase: it builds
-images for the machine's architecture only. Phase 2 (service model v2 and deterministic
-rendering) shipped on its own as 0.8.0, ahead of phase 3, which ships as 1.0.0: parts `2a`
-(schema v2 and the v1 upgrade), `2b` (references, secrets and provider specs), `2c` (the compose
-renderer), `2d` (deterministic deploys), `2e` (release and env values), `2f` (validation and init
-jobs), `2g` (capacity planning) and `2h` (image sources and the deploy flow). Its last part, `2i`
-(removing the upgrade path), landed after 0.8.0 and ships in the next release: a version 1
-configuration is no longer read, and the machine's compose file is never read back. `env create` and `update` deploy the renderer's output and `release`
-deploys it again unrendered; every deploy runs its init jobs, waits for its healthchecks and is
-judged by a floor of facts and then the model. 2c's `compose render|diff|validate` commands were dropped, because a command every
-strategy shares should not be named for one strategy's artifact.
-
-**The phases were renumbered on 2026-09-20**, when harness integration moved from last to first:
-old 6 became 1, and old 1 to 5 each moved up one. Phase 0, 7 and 8 kept their numbers. Everything
-in `docs/` uses the new numbers except the seven shipped phase 0 specs, which still use the old
-ones; the map is at the end of the migration plan. The numbers in the paragraphs below are the new
-ones.
+was built. The shipped phase 0 specs number the phases as they were before 2026-09-20; the map to
+today's numbers is at the end of the migration plan.
 
 ### The Agent Skill, and where it is described
 
 `opsmith/skill/` is the skill; `docs/reference/2026-09-21-agent-skill.md` is how it works and what
-to check before a release. The short version: three of its five references are generated by
+to check before a release. The short version: four of its six references are generated by
 `opsmith/cli/skill_refs.py` and committed, `opsmith/tests/test_skill_refs.py` fails when they are
 stale, and the prose half is held to the same standard a different way - every command and flag it
 quotes has to resolve in the Typer app, and every configuration example has to validate. **Every
@@ -372,8 +372,9 @@ phase from 2 on owns its part of the skill**, under the migration plan's definit
 
 Where a shipped part departs from its spec is recorded under *As built*, not here: phase 0's in
 [its README](docs/specs/2026-09-04-phase-0-headless-core/README.md#as-built), phase 1's at the
-end of [its spec](docs/specs/2026-09-04-phase-1-harness-integration.md#as-built), and phase 2's
-in [its README](docs/specs/2026-09-04-phase-2-service-model-v2/README.md#as-built). Read the
+end of [its spec](docs/specs/2026-09-04-phase-1-harness-integration.md#as-built), phase 2's
+in [its README](docs/specs/2026-09-04-phase-2-service-model-v2/README.md#as-built), and phase 3's
+at the end of [its spec](docs/specs/2026-09-04-phase-3-customization.md#as-built). Read the
 entries for the parts a new part depends on before starting it. Two of phase 0's look forward:
 the answer store is outside the repository, which the phase 3 and 4 specs were written before,
 and there is no `--yes`.

@@ -46,6 +46,23 @@ from opsmith.templates.registry import TEMPLATES, TemplateRegistry, TemplateSpec
 #: The categories every path belongs to one of.
 OwnershipCategory = Literal["owned", "template", "rendered", "state"]
 
+#: What each category means, for whoever is deciding whether to edit a file of it.
+CATEGORY_DESCRIPTIONS: Dict[OwnershipCategory, str] = {
+    "owned": (
+        "Written by a person or an agent. Opsmith never writes it after creating it, so edit it"
+        " freely."
+    ),
+    "template": (
+        "Copied from Opsmith's templates into a working directory. It follows Opsmith's default"
+        " until it is edited, and is the editor's from then on."
+    ),
+    "rendered": (
+        "Written by Opsmith from the configuration on every render. An edit is refused: change"
+        " what it is rendered from instead."
+    ),
+    "state": "Opsmith's own records of what it wrote and what exists. Never edit it by hand.",
+}
+
 #: What a person may add to a Terraform working directory. Terraform loads every ``.tf`` file in
 #: the directory, merges an ``*_override.tf`` over what it overrides, and reads an
 #: ``*.auto.tfvars`` file by itself.
@@ -114,8 +131,8 @@ def _extension_description(template: TemplateSpec, glob: str) -> str:
     """
     if glob in HOOK_FILES:
         return (
-            f"A list of tasks you add for the {template.name} playbook, which includes it"
-            f" {'first' if glob == HOOK_FILES[0] else 'last'} when it exists. Opsmith never"
+            f"A list of tasks you add for the {template.name} playbook, which includes"
+            f" {HOOK_FILES[0]} first and {HOOK_FILES[1]} last, each when it exists. Opsmith never"
             " touches it."
         )
     return (

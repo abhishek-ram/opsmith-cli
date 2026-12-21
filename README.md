@@ -34,6 +34,8 @@ The primary goal of Opsmith is to make cloud deployments accessible to all devel
   - [Deployment Strategies](#deployment-strategies)
     - [Monolithic](#monolithic)
   - [Deployments Directory](#deployments-directory)
+    - [The configuration schema](#the-configuration-schema)
+  - [Customizing a deployment](#customizing-a-deployment)
   - [Extending Opsmith](#extending-opsmith)
     - [Adding a Cloud Provider](#adding-a-cloud-provider)
     - [Adding a Deployment Strategy](#adding-a-deployment-strategy)
@@ -214,9 +216,13 @@ try to fix a file that is already correct.
 
 The skill tells the agent, in as many words:
 
-- Only `.opsmith/deployments.yml` and the Dockerfiles are yours to edit. Everything under
-  `.opsmith/environments/` belongs to Opsmith and is rebuilt or is state.
-- Never run terraform or ansible by hand inside `.opsmith/`.
+- Prefer a field in `.opsmith/deployments.yml`, then a file added beside Opsmith's, and only then
+  an edit to one of Opsmith's own files: [Customizing a deployment](#customizing-a-deployment)
+  says why. Ask `opsmith paths` what a file is before writing it.
+- Never edit the rendered compose file, `state.yml`, Terraform state or Opsmith's records of what
+  it wrote into a working directory.
+- Never run ansible by hand. Run terraform only to apply an edit to a live environment, after
+  showing you the plan, and stop if it would destroy or replace anything.
 - Never destroy an environment the user has not named. There is no flag that approves an
   irreversible action in advance: `destroy` needs `--answer delete.confirm=DELETE`, spelled out,
   and `--accept-defaults` refuses it.
@@ -239,6 +245,7 @@ opsmith setup --rescan --accept-detected  # detect services and generate Dockerf
 opsmith env list                          # what environments this repository declares
 opsmith env plan --provider AWS --strategy Monolithic   # what creating one will ask for
 opsmith env status --env dev              # what one of them is running
+opsmith paths --env dev                   # what each file under .opsmith/ is, and which are edited
 opsmith env create --name dev --provider AWS --region us-east-1 --strategy Monolithic \
   --domain api=api.example.com --domain-email me@example.com \
   --workload-scale small --availability single
@@ -250,8 +257,8 @@ opsmith run     --env dev --service api -- ls -la
 opsmith --answer delete.confirm=DELETE destroy --env dev
 ```
 
-`env list`, `env plan` and `env status` need no docker and no terraform, so they answer on a
-machine with none of that installed. `env create --no-deploy` writes the environment to the
+`env list`, `env plan`, `env status` and `paths` need no docker and no terraform, so they answer
+on a machine with none of that installed. `env create --no-deploy` writes the environment to the
 configuration without creating anything.
 
 `opsmith run` exits with whatever the remote command exited with, so it can stand in for the
@@ -298,8 +305,9 @@ update.confirm_infra_changes=true` — so approving one gate never approves anot
 `--accept-defaults` refuses these keys outright.
 
 `--non-interactive` forces this mode; so does `--output json`, and so does a stdin that is not a
-terminal. Every answer is remembered under `~/.opsmith/projects/<name>/environments/<env>/`, so a
-re-run never asks the same question twice.
+terminal. Every answer is remembered under
+`~/.opsmith/projects/<name>-<digest>/environments/<env>/`, so a re-run never asks the same question
+twice.
 
 #### Knowing what it will ask, first
 
@@ -422,20 +430,31 @@ fails every request. A deploy that did not come up stops with the reason and whe
 belongs: the application, a Dockerfile, an env value, or a value in `deployments.yml`, with the
 change to make. Nothing edits the compose file to make a deploy pass.
 
-The first `update` of an environment deployed by an Opsmith before 1.0 renders its compose file
-from the configuration for the first time, even when the configuration has not changed. The model
-wrote the file it replaces and may have set things the configuration never declared, so the update
-first lists anything the render would drop - an env var, a volume, a command - and asks before
-deploying it. To keep an env var, declare it in `deployments.yml` and run `update` again: its
-value on the VM is kept.
-
 ### Deployments Directory
 
-When you run `opsmith`, it creates a `.opsmith` directory in the root of your project. This directory stores all the configurations, generated artifacts, and state files required to manage your deployments. This directory is intended to be committed to your git repository so that your deployment configurations are versioned. Sensitive files like Terraform state are automatically ignored.
+Opsmith keeps what it deploys with in a `.opsmith` directory at the root of your project, and the
+directory is meant to be committed: the configuration, the Dockerfiles, and each environment's
+working directories, which hold the Terraform modules and Ansible playbooks it runs. Terraform
+state and the values Opsmith last applied with are kept out of git by the `.gitignore` entries it
+adds.
 
-Here is an overview of what you can find inside the `.opsmith` directory:
+Every path in it belongs to one of four categories. `opsmith paths --env <env>` says which, file
+by file, and whether a template file has been edited.
 
--   `deployments.yml`: The main configuration file for your application. It contains the list of services, infrastructure dependencies, cloud provider details, and environment configurations.
+| Category | Paths | Who edits them |
+|----------|-------|----------------|
+| owned | `deployments.yml`; `docker/<slug>/Dockerfile`, generated once; `files/` and `environments/<env>/files/`, the files services mount; the extension files you add to a working directory | you |
+| template | every file Opsmith copies into a working directory under `environments/<env>/`: Terraform modules, playbooks, `ansible.cfg`, and the compose snippets in `docker_compose_snippets/` | you, when you need to; Opsmith updates one only while it is untouched |
+| rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml`, rendered from the configuration by `env create` and `update` | nobody: an edit is refused |
+| state | `environments/<env>/state.yml`; `.opsmith-manifest.json` and `.opsmith-base/` in each working directory; `opsmith.auto.tfvars.json`; Terraform state and `.terraform/` | Opsmith only |
+
+`environments/global/<Provider>-<region>/` holds what the environments in one region share: the
+container registry.
+
+What Opsmith remembers rather than deploys - each environment's answers, the secrets it generated,
+which steps of a run have finished - is not in the repository at all. It is under
+`~/.opsmith/projects/<name>-<digest>/environments/<env>/`, so a secret cannot be committed by
+accident.
 
 #### The configuration schema
 
@@ -469,13 +488,115 @@ An environment's strategy deploys what these fields say, resolving each `value` 
 strategy turns the fields into running services is its own; the Monolithic strategy's is
 [above](#monolithic). Each of a service's `init_jobs` runs once the stack is up and before the
 deploy is judged: an `every_release` job on `env create`, `release` and `update`, a `first_deploy`
-job on `env create` only. `resources` is accepted and validated now, and takes effect in a later
-release.
+job on `env create` only. `resources` is what one container needs at light load; the capacity plan
+sizes the machine from it, and writes in the model's estimate for a service that has none.
 
--   `docker/`: Contains the generated `Dockerfile`s for each of your services, organized into subdirectories by service name.
--   `environments/`: This directory holds the state and configuration for each of your deployment environments (e.g., `dev`, `staging`).
-    -   `<environment-name>/`: A directory for each environment, containing Terraform state for provisioned infrastructure and other environment-specific files.
-    -   `global/`: Contains configurations that are shared across environments within a specific region, such as container registries.
+### Customizing a deployment
+
+Every file Opsmith deploys an environment with is in that environment's directory, and you can
+change it. Use the first of these that can say what you want:
+
+1. **A field in `deployments.yml`.** It is validated, and every environment gets it.
+2. **An extension file** beside Opsmith's own, which Terraform or Ansible picks up by itself.
+   Opsmith never writes it, so no upgrade can conflict with it.
+3. **An edit to one of Opsmith's files**, when neither can. Opsmith keeps an edited file. When a
+   newer Opsmith changes that file's default, the run that uses it stops until you reconcile the
+   two.
+
+A customization belongs to one environment: editing staging's files leaves production alone.
+
+#### Extension files
+
+| Tool | What you add | Picked up by |
+|------|--------------|--------------|
+| Terraform | in a module's working directory, such as `environments/<env>/virtual_machine/`: an `*_override.tf` to change an attribute of a resource Opsmith declares, any other `*.tf`, or an `*.auto.tfvars` for a variable of your own | Terraform, which loads every `.tf` file in the directory and merges an override over what it overrides |
+| Ansible | `hooks/pre.yml` and `hooks/post.yml` beside the `virtual_machine_setup`, `docker_build_push` and `docker_compose_deploy` playbooks | the playbook, which runs `pre.yml` first and `post.yml` last when they exist |
+| Static files | `environments/<env>/files/<path>` | a service's `files[].source`, which looks there before `files/<path>` |
+
+Every variable a Terraform module declares is passed on the command line, which outranks a tfvars
+file, so a tfvars file only sets a variable Opsmith does not pass. The machine's type is changed
+with `opsmith env resize`, never in a file.
+
+A hook is a list of Ansible tasks, and can use the variables its playbook's header comment lists.
+The `docker_compose_deploy` hooks run on every deploy, `release` and `env vars` included, so write
+them to be idempotent. The `virtual_machine_setup` hooks run only when the machine is created.
+
+There is no compose override file. How a container runs is changed in the environment's
+`docker_compose_snippets/services/container.yml.j2`, and a new service belongs in
+`deployments.yml`, with an image `source` when it is a published image.
+
+#### Applying a change
+
+Opsmith does not track whether a change has been applied. Run the command that applies it:
+
+| You changed | Apply it with |
+|-------------|---------------|
+| a compose snippet | `opsmith update --env <env>` |
+| a playbook other than `virtual_machine_setup`, its hooks, or `ansible.cfg` | the next command that runs the playbook: `release`, `update` or `run` |
+| the `virtual_machine_setup` playbook or its hooks | `env create` only; for a machine that already exists, use the `docker_compose_deploy` hooks |
+| a Terraform module of an environment not created yet | `opsmith env create` |
+| a Terraform module of a live environment: `virtual_machine`, `container_registry`, `frontend_bucket_cert` or `frontend_cdn` | by hand, as below |
+
+To apply Terraform by hand, in the module's working directory:
+
+1. Run `terraform plan`. It needs no flags: `opsmith.auto.tfvars.json` holds the values Opsmith
+   last applied the module with. It is on the machine where Opsmith last applied it, as the
+   Terraform state is.
+2. Read the plan. Stop if it would destroy or replace anything: `env resize` refuses such a plan
+   for the machine, and a hand run has no such guard.
+3. Run `terraform apply`.
+
+Do not change anything Opsmith recorded in `state.yml` this way, such as the machine's address,
+its instance id or the registry's URL: nothing reads the new value back. And do not run Ansible by
+hand: the deploy playbook's variables include the whole `.env`, which is never left on disk.
+
+#### After upgrading Opsmith
+
+An untouched file follows Opsmith's default, so an upgrade replaces it the next time it is used.
+An edited file whose default the upgrade changed stops that run with `TEMPLATE_DRIFT` (exit 2),
+naming the file and changing nothing. To reconcile the two:
+
+```shell
+opsmith template diff docker_compose_deploy/main.yml --env prod     # what you changed, and what Opsmith changed
+opsmith template merge docker_compose_deploy/main.yml --env prod    # bring Opsmith's change in, with git merge-file
+opsmith template resolve docker_compose_deploy/main.yml --env prod  # accept the file as it now stands
+```
+
+`merge` writes the result into the file, so read `git diff` before running again: a clean merge
+is not always a working file. When it leaves conflicts, resolve them and run `resolve`. Running
+`resolve` without taking Opsmith's change declines that change for good: the next conflict is only
+about what changes after it, and `template diff` still shows the whole distance to the default. To
+take Opsmith's file instead, delete yours, and the next run writes the new default.
+
+An edited `docker-compose.yml` is refused with `TEMPLATE_INVALID`. Restore it from git, or delete
+it and run `opsmith update`, and make the change in `deployments.yml` or a snippet instead.
+
+#### Carrying a customization to another environment
+
+Copy the file to the same path in the other environment's directory, on the same cloud provider,
+and apply it there. Resolve any conflict in the source first. A copied template file counts as an
+edited one in its new place, starting from that environment's current default. Do not copy
+state, `.opsmith-manifest.json`, `.opsmith-base/`, `opsmith.auto.tfvars.json` or
+`docker-compose.yml`. `diff -r` compares two environments' directories.
+
+#### Examples
+
+- **Pointing staging at Let's Encrypt's staging CA.** In
+  `.opsmith/environments/staging/docker_compose_snippets/traefik.yml`, add
+  `caServer: https://acme-staging-v02.api.letsencrypt.org/directory` under
+  `certificatesResolvers.letsencrypt.acme`, and run `opsmith update --env staging`. Production
+  keeps the default.
+- **Adding a label to a service.** Add it to the `labels:` block of
+  `.opsmith/environments/prod/docker_compose_snippets/services/container.yml.j2`, inside
+  `{% if slug == "api" %}`, and run `opsmith update --env prod`.
+- **Opening a port on a running machine.** Add
+  `.opsmith/environments/prod/virtual_machine/firewall_override.tf`. In that directory run
+  `terraform plan`, check that it changes only the firewall, then `terraform apply`. On AWS an
+  override's `ingress` blocks replace all of the module's, so repeat ports 80 and 443 beside the
+  new one.
+- **After an upgrade that changed a playbook you edited.** The next `release` stops with
+  `TEMPLATE_DRIFT` naming `docker_compose_deploy/main.yml`. Run `template diff`, then
+  `template merge`, read `git diff`, and run `release` again.
 
 ### Extending Opsmith
 

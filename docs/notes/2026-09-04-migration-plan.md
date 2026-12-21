@@ -22,7 +22,7 @@ Phase 0 is specified as seven parts inside [its spec folder](../specs/2026-09-04
 
 **The phases were renumbered on 2026-09-20**, when harness integration moved from last to first. A phase number is its position here, so moving the work meant moving the number; the map from the old numbers is under [renumbering](#renumbering), and the shipped phase 0 specs still use the old ones.
 
-Sizes are relative effort, not dates. Phases 4 and 6 can run in parallel with their neighbours once their dependencies have landed. Phases 2 and 3 were planned as one release, because the first `update` after upgrading overwrites a compose file edited on the machine, and phase 3 provides the override file where those edits belong. Phase 2 ships on its own as 0.8.0, whose changelog warns about that overwrite; 1.0.0 follows with phase 3.
+Sizes are relative effort, not dates. Phases 4 and 6 can run in parallel with their neighbours once their dependencies have landed. Phases 2 and 3 were planned as one release, because the first `update` after upgrading overwrites a compose file edited on the machine, and phase 3 was to provide the override file where those edits belong. Phase 2 shipped on its own as 0.8.0, whose changelog warns about that overwrite; 1.0.0 follows with phase 3, which built no override file in the end: such edits belong in `deployments.yml` or in the environment's own compose snippets.
 
 Harness integration goes first because almost all of it is already possible: the skill is instructions, its two generated references come from the Typer app and the pydantic schema that phase 0 already exposes, and the installer is file copying. What it cannot describe yet — the ownership manifest, the reference grammar, recipes, the template registry — is added by the phase that builds each one, under [definition of done](#definition-of-done-for-a-phase). The alternative was shipping the agent surface last, which would mean the tool spent its whole 0.x series being the thing agents could not drive.
 
@@ -88,7 +88,7 @@ Principles that hold across phases:
 - **Strategies render and plan, the model estimates.** Given the service model, the bindings and a capacity estimate, a strategy produces artifacts and a machine plan deterministically. Same input, same output. How many machines and of what kind is the strategy's decision: one VM for monolithic, node pools for a future Kubernetes strategy.
 - **Recipes are configuration, not a new format.** A recipe is a partial `deployments.yml` that any strategy can render.
 - **State lives in the user's cloud account.** A per-app bucket holds Terraform state and a copy of the config, with locking.
-- **Customization is in place and upgrade-safe.** Every template an environment uses is a file in that environment's directory, edited where it is found. A file that matches a default Opsmith has shipped follows the current default; any other file is kept, and when its default changes the run stops until the two are reconciled. Files added beside Opsmith's are merged by Compose, Terraform and Ansible themselves and never conflict. Rendered files, such as the compose file, are never edited by hand.
+- **Customization is in place and upgrade-safe.** Every template an environment uses is a file in that environment's directory, edited where it is found. A file that matches a default Opsmith has shipped follows the current default; any other file is kept, and when its default changes the run stops until the two are reconciled. Files added beside Opsmith's are merged by Terraform and Ansible themselves and never conflict. Rendered files, such as the compose file, are never edited by hand.
 
 ## Cross-cutting conventions
 
@@ -199,7 +199,6 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `update.confirm_infra_changes` | `update` | `--answer update.confirm_infra_changes=true` |
 | `dockerfile.edit` | fix editor | exit 4 headless, with the path and the validate command |
 | `recipe.input.<KEY>` | `recipe add` (phase 5) | `--input KEY=VALUE` |
-| `env.customizations_from` | `env create` (phase 3), when another environment has edited or added files | `--answer env.customizations_from=<env>` |
 
 ### Ownership of `.opsmith/`
 
@@ -207,7 +206,7 @@ Every path under `.opsmith/` belongs to exactly one category, declared in code b
 
 | Category | Paths | Who edits |
 |----------|-------|-----------|
-| owned | `deployments.yml`, `docker/<slug>/Dockerfile`, `files/**`, `environments/<env>/files/**`, `recipes/**`, and the extension files a person adds to a working directory: Terraform overrides, Ansible hooks, `docker-compose.override.yml` | people and agents |
+| owned | `deployments.yml`, `docker/<slug>/Dockerfile`, `files/**`, `environments/<env>/files/**`, `recipes/**`, and the extension files a person adds to a working directory: Terraform overrides and Ansible hooks | people and agents |
 | template | every file Opsmith copies from the package into `environments/<env>/<module>/`: Terraform modules, playbooks, `ansible.cfg`, the compose snippets | people and agents; opsmith replaces a file only while it is untouched |
 | rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml` | opsmith only; written from the configuration |
 | state | `environments/<env>/state.yml`, `.opsmith-manifest.json`, `.opsmith-base/**`, `opsmith.auto.tfvars.json`, `backend.tf`, Terraform state, `.sync.json` | opsmith only; never by hand |

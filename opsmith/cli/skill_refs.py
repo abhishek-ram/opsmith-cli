@@ -1,11 +1,12 @@
 """Generating the parts of the Agent Skill that must never drift from the code.
 
-The skill is mostly prose, written by hand. Three of its references are not: what the commands
-are, what the configuration schema is, and what the templates are, each of which changes whenever
-the code does. They are generated here from the Typer app, the pydantic models and the template
-registry themselves, committed alongside the prose, and compared against the generator by
-``opsmith/tests/test_skill_refs.py``. A command, flag, exit code, schema field or template that
-changed without a regenerate fails CI.
+The skill is mostly prose, written by hand. Four of its references are not: what the commands
+are, what the configuration schema is, what the templates are, and what each path under
+``.opsmith/`` is, each of which changes whenever the code does. They are generated here from the
+Typer app, the pydantic models, the template registry and the ownership manifest themselves,
+committed alongside the prose, and compared against the generator by
+``opsmith/tests/test_skill_refs.py``. A command, flag, exit code, schema field, template or
+ownership rule that changed without a regenerate fails CI.
 
 This lives under ``opsmith/cli/`` because it walks the Typer app, and nothing outside ``cli/`` may
 import typer. It takes the app as an argument rather than importing it, so that a command module
@@ -35,11 +36,22 @@ from pydantic import BaseModel
 
 from opsmith.cli.commands import needs_model, requirements_of
 from opsmith.core import errors
+from opsmith.core.answers import ANSWERS_FILE, SECRETS_FILE
+from opsmith.core.capacity import ESTIMATE_MEMO_FILE
 from opsmith.core.config import config_json_schema, markdown_section, schema_to_markdown
 from opsmith.core.errors import EXIT_CODES, OpsmithError
-from opsmith.core.ownership import extension_globs
+from opsmith.core.ownership import (
+    CATEGORY_DESCRIPTIONS,
+    Ownership,
+    OwnershipCategory,
+    OwnershipList,
+    extension_globs,
+)
 from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR
-from opsmith.core.templates import default_files
+from opsmith.core.steps import STEPS_FILE
+from opsmith.core.templates import ENVIRONMENTS_DIR, default_files
+from opsmith.deployment_strategies.monolithic.compose import FILES_DIR
+from opsmith.settings import OpsmithSettings
 from opsmith.templates.registry import SHARED_ANSIBLE_DIR, TEMPLATES, TemplateSpec
 
 #: Where the generated references are committed.
@@ -561,11 +573,189 @@ def render_templates_markdown(app: Any) -> str:
     return _plain_backticks("\n".join(lines).rstrip() + "\n")
 
 
+def _ownership_table(rules: List[Ownership]) -> List[str]:
+    """
+    :param rules: Ownership rules, in the order they are tried.
+    :return: A table of their patterns and what each covers.
+    """
+    lines = ["| Path | What it is |", "|---|---|"]
+    lines += [f"| `{rule.pattern}` | {_cell(rule.description)} |" for rule in rules]
+    lines.append("")
+    return lines
+
+
+def _extension_table(rules: List[Ownership]) -> List[str]:
+    """
+    Tabulates the extension rules one row per directory, since each working directory takes
+    several patterns that share one description.
+
+    :param rules: The extension rules, in the order they are tried.
+    :return: A table of each directory, the files that may be added to it, and what they are.
+    """
+    groups: Dict[str, List[Ownership]] = {}
+    for rule in rules:
+        directory, _, _ = rule.pattern.rpartition("/")
+        groups.setdefault(f"{directory}/", []).append(rule)
+
+    lines = ["| Directory | Files you may add | What they are |", "|---|---|---|"]
+    for directory, grouped in groups.items():
+        names = _code_list([rule.pattern[len(directory) :] for rule in grouped])
+        descriptions = " ".join(dict.fromkeys(rule.description for rule in grouped))
+        lines.append(f"| `{directory}` | {names} | {_cell(descriptions)} |")
+    lines.append("")
+    return lines
+
+
+def _of_category(
+    ownership: OwnershipList, category: OwnershipCategory, extension: bool = False
+) -> List[Ownership]:
+    """
+    :param ownership: Every rule.
+    :param category: The category to keep.
+    :param extension: Whether to keep the extension-file rules, or every other rule.
+    :return: The rules of that category, in the order they are tried.
+    """
+    return [
+        rule
+        for rule in ownership.rules
+        if rule.category == category and rule.extension == extension
+    ]
+
+
+def render_ownership_markdown(app: Any) -> str:
+    """
+    Renders the ownership manifest: what every path under ``.opsmith/`` is, whether it may be
+    edited, and what Opsmith keeps outside the repository.
+
+    The rules are built for the default ``.opsmith`` directory rather than read from the
+    module-level ``OWNERSHIP``, which follows ``OPSMITH_DEPLOYMENTS_DIR`` and
+    ``.opsmith.conf.yml``: a committed file cannot depend on whoever generated it.
+
+    :param app: The Typer application, which this reference does not need.
+    :return: The reference, as markdown.
+    """
+    root = OpsmithSettings.model_fields["deployments_dir"].default
+    state_dir = OpsmithSettings.model_fields["state_dir"].default
+    ownership = OwnershipList.from_registry(TEMPLATES, root=root)
+
+    lines = _generated_header("the ownership manifest in opsmith/core/ownership.py")
+    lines += [
+        "# What is yours, and what is Opsmith's",
+        "",
+        f"Everything Opsmith writes into a repository goes under `{root}/`, and every path there"
+        " belongs to exactly one of four categories:",
+        "",
+        "| Category | Editable | What it means |",
+        "|---|---|---|",
+    ]
+    for category, meaning in CATEGORY_DESCRIPTIONS.items():
+        editable = "yes" if ownership.of_category(category).editable_by_agents else "no"
+        lines.append(f"| {category} | {editable} | {_cell(meaning)} |")
+    lines += [
+        "",
+        "The rules below are tried in the order they are listed in the code, and the first that"
+        " matches a path decides it. `opsmith paths --env <env>` applies them to the files that"
+        " are there. For a template file it adds whether the file is untouched, edited, in"
+        " conflict with a changed default, or orphaned by a template Opsmith no longer ships, and"
+        " marks an untouched one whose default has changed as `outdated`: the next run that uses"
+        " it will replace it. Ask it before you write under"
+        f" `{root}/{ENVIRONMENTS_DIR}/`.",
+        "",
+        "## Owned",
+        "",
+        CATEGORY_DESCRIPTIONS["owned"],
+        "",
+    ]
+    lines += _ownership_table(_of_category(ownership, "owned"))
+    lines += [
+        "Validate what you edited:",
+        "",
+        "```shell",
+        "opsmith --output json config validate",
+        "opsmith --output json dockerfile validate --service <slug>",
+        "```",
+        "",
+        "## Extension files",
+        "",
+        "Files you add to a working directory beside Opsmith's own, which Terraform or Ansible"
+        " picks up by itself. They are owned: Opsmith never writes or deletes them, so they can"
+        " never conflict with an upgrade. Prefer one to editing a template.",
+        "",
+    ]
+    lines += _extension_table(_of_category(ownership, "owned", extension=True))
+    lines += [
+        "## Templates",
+        "",
+        CATEGORY_DESCRIPTIONS["template"],
+        "",
+    ]
+    lines += _ownership_table(_of_category(ownership, "template"))
+    lines += [
+        "Whether a file in a working directory is a template file is decided by the directory's"
+        " manifest and Opsmith's template tree, not by its name, so `opsmith paths` is what says"
+        " which files are. [templates.md](templates.md) lists every template: where it is copied,"
+        " what applies it, what Opsmith passes it and reads back from it.",
+        "",
+        "An untouched template file is replaced whenever Opsmith's default changes. An edited one"
+        " is kept, and named in the events of every run that keeps it. When the default of an"
+        " edited file changes, the run that uses it stops with `TEMPLATE_DRIFT` and changes"
+        " nothing, until `opsmith template diff`, `merge` and `resolve` reconcile the two -"
+        " or the file is deleted, which takes the new default.",
+        "",
+        "## Rendered",
+        "",
+        CATEGORY_DESCRIPTIONS["rendered"],
+        "",
+    ]
+    lines += _ownership_table(_of_category(ownership, "rendered"))
+    lines += [
+        "An edited rendered file stops the next command that reads it with `TEMPLATE_INVALID`."
+        " Restore it from git, or delete it and run `opsmith update`, which renders it again.",
+        "",
+        "## State",
+        "",
+        CATEGORY_DESCRIPTIONS["state"],
+        "",
+    ]
+    lines += _ownership_table(_of_category(ownership, "state"))
+    lines += [
+        "Editing one of these makes Opsmith's picture of the world disagree with the cloud's, and"
+        " there is no command that reconciles them. `opsmith env status --env <name>` reads"
+        " `state.yml` and reports it; that is the supported way to see what is in it.",
+        "",
+        "## Outside the repository entirely",
+        "",
+        "None of this is authored, and some of it must never be committed by any means, so it"
+        " does not live in the tree at all. It is under"
+        f" `{state_dir}/projects/<name>-<digest>/environments/<env>/`:",
+        "",
+        "| File | What it is |",
+        "|---|---|",
+        f"| `{ANSWERS_FILE}` | Every non-secret answer this environment has given, so a re-run"
+        " never asks twice. |",
+        f"| `{SECRETS_FILE}` | The secrets it needs until the machine itself holds them, including"
+        " every one Opsmith generated, from the moment it is generated. |",
+        f"| `{STEPS_FILE}` | Which steps of a run have finished, so a resumed run does not redo"
+        " them. |",
+        f"| `{ESTIMATE_MEMO_FILE}` | The model's capacity estimate, kept until the environment's"
+        " state is saved, so a resumed run asks the model once. |",
+        f"| `{FILES_DIR}/<service>/<n>` | `Monolithic` only: the files services mount, as the last"
+        " deploy rendered them. A file's `content` can resolve a password, which is why it is"
+        " rendered here rather than in the tree. |",
+        "",
+        f"You can read `{ANSWERS_FILE}` to see what an environment was told, and pass a copy back"
+        f" with `--answers`. Do not copy any of it into the repository, and do not write"
+        f" `{SECRETS_FILE}` anywhere a build context or an archive could pick it up.",
+    ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
 #: Every reference generated from the code. A later phase adds one entry; the freshness test walks
 #: this mapping, so nothing about the test has to change.
 GENERATED_REFERENCES: Dict[str, Callable[[Any], str]] = {
     "commands.md": render_commands_markdown,
     "config-schema.md": render_config_schema_markdown,
+    "ownership.md": render_ownership_markdown,
     "templates.md": render_templates_markdown,
 }
 

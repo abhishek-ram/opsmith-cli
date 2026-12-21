@@ -187,6 +187,106 @@ have: change it in `.opsmith/deployments.yml`, check it with `opsmith config val
 `error.details.init_job`. The compose file is not where to fix anything: it is rendered from the
 configuration, and the next `update` renders it again.
 
+## Customizing one environment
+
+Ask first what the file is, and whether it is edited already:
+
+```shell
+opsmith paths --env staging
+```
+
+**Pointing staging's certificates at Let's Encrypt's staging CA.** No field in `deployments.yml`
+says this, and Traefik's configuration takes no extension file, so edit the environment's copy of
+the snippet. In `.opsmith/environments/staging/docker_compose_snippets/traefik.yml`, under
+`certificatesResolvers.letsencrypt.acme`, add:
+
+```
+      caServer: https://acme-staging-v02.api.letsencrypt.org/directory
+```
+
+```shell
+opsmith update --env staging
+```
+
+`update` counts the edited snippet as a change, renders the stack from it and deploys it. A
+second `update` finds nothing to do, and a `release` leaves it in place. Production keeps the
+default. To make the same change there, copy the file to
+`.opsmith/environments/prod/docker_compose_snippets/traefik.yml` and run `update --env prod`.
+
+**Adding a label to a service.** How a container runs is rendered from
+`docker_compose_snippets/services/container.yml.j2`, which every container service goes through,
+so the edit names the service it is for. Inside the `labels:` block of the environment's copy,
+after `traefik.enable=true`:
+
+```
+{%- if slug == "api" %}
+    - "com.example.team=payments"
+{%- endif %}
+```
+
+Then `opsmith update --env prod`. The labels block is rendered only for a service with `routes`;
+for one without, add the block under the same condition.
+
+**Opening a port on a machine that is already running (AWS).** The machine's firewall is
+`aws_security_group.instance_sg` in `virtual_machine/main.tf`, and an override file changes it
+without editing Opsmith's file. A nested block in an override replaces every block of that type,
+so the override repeats the two ingress rules it keeps. Write
+`.opsmith/environments/prod/virtual_machine/firewall_override.tf`:
+
+```
+resource "aws_security_group" "instance_sg" {
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port   = 8883
+    to_port     = 8883
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+```
+
+The environment is live, so no Opsmith command applies the module. In
+`.opsmith/environments/prod/virtual_machine/`, run `terraform plan`, which reads its values from
+`opsmith.auto.tfvars.json`. Show the user the plan, check that it changes only the security group,
+and run `terraform apply` once they agree. If the plan would replace the instance, stop.
+
+## After upgrading Opsmith
+
+Re-run `opsmith agent install` for this harness, so the skill matches the new CLI. Then, the first
+`release` after an upgrade may stop like this:
+
+```json
+{"ok": false, "command": "release", "error": {"code": "TEMPLATE_DRIFT", "message": "...", "hint": "...", "details": {"working_dir": "...", "environment": "prod", "conflicts": [{"path": "main.yml", "environment_path": "docker_compose_deploy/main.yml", "template": "docker_compose_deploy/aws/main.yml", "base": "...", "default": "..."}]}}}
+```
+
+Someone edited that playbook, and this Opsmith changed its default. Nothing was deployed and
+nothing in the directory was changed.
+
+```shell
+opsmith template diff docker_compose_deploy/main.yml --env prod
+opsmith template merge docker_compose_deploy/main.yml --env prod
+git diff .opsmith/environments/prod/docker_compose_deploy/main.yml
+opsmith release --env prod
+```
+
+Read `result.upstream` from the diff: it is what Opsmith changed. When the merge returns
+`resolved: false`, fix the conflict markers or the `issues` it lists, then run
+`opsmith template resolve docker_compose_deploy/main.yml --env prod` before the release. When the
+edit is no longer wanted, delete the file instead: the release writes the new default.
+
 ## Tearing it down
 
 Only when the user has asked for that environment by name:

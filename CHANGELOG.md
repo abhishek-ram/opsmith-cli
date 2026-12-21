@@ -5,6 +5,85 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+The customization layer, [phase 3](docs/specs/2026-09-04-phase-3-customization.md) of the
+[migration to 1.0](docs/notes/2026-09-04-migration-plan.md). Every file Opsmith deploys an
+environment with can be changed in the repository, and the change survives the next run and the
+next upgrade.
+
+**Read this before upgrading.**
+
+- **Files in an environment's working directories are now kept when edited.** Until now every run
+  overwrote `.opsmith/environments/<env>/<module>/`. A file that matches a default some version of
+  Opsmith shipped is untouched, and follows the current default. Any other file is treated as
+  edited and kept, and every run that keeps one names it in its events. `opsmith paths --env
+  <env>` lists which files are edited.
+- **An edited `docker-compose.yml` is refused.** `release`, `update`, `env vars` and `env resize`
+  stop with `TEMPLATE_INVALID` before anything is built or fetched. The change belongs in
+  `deployments.yml` or in the environment's compose snippets. The file's hash is recorded by an
+  environment's first `update` on this version, and an edit made before then is not caught.
+- **The Agent Skill's rule about `.opsmith/environments/<env>/` is reversed.** An agent may now
+  edit templates there and add extension files, and still never touches the rendered compose
+  file or Opsmith's state. Run `opsmith agent install` again so the installed skill says so.
+- **There is no compose override file.** 0.8.0 said one would come in this release, for edits
+  made to the compose file on the machine. Such edits belong in `deployments.yml`, which can run a
+  published image as a service, or in the environment's `docker_compose_snippets/`.
+
+### Added
+
+- **Edits in place.** Every template an environment uses is a file in one of its working
+  directories: the Terraform modules, the playbooks and `ansible.cfg`. A file you edit is kept.
+  When a newer Opsmith changes the default of a file you edited, the run that uses it stops with
+  `TEMPLATE_DRIFT` (exit 2), changes nothing, and names the file, the copy of the default your edit
+  started from, and the new default. `opsmith/templates/hashes.json` lists every version of every
+  default Opsmith has shipped, and a file is untouched only when it matches one of them. A
+  difference only in line endings or trailing whitespace, or, for a playbook, in indentation,
+  quoting or comments, is not an edit.
+- **`opsmith template diff`, `merge` and `resolve`**, each taking a path relative to the
+  environment's directory. `diff` shows the file against the new default, and what Opsmith
+  changed. `merge` brings Opsmith's change in with `git merge-file`. `resolve` accepts the file
+  once it holds no conflict markers, still parses, and still provides every output Opsmith reads
+  back. Deleting a file takes the default instead.
+- **`opsmith paths [--env NAME]`.** What each file under `.opsmith/` is - owned, template, rendered
+  or state - whether it may be edited, whether a template file is untouched, edited, in conflict
+  or orphaned, and which files the next run will replace. It contacts nothing and needs neither
+  docker nor terraform.
+- **Compose snippets per environment.** The snippets the stack is rendered from - `traefik.yml`,
+  one per infrastructure provider, and `services/container.yml.j2` - are copied to
+  `.opsmith/environments/<env>/docker_compose_snippets/`, and the stack is rendered from there. An
+  edited snippet is a change for `update`, and `release` says it is not deployed yet. `state.yml`
+  records `compose_inputs_digest`, so the first `update` after upgrading renders once. A snippet
+  that does not render is `TEMPLATE_INVALID`, naming it, before anything is built or created.
+- **Ansible hooks.** `hooks/pre.yml` and `hooks/post.yml` beside the `virtual_machine_setup`,
+  `docker_build_push` and `docker_compose_deploy` playbooks run first and last, when they exist.
+- **Terraform extension files.** An `*_override.tf`, any other `*.tf` and an `*.auto.tfvars` added
+  to a module's working directory are kept, and Terraform applies them with the module.
+- **`opsmith.auto.tfvars.json`**, written beside every Terraform module Opsmith applies or plans,
+  holds the values it used, so `terraform plan` typed in the directory asks for nothing. Git
+  ignores it.
+- A file a service mounts is looked for in `.opsmith/environments/<env>/files/` before
+  `.opsmith/files/`, so one environment can mount a different file.
+- The Agent Skill has a section on customizing a deployment. Its `references/ownership.md` is
+  generated from the rules `opsmith paths` applies, and its new `references/templates.md` from
+  the template registry.
+
+### Changed
+
+- The container registry's working directory is brought up to date on every run that applies it,
+  rather than only when it is empty. Its next apply therefore applies whatever changed in the
+  module since it was first copied, such as `force_delete` for a registry created before 0.4.0.
+- Every variable a Terraform module declares is passed with `-var`, including `region` and, on
+  GCP, `project_id` and `zone`, which were `TF_VAR_` variables. No tfvars file can change them.
+- The Terraform templates are formatted with `terraform fmt`, so running it in your repository
+  changes none of Opsmith's files. A plan shows no change from formatting alone.
+- `ansible.cfg` is a template, copied with each playbook instead of written by the provisioner.
+  Every existing copy matches it.
+- `.gitignore` gains whichever of Opsmith's patterns it lacks, `**/opsmith.auto.tfvars.json` among
+  them, on `env create`, `update` and `env resize` as well as `setup`.
+- `env create` renders the stack once before it creates anything, so a snippet that does not
+  render stops it with nothing to clean up.
+
 ## [0.8.1] - 2026-12-11
 
 Part [2i](docs/specs/2026-09-04-phase-2-service-model-v2/2i-removing-the-upgrade-path.md),

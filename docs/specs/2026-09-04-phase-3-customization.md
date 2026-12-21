@@ -786,3 +786,19 @@ Bytes that are not UTF-8 are hashed through surrogate escapes rather than refuse
 **`template copy` and `env.customizations_from` are still deferred**, so acceptance criterion 12 stays open.
 
 The hand checks of criteria 8 and 9 on a machine Opsmith set up have not been run yet. Their tool versions belong here once they are.
+
+### 3d: six deviations
+
+**`template copy` and `env.customizations_from` are dropped from 1.0, and acceptance criterion 12 with them.** Deferred twice already, they would have been the only code in a part about the surface. Copying a file by hand gets the same result once any conflict in the source is resolved: the copied template file is edited, starting from the target environment's current default (row 4 or 5 of the table in [Materialization](#materialization)), and an extension file is a plain file either way. The copy would have added only the source's base and the target's provider check, and the skill and the README now say to copy within one provider and to resolve the source first. The question has left the migration plan's key table. If repeating a customization across environments proves painful, the copy comes back, or the project-wide level this spec ruled out does.
+
+**`ownership.md` is generated from more than the rules.** `CATEGORY_DESCRIPTIONS` in `core/ownership.py` says what each category means. The "outside the repository" section takes its file names from the answer store's constants (`answers.yml`, `secrets.yml`, `steps.yml`, and `capacity.yml`, which the hand-written file never listed), and its `files/` from the monolithic renderer, since the rendered files' directory belongs to the strategy. The rules are built for the default `.opsmith`, rather than read from `OWNERSHIP`, so the file does not depend on the settings of whoever generated it. The Terraform extension rules come one row per working directory, and the two hook rules of a playbook now share a description that names both files, so they group too.
+
+**The worked examples are also in the skill.** `references/workflows.md` gains "Customizing one environment" and "After upgrading Opsmith". The label example uses the environment's `services/container.yml.j2`, as 3c decided, and the port example is an `aws_security_group` override that repeats the module's two ingress rules, because an override's nested blocks replace every block of their type.
+
+**A hand-run `terraform apply` waits for the user.** The skill adds to the spec's rule: show the user the plan, and apply once they agree, since an apply changes real infrastructure that no Opsmith gate approved.
+
+**The phase 1 spec's lines 41 to 44 and 113 do not hold.** `ownership.md` and `templates.md` are both generated, the first from the ownership manifest rather than from overlays, and there is no `opsmith template check`: `opsmith paths` is the read a harness makes before writing, and the run that uses a file validates it.
+
+**Stale facts in the README were fixed with it.** The paragraph on the first-render check removed in 0.8.1 is gone, `resources` is described as in effect since 2g, and the answer store's path carries its digest.
+
+The hand checks of criteria 8 and 9 on a machine Opsmith set up have still not been run. They are due before the release that ships this phase, and their tool versions belong here once they are.

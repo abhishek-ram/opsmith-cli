@@ -1,6 +1,6 @@
 ---
 name: opsmith
-description: Deploy applications to AWS or GCP with the opsmith CLI. Use when the user asks to deploy, release, set up infrastructure, create or destroy an environment, add a database, run a command on a deployed service, or edit anything under .opsmith/.
+description: Deploy applications to AWS or GCP with the opsmith CLI. Use when the user asks to deploy, release, set up infrastructure, create or destroy an environment, add a database, run a command on a deployed service, customize the Terraform, Ansible or compose files an environment is deployed with, or edit anything under .opsmith/.
 license: GPL-3.0-only
 compatibility: Requires the opsmith CLI, docker, terraform >= 1.10 and cloud credentials
 allowed-tools: Bash(opsmith:*)
@@ -40,12 +40,24 @@ provider's own key variable. The `agent` commands are the exception and need nei
 |---|---|---|
 | `.opsmith/deployments.yml` | yours | Edit freely. Validate after every edit. |
 | `.opsmith/docker/<service>/Dockerfile` | yours | Edit freely. Validate after every edit. |
-| `.opsmith/environments/<env>/<module>/` | Opsmith's | Generated working directories. Rebuilt on every run; edits are lost. |
-| `.opsmith/environments/<env>/state.yml` | Opsmith's | Never edit. It is what says the environment exists. |
-| Terraform state, `.terraform/` | Opsmith's | Never touch. |
+| `.opsmith/files/<path>`, `.opsmith/environments/<env>/files/<path>` | yours | Files a service mounts with `files[].source`. The environment's own copy is read first. |
+| Extension files: `*.tf` and `*.tfvars` beside a Terraform module, `hooks/pre.yml` and `hooks/post.yml` beside a playbook that has hooks | yours | Add freely. Opsmith never writes them, so no upgrade can conflict with them. |
+| Template files in `.opsmith/environments/<env>/<module>/`, the compose snippets included | Opsmith's until edited, then yours | Edit only when nothing above can express the change. The edit is kept, but an upgrade that changes the same file stops the run with `TEMPLATE_DRIFT`. |
+| `.opsmith/environments/<env>/docker_compose_deploy/docker-compose.yml` | Opsmith's | Never edit. It is rendered from the configuration, and an edit is refused with `TEMPLATE_INVALID`. |
+| `state.yml`, `.opsmith-manifest.json`, `.opsmith-base/`, `opsmith.auto.tfvars.json`, `opsmith.tfplan`, Terraform state, `.terraform/`, `.terraform.lock.hcl` | Opsmith's | Never touch. |
 
-The longer version, including where answers and secrets are kept, is in
-[references/ownership.md](references/ownership.md).
+When you are not sure what a file is, ask before you write:
+
+```shell
+opsmith --output json paths --env dev
+```
+
+Each file in `result.files` comes with its `category`, whether you may edit it
+(`editable_by_agents`), and for a template file its `state` - `untouched`, `edited`, `conflict` or
+`orphaned` - plus `outdated` when the next run will replace it. The rules themselves, and what
+Opsmith keeps outside the repository, are in [references/ownership.md](references/ownership.md).
+How to change a file Opsmith deploys with is under
+[Customizing a deployment](#customizing-a-deployment).
 
 ## The golden workflow
 
@@ -117,6 +129,9 @@ render it there and every deploy copies it to the machine unchanged; the machine
 read back. `release`, `env vars` and `env resize` read it, so in a checkout without it they exit 2
 with the path in `error.details.path`: run `opsmith update --env <env>`, which renders it even when
 the configuration has not changed. Commit that directory after `env create` and `update`.
+Never edit the file: those three and `update` refuse an edited one with `TEMPLATE_INVALID`. A
+change belongs in `deployments.yml` or in the environment's compose snippets; restore the file
+from git, or delete it and run `update`.
 
 ### Every envelope looks like this
 
@@ -326,13 +341,131 @@ failed for a reason that is *not* the Dockerfile's fault — a container that ex
 database it wants does not exist yet — it exits 0 and says so in the notices. Do not try to fix a
 Dockerfile in that case; there is nothing wrong with it.
 
+## Customizing a deployment
+
+Every file Opsmith deploys an environment with is in that environment's directory, and you may
+change it. Use the first of these that can express the change:
+
+1. **A field in `deployments.yml`**, when one exists for it. `config validate` checks it, and every
+   environment gets it.
+2. **An extension file**: one you add beside Opsmith's files, which Terraform or Ansible picks up
+   by itself. Opsmith never writes it, so no upgrade can conflict with it.
+3. **An edit to Opsmith's own file**, when neither can. The edit is kept. When a later Opsmith
+   changes the same file's default, the run that uses it stops until the two are reconciled.
+
+A customization belongs to one environment. [references/templates.md](references/templates.md)
+lists every template: its working directory, what applies it, the variables Opsmith passes it,
+and what Opsmith reads back from it.
+
+### Extension files
+
+- **Terraform**, in a module's working directory such as
+  `.opsmith/environments/<env>/virtual_machine/`. Add an `*_override.tf` to change an attribute of
+  a resource Opsmith declares, a new `*.tf` for a resource of your own, and an `*.auto.tfvars`
+  only for a variable of your own: every variable a module declares is passed on the command line,
+  which outranks a tfvars file. The machine's type is never changed in a file; `opsmith env resize`
+  changes it.
+- **Ansible hooks**: `hooks/pre.yml` and `hooks/post.yml` in the working directory of the
+  `virtual_machine_setup`, `docker_build_push` and `docker_compose_deploy` playbooks. Each is a
+  list of tasks, run first and last, which may use the variables `templates.md` lists for its
+  playbook. The `docker_compose_deploy` hooks run on every deploy, `release` and `env vars`
+  included, so make them idempotent. The `virtual_machine_setup` hooks run only when the machine
+  is created; for a machine that already exists, use the `docker_compose_deploy` hooks. A hook
+  that fails fails the playbook, and the deploy with it.
+- **Static files**: a file under `.opsmith/environments/<env>/files/` is mounted instead of the
+  one at the same path under `.opsmith/files/`, for that environment only.
+
+### Editing Opsmith's files
+
+The compose stack is rendered from the snippets in
+`.opsmith/environments/<env>/docker_compose_snippets/`: `traefik.yml`, `base.yml`, one per
+infrastructure provider such as `postgresql.yml`, and `services/container.yml.j2`, which every
+container service is rendered through. How a container runs - a label, a logging option, a
+capability - is changed in that file. A new service is not: it goes in `deployments.yml`, with an
+image `source` when it is a published image, where it is sized, routed and checked. There is no
+compose override file.
+
+The Terraform modules and the playbooks are edited where they are, in their working directories.
+
+### Applying an edit
+
+Opsmith does not track whether an edit has been applied. Run the command that applies it:
+
+| You changed | Apply it with |
+|---|---|
+| a compose snippet | `opsmith update --env <env>`: an edited snippet counts as a change, and the stack is rendered from it |
+| the `docker_build_push`, `docker_compose_deploy`, `docker_compose_run`, `docker_compose_health`, `fetch_remote_files` or `frontend_deploy` playbook, its hooks, or `ansible.cfg` | the next command that runs the playbook; `templates.md` lists them, and `release` and `update` run most |
+| the `virtual_machine_setup` playbook or its hooks | `env create` only. For a machine that exists, use the `docker_compose_deploy` hooks |
+| a Terraform module of an environment that is not created yet | `opsmith env create` |
+| a Terraform module of a live environment: `virtual_machine`, `container_registry`, `frontend_bucket_cert`, `frontend_cdn` | by hand, below |
+
+To apply a Terraform edit to a live environment, work in the module's working directory:
+
+1. Run `terraform plan`. It needs no flags: `opsmith.auto.tfvars.json` holds the values Opsmith
+   last applied the module with. It is on the machine that last applied it, as the Terraform
+   state is.
+2. Read the plan and show it to the user. Stop if it destroys or replaces anything: nothing guards
+   a hand run the way `env resize` guards its own.
+3. Run `terraform apply` once the user agrees.
+
+Do not change this way anything Opsmith recorded in `state.yml`, such as the machine's address,
+its instance id or the registry's URL: nothing reads the new value back. Never run `ansible` by
+hand: the deploy playbook's variables include the whole `.env`, which is never left on disk.
+
+### Carrying a customization to another environment
+
+Copy the file to the same path in the other environment's directory, which must use the same
+cloud provider, and resolve any conflict in the source first. A copied template file arrives as
+an edited one, starting from that environment's current default. Copy extension files the same
+way. Never copy state, `.opsmith-manifest.json`, `.opsmith-base/`, `opsmith.auto.tfvars.json` or
+`docker-compose.yml`. Then apply it in that environment, as the table above says.
+
+### When the run stops with TEMPLATE_DRIFT
+
+Exit 2: you, or someone, edited a file whose default this version of Opsmith changed. Nothing in
+its working directory was changed. `error.details.conflicts` names each file, with
+`environment_path` - the path the commands below take - the copy of the default the edit started
+from (`base`, null when none was kept) and the new `default`.
+
+```shell
+opsmith --output json template diff virtual_machine/main.tf --env dev
+opsmith --output json template merge virtual_machine/main.tf --env dev
+opsmith --output json template resolve virtual_machine/main.tf --env dev
+```
+
+- `template diff` returns `changes`, from the file to the new default, and `upstream`, what
+  Opsmith changed: from the edit's base to the new default.
+- `template merge` brings Opsmith's change into the file with `git merge-file`. It needs git and
+  a kept base. With `resolved: true` it is done. With `resolved: false` the file holds
+  `conflicts` conflict markers, or `issues` the checks found: fix the file, then run
+  `template resolve`. Either way, read `git diff` before going on: a clean merge is not always a
+  working file.
+- `template resolve` accepts the file as it stands. It refuses conflict markers, a playbook that
+  does not parse, and a module that no longer provides an output Opsmith reads. Resolving without
+  taking Opsmith's change declines that change for good: the next conflict is only about what
+  changes after it.
+- **To take Opsmith's file instead, delete yours.** The next run writes the new default. An
+  `orphaned` file, whose template Opsmith no longer ships, is removed the same way.
+
+Then run the command that stopped again.
+
+### When the run stops with TEMPLATE_INVALID
+
+Exit 2: a file Opsmith tracks cannot be used. `error.details.issues` names each file and what is
+wrong with it: an edited `docker-compose.yml` (restore it from git, or delete it and run
+`update`), a compose snippet that does not render (fix it, or delete it to take the default
+back), or a file `template resolve` refused. `env create` and `update` check the snippets before
+anything is built or created.
+
 ## Never
 
-- **Never edit** anything under `.opsmith/environments/<env>/` except by running Opsmith.
-  Working directories are regenerated on every run and `state.yml` is Opsmith's record of what
-  exists.
-- **Never run `terraform` or `ansible` yourself** inside `.opsmith/`. Opsmith owns that state, and
-  a partial apply is the one failure it cannot reason about.
+- **Never edit** `state.yml`, `.opsmith-manifest.json`, anything under `.opsmith-base/`,
+  `docker-compose.yml`, `opsmith.auto.tfvars.json`, Terraform state or `.terraform/`. They are
+  Opsmith's record of what it wrote and of what exists; `opsmith paths` says which files are.
+- **Never run `ansible` yourself.** Run `terraform` only to apply your own edit to a live
+  environment, as [Applying an edit](#applying-an-edit) says: plan first, show the user the plan,
+  and stop if it destroys or replaces anything. A partial apply is the one failure Opsmith cannot
+  reason about.
 - **Never commit a secret.** Secrets live outside the repository, under
   `~/.opsmith/projects/<name>-<digest>/`, and on the deployed machine. Nothing puts them in the
   tree, so nothing should move them there.
@@ -349,7 +482,7 @@ Dockerfile in that case; there is nothing wrong with it.
 |---|---|---|
 | 0 | success | — |
 | 1 | unexpected failure | Report it. Re-run with `--verbose` for a traceback. |
-| 2 | usage or configuration error; `CAPACITY_UNSATISFIABLE` when no machine on offer meets the capacity plan | Read `error.hint`; it names the command or flag to fix. For `CAPACITY_UNSATISFIABLE`, `error.details` has the vCPUs and RAM needed and the largest type offered: ask the user whether to plan for a smaller `--workload-scale`, lower the services' `resources`, or name an `--instance-type`. |
+| 2 | usage or configuration error; `CAPACITY_UNSATISFIABLE` when no machine on offer meets the capacity plan; `TEMPLATE_DRIFT` when an edited file's default changed; `TEMPLATE_INVALID` when a file Opsmith tracks cannot be used | Read `error.hint`; it names the command or flag to fix. For `CAPACITY_UNSATISFIABLE`, `error.details` has the vCPUs and RAM needed and the largest type offered: ask the user whether to plan for a smaller `--workload-scale`, lower the services' `resources`, or name an `--instance-type`. For the two template errors, see [Customizing a deployment](#when-the-run-stops-with-template_drift). |
 | 3 | an answer is missing | Add `--answer <key>=<value>` from `error.details` and run again. |
 | 4 | an external tool failed: docker, terraform or ansible; or a deployment did not come up (`DEPLOY_UNHEALTHY`) | Read the tails in `error.details`. For a Dockerfile, fix it and validate again. For `DEPLOY_UNHEALTHY`, see below. |
 | 5 | cloud credentials or permissions | The user has to fix their credentials. Say which account and region. |
@@ -423,7 +556,7 @@ Do not reach for these; they do not exist yet, and a command that does not exist
 - [references/workflows.md](references/workflows.md) — worked examples: a new project, a release,
   a configuration change, changing a value that is set, a failure.
 - [references/ownership.md](references/ownership.md) — what is yours, what is Opsmith's, and what
-  never enters the repository.
+  never enters the repository. Generated from the ownership rules `opsmith paths` applies.
 - [references/templates.md](references/templates.md) — every template Opsmith copies into a
   working directory: what it is passed, what is read back from it, and what you may add beside
   it. Generated from the template registry.
