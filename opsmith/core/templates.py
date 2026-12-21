@@ -18,18 +18,20 @@ hash of its parsed YAML, so a formatter or a pre-commit hook in the client repos
 turn Opsmith's files into edited ones.
 """
 
+import difflib
 import hashlib
 import json
 import os
 import tempfile
-from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
-from opsmith.core.errors import TemplateDrift, TemplateInvalid
-from opsmith.templates.registry import TEMPLATES
+from opsmith.core.errors import InvalidArgument, TemplateDrift, TemplateInvalid
+from opsmith.settings import settings
+from opsmith.templates.registry import TEMPLATES, TemplateSpec
 from opsmith.utils import package_version
 
 #: The record, in each working directory, of what Opsmith wrote there.
@@ -40,6 +42,15 @@ BASE_DIR = ".opsmith-base"
 
 #: The list of every default Opsmith has shipped, at the root of the template tree.
 HASHES_NAME = "hashes.json"
+
+#: The directory under ``.opsmith/`` that holds one directory per environment.
+ENVIRONMENTS_DIR = "environments"
+
+#: The directory under ``environments/`` shared by every environment in a region.
+GLOBAL_ENVIRONMENT = "global"
+
+#: What a line of a file still holding an unresolved merge starts with.
+CONFLICT_MARKERS = ("<<<<<<< ", "=======", ">>>>>>> ")
 
 #: Top-level directories of the template tree that are not templates. ``dockerfiles/`` holds
 #: examples the model reads and is never copied into a project.
@@ -639,6 +650,45 @@ def inspect(templates_dir: Path, template_dirs: Sequence[str], working_dir: Path
     return statuses
 
 
+def environment_location(working_dir: Path) -> Optional[Tuple[str, str]]:
+    """
+    Says which environment a working directory belongs to, and where in it.
+
+    The environment is the directory that follows ``.opsmith/environments/``. Only when the path
+    has no such pair - a test's working directory, say - is the last ``environments`` component
+    used instead, so a service whose slug happens to be ``environments`` cannot be mistaken for
+    the directory that holds them.
+
+    :param working_dir: A working directory.
+    :return: The environment's name and the directory's path relative to the environment's
+        directory, such as ``("prod", "docker_build_push/api")``; None outside any environment.
+    """
+    parts = working_dir.parts
+    index = None
+    for position in range(len(parts) - 1):
+        if parts[position] == settings.deployments_dir and parts[position + 1] == ENVIRONMENTS_DIR:
+            index = position + 1
+            break
+    if index is None:
+        candidates = [position for position, part in enumerate(parts) if part == ENVIRONMENTS_DIR]
+        if not candidates:
+            return None
+        index = candidates[-1]
+    if index + 1 >= len(parts):
+        return None
+    return parts[index + 1], "/".join(parts[index + 2 :])
+
+
+def environment_path(prefix: str, path: str) -> str:
+    """
+    :param prefix: A working directory's path relative to its environment's directory.
+    :param path: A file's path relative to the working directory.
+    :return: The file's path relative to the environment's directory, which is the path the
+        ``opsmith template`` commands take.
+    """
+    return f"{prefix}/{path}" if prefix else path
+
+
 def _remove_file(path: Path):
     """
     :param path: A file to remove, if it is there.
@@ -685,11 +735,15 @@ def materialize(
 
     conflicts = statuses.conflicts()
     if conflicts:
+        location = environment_location(working_dir)
         raise TemplateDrift(
             str(working_dir),
             [
                 {
                     "path": status.path,
+                    "environment_path": (
+                        environment_path(location[1], status.path) if location else None
+                    ),
                     "template": status.template,
                     "base": (
                         str(working_dir / BASE_DIR / status.path)
@@ -700,6 +754,7 @@ def materialize(
                 }
                 for status in conflicts
             ],
+            environment=location[0] if location else None,
         )
 
     result = MaterializeResult()
@@ -788,3 +843,357 @@ def check_rendered(working_dir: Path, name: str, hint: str):
             ]
         },
     )
+
+
+class TemplateIssue(BaseModel):
+    """One reason a file cannot be accepted as it is."""
+
+    path: str = Field(..., description="The file the problem is in.")
+    message: str = Field(..., description="What is wrong with it.")
+
+
+def unified_diff(before: Path, after: Path, before_label: str, after_label: str) -> str:
+    """
+    :param before: The file the difference is read from.
+    :param after: The file it is read to.
+    :param before_label: What the diff calls ``before``.
+    :param after_label: What the diff calls ``after``.
+    :return: The unified diff between the two, empty when they hold the same text.
+    """
+    before_lines = before.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True)
+    after_lines = after.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True)
+    lines = difflib.unified_diff(
+        before_lines, after_lines, fromfile=before_label, tofile=after_label
+    )
+    # A last line with no newline would run into the next header.
+    return "".join(line if line.endswith("\n") else line + "\n" for line in lines)
+
+
+def _visible_walk(root: Path) -> Iterator[Tuple[Path, List[str], List[str]]]:
+    """
+    Walks a directory without entering hidden directories, such as ``.terraform/`` or
+    ``.opsmith-base/``.
+
+    :param root: The directory to walk.
+    :return: ``os.walk``'s triples, with the directory as a Path.
+    """
+    for directory, subdirectories, filenames in os.walk(root):
+        subdirectories[:] = sorted(name for name in subdirectories if not name.startswith("."))
+        yield Path(directory), subdirectories, sorted(filenames)
+
+
+class WorkingDirectory(BaseModel):
+    """One directory a module's files are copied to and its tool runs in."""
+
+    path: Path = Field(..., description="Where it is.")
+    relative: str = Field(
+        ...,
+        description=(
+            "Its path relative to the environment's directory, such as 'virtual_machine' or"
+            " 'AWS-us-east-1/container_registry'."
+        ),
+    )
+    template: Optional[str] = Field(
+        default=None, description="The registered template it belongs to, when it is one."
+    )
+    template_dirs: List[str] = Field(
+        default_factory=list, description="The template directories it is materialized from."
+    )
+
+    @property
+    def spec(self) -> Optional[TemplateSpec]:
+        """:return: The registered template it belongs to, when it is one."""
+        return TEMPLATES.named(self.template) if self.template else None
+
+    def statuses(self, templates_dir: Path) -> FileStatusList:
+        """
+        :param templates_dir: The root of the template tree.
+        :return: What each of its template files is, and what the next pass would do with it,
+            writing nothing.
+        :raises TemplateInvalid: Its manifest does not parse.
+        """
+        return inspect(templates_dir, self.template_dirs, self.path)
+
+    def base_copy(self, path: str) -> Path:
+        """
+        :param path: A file's path relative to the directory.
+        :return: Where the default its edit started from is kept, whether or not it is there.
+        """
+        return self.path / BASE_DIR / path
+
+    def environment_path(self, path: str) -> str:
+        """
+        :param path: A file's path relative to the directory.
+        :return: Its path relative to the environment's directory.
+        """
+        return environment_path(self.relative, path)
+
+    def changes_from_default(self, status: FileStatus) -> str:
+        """
+        :param status: A template file's status, which names a current default.
+        :return: The unified diff from the file to Opsmith's current default: everything that
+            stands between the two.
+        """
+        if status.default is None:
+            raise ValueError(f"{status.path} has no current default to compare with.")
+        label = self.environment_path(status.path)
+        return unified_diff(
+            self.path / status.path, Path(status.default), f"yours/{label}", f"opsmith/{label}"
+        )
+
+    def opsmith_changes(self, status: FileStatus) -> Optional[str]:
+        """
+        :param status: A template file's status, which names a current default.
+        :return: The unified diff from the default the file's edit started from to the current
+            one, which is what Opsmith changed since; None when no copy of that base was kept.
+        """
+        if status.default is None:
+            raise ValueError(f"{status.path} has no current default to compare with.")
+        base_copy = self.base_copy(status.path)
+        if not base_copy.is_file():
+            return None
+        label = self.environment_path(status.path)
+        return unified_diff(base_copy, Path(status.default), f"base/{label}", f"opsmith/{label}")
+
+    def issues_in(self, status: FileStatus) -> List[TemplateIssue]:
+        """
+        Checks a template file before an edit or a merge of it is accepted.
+
+        Three things are checked, each one cheap and certain: the file holds no conflict
+        markers, a playbook or an inventory still parses as YAML, and the directory still
+        provides every output Opsmith reads back from it. Whether the file *works* is decided by
+        the run that uses it.
+
+        :param status: The file's status, from :meth:`statuses`.
+        :return: Every problem found; empty when the file can be accepted.
+        """
+        target = self.path / status.path
+        text = target.read_bytes().decode("utf-8", errors="replace")
+        issues: List[TemplateIssue] = []
+
+        markers = [line for line in text.splitlines() if line.startswith(CONFLICT_MARKERS)]
+        if markers:
+            issues.append(
+                TemplateIssue(
+                    path=str(target),
+                    message=(
+                        f"It still holds {len(markers)} conflict marker line(s). Finish the merge"
+                        " and remove every line starting '<<<<<<< ', '=======' or '>>>>>>> '."
+                    ),
+                )
+            )
+        elif TEMPLATES.structured(status.template):
+            try:
+                list(yaml.safe_load_all(text))
+            except yaml.YAMLError as error:
+                issues.append(
+                    TemplateIssue(
+                        path=str(target),
+                        message=f"It does not parse as YAML: {error}".replace("\n", " "),
+                    )
+                )
+
+        owner = TEMPLATES.named(PurePosixPath(status.template).parts[0])
+        for name in owner.missing_outputs(self.path) if owner else []:
+            issues.append(
+                TemplateIssue(
+                    path=str(self.path),
+                    message=(
+                        f"Nothing in the directory provides '{name}' any more, and Opsmith reads"
+                        " it back after the tool runs."
+                    ),
+                )
+            )
+        return issues
+
+    def resolve(self, status: FileStatus):
+        """
+        Accepts an edited file as it stands, against the current default.
+
+        The current default becomes the file's base, and its copy is rewritten from it, so the
+        next pass keeps the file, and the next conflict is only about what changes after this.
+        Whatever of the current default the file does not hold is declined for good.
+
+        :param status: The file's status, which names a current default.
+        :raises TemplateInvalid: The manifest does not parse.
+        """
+        if status.default is None or status.default_hash is None:
+            raise ValueError(f"{status.path} has no current default to resolve against.")
+        manifest = Manifest.load(self.path)
+        _atomic_write(self.base_copy(status.path), Path(status.default).read_bytes())
+        manifest.record_template(status.path, status.template, status.default_hash)
+        manifest.save(self.path)
+
+
+def _manifest_template_dirs(templates_dir: Path, working_dir: Path) -> List[str]:
+    """
+    Recovers the template directories a working directory was materialized from, from what its
+    manifest says it was written from.
+
+    Each entry's template path, less the file's own path, names one. Only a directory that
+    exists in the template tree is kept, so a manifest cannot point a pass outside the tree,
+    and the files of a template no longer shipped are left to the orphan rules.
+
+    :param templates_dir: The root of the template tree.
+    :param working_dir: The working directory.
+    :return: The template directories, in the order the manifest first names them.
+    :raises TemplateInvalid: The manifest does not parse.
+    """
+    dirs: List[str] = []
+    for path, entry in sorted(Manifest.load(working_dir).files.items()):
+        if entry.kind != "template" or not entry.template:
+            continue
+        suffix = f"/{path}"
+        if not entry.template.endswith(suffix):
+            continue
+        candidate = PurePosixPath(entry.template[: -len(suffix)])
+        if candidate.is_absolute() or ".." in candidate.parts or not candidate.parts:
+            continue
+        if not (templates_dir / candidate).is_dir():
+            continue
+        if candidate.as_posix() not in dirs:
+            dirs.append(candidate.as_posix())
+    return dirs
+
+
+class EnvironmentDirectory(BaseModel):
+    """The directory under ``.opsmith/environments/`` that one environment's modules run in.
+
+    ``global`` is one too: it holds the working directories every environment in a region
+    shares, one ``<Provider>-<region>/`` directory each.
+    """
+
+    name: str = Field(..., description="The environment, or 'global'.")
+    path: Path = Field(..., description="Where its directory is.")
+    provider: Optional[str] = Field(
+        default=None,
+        description=(
+            "The cloud provider it was created on, as the configuration names it. Unused for"
+            " 'global', whose directories each name their own."
+        ),
+    )
+
+    @classmethod
+    def of(
+        cls, deployments_path: Path, name: str, provider: Optional[str] = None
+    ) -> "EnvironmentDirectory":
+        """
+        :param deployments_path: The ``.opsmith`` directory.
+        :param name: The environment, or 'global'.
+        :param provider: The cloud provider it was created on, when it is one environment.
+        :return: Its directory.
+        """
+        return cls(name=name, path=deployments_path / ENVIRONMENTS_DIR / name, provider=provider)
+
+    @property
+    def is_global(self) -> bool:
+        """:return: Whether this is the directory every environment in a region shares."""
+        return self.name == GLOBAL_ENVIRONMENT
+
+    def provider_of(self, relative: str) -> Optional[str]:
+        """
+        :param relative: A working directory's path relative to this one.
+        :return: The cloud provider its templates are for: the environment's, or under
+            ``global`` the one its first component is named after, as ``AWS`` in
+            ``AWS-us-east-1``.
+        """
+        if not self.is_global:
+            return self.provider
+        first = PurePosixPath(relative).parts[0] if relative else ""
+        return first.split("-", 1)[0] if "-" in first else None
+
+    def working_directories(self, templates_dir: Path) -> List[WorkingDirectory]:
+        """
+        Finds every working directory in this environment's directory.
+
+        A directory is one when the registry says a template is materialized there, or when it
+        holds a manifest. Its template directories come from the registry when the provider is
+        known, which is what classifies a directory last run before Opsmith kept manifests, and
+        otherwise from what its manifest says it was written from.
+
+        :param templates_dir: The root of the template tree.
+        :return: The working directories, by path.
+        :raises TemplateInvalid: A manifest does not parse.
+        """
+        if not self.path.is_dir():
+            return []
+        scope = "global" if self.is_global else "environment"
+
+        found: Dict[Path, Optional[TemplateSpec]] = {}
+        for template in TEMPLATES.templates:
+            pattern = template.directory_pattern
+            if template.scope != scope or pattern is None:
+                continue
+            for directory in sorted(self.path.glob(pattern)):
+                relative = directory.relative_to(self.path)
+                if directory.is_dir() and not any(p.startswith(".") for p in relative.parts):
+                    found[directory] = template
+        for directory, _, filenames in _visible_walk(self.path):
+            if MANIFEST_NAME in filenames and directory != self.path:
+                found.setdefault(directory, None)
+
+        working_dirs = []
+        for working_path in sorted(found):
+            working_relative = working_path.relative_to(self.path).as_posix()
+            declared = found[working_path]
+            provider = self.provider_of(working_relative)
+            if declared is not None and provider is not None:
+                template_dirs = declared.template_dirs(provider)
+            else:
+                template_dirs = _manifest_template_dirs(templates_dir, working_path)
+            working_dirs.append(
+                WorkingDirectory(
+                    path=working_path,
+                    relative=working_relative,
+                    template=declared.name if declared else None,
+                    template_dirs=template_dirs,
+                )
+            )
+        return working_dirs
+
+    def locate(self, templates_dir: Path, path: str) -> Tuple[WorkingDirectory, FileStatus]:
+        """
+        Finds a template file of this environment from the path a person gives for it.
+
+        :param templates_dir: The root of the template tree.
+        :param path: The file's path relative to this environment's directory, such as
+            "virtual_machine/main.tf" or, under global, "AWS-us-east-1/container_registry/main.tf".
+        :return: The working directory it is in, and its status there.
+        :raises InvalidArgument: The path leaves the directory, or names no template file of the
+            environment that is on disk.
+        """
+        pure = PurePosixPath(path)
+        if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+            raise InvalidArgument(
+                f"'{path}' is not a path inside the directory of environment '{self.name}'.",
+                hint=(
+                    f"Give the path relative to .opsmith/{ENVIRONMENTS_DIR}/{self.name}/, such as"
+                    " virtual_machine/main.tf."
+                ),
+                details={"environment": self.name, "path": path},
+            )
+        wanted = pure.as_posix()
+
+        owner: Optional[WorkingDirectory] = None
+        for working_dir in self.working_directories(templates_dir):
+            if wanted.startswith(f"{working_dir.relative}/"):
+                if owner is None or len(working_dir.relative) > len(owner.relative):
+                    owner = working_dir
+
+        status = None
+        if owner is not None:
+            relative = wanted[len(owner.relative) + 1 :]
+            status = next(
+                (entry for entry in owner.statuses(templates_dir).files if entry.path == relative),
+                None,
+            )
+        if owner is None or status is None or not (owner.path / status.path).is_file():
+            raise InvalidArgument(
+                f"'{path}' is not a template file of environment '{self.name}'.",
+                hint=(
+                    f"Run 'opsmith paths --env {self.name}' to list the files Opsmith copied"
+                    " there, and give the path as it shows it."
+                ),
+                details={"environment": self.name, "path": path},
+            )
+        return owner, status

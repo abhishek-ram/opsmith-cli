@@ -39,6 +39,7 @@ closing a cycle.
 |---|---|
 | `commands.md` | `typer.main.get_command(app)`, walked; `EXIT_CODES`; the error classes in `core/errors.py`; the result models named by each command's return annotation |
 | `config-schema.md` | `schema_to_markdown(config_json_schema())`, the same call `opsmith config schema --format markdown` makes |
+| `templates.md` | `TEMPLATES` in `opsmith/templates/registry.py`; each template's files from the packaged tree; the extension patterns from `core/ownership.py` |
 
 Adding a reference is adding one entry to `GENERATED_REFERENCES`. The freshness test iterates that
 mapping, so a later phase's reference inherits the check without the test being edited.

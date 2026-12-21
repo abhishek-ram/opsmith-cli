@@ -9,7 +9,9 @@ and the tests hold the declarations to the files on disk, so neither can drift f
 project.
 """
 
-from pathlib import PurePosixPath
+import re
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -20,6 +22,19 @@ TemplateKind = Literal["terraform", "ansible", "compose_snippets", "ansible_cfg"
 
 #: The file names a structured comparison applies to.
 STRUCTURED_SUFFIXES = (".yml", ".yaml")
+
+#: Where a template's working directories are: one per environment, one per region shared by
+#: every environment in it, or beside every playbook rather than in a directory of its own.
+TemplateScope = Literal["environment", "global", "shared"]
+
+#: How a working directory that belongs to one environment is declared.
+_ENVIRONMENT_PREFIX = "environments/<env>/"
+
+#: How a working directory shared by every environment in a region is declared.
+_GLOBAL_PREFIX = "environments/global/"
+
+#: The template directory copied beside every playbook, whatever the provider.
+SHARED_ANSIBLE_DIR = "ansible"
 
 
 class TemplateSpec(BaseModel):
@@ -56,6 +71,106 @@ class TemplateSpec(BaseModel):
         description="Ansible only: whether hooks/pre.yml and hooks/post.yml are included.",
     )
 
+    @property
+    def scope(self) -> TemplateScope:
+        """
+        :return: ``global`` for a template materialized once per region, ``environment`` for
+            one materialized into each environment, and ``shared`` for one copied beside every
+            playbook rather than into a directory of its own.
+        """
+        if self.working_dir.startswith(_GLOBAL_PREFIX):
+            return "global"
+        if self.working_dir.startswith(_ENVIRONMENT_PREFIX):
+            return "environment"
+        return "shared"
+
+    @property
+    def directory_pattern(self) -> Optional[str]:
+        """
+        Says where the template's working directories are, relative to the directory of the
+        environment they belong to: ``environments/<env>/``, or ``environments/global/``.
+
+        Each placeholder component of ``working_dir`` becomes ``*``, giving ``virtual_machine``,
+        ``docker_build_push/*`` or ``*/container_registry``.
+
+        :return: The pattern, or None for a ``shared`` template, which has no directory of its
+            own.
+        """
+        if self.scope == "global":
+            relative = self.working_dir[len(_GLOBAL_PREFIX) :]
+        elif self.scope == "environment":
+            relative = self.working_dir[len(_ENVIRONMENT_PREFIX) :]
+        else:
+            return None
+        components = [
+            "*" if "<" in component else component for component in relative.strip("/").split("/")
+        ]
+        return "/".join(components)
+
+    def matches_working_dir(self, relative: str) -> bool:
+        """
+        :param relative: A directory's path relative to its environment's directory, such as
+            "docker_build_push/api".
+        :return: Whether it is one of this template's working directories.
+        """
+        pattern = self.directory_pattern
+        if pattern is None:
+            return False
+        wanted_parts = pattern.split("/")
+        parts = PurePosixPath(relative).parts
+        if len(parts) != len(wanted_parts):
+            return False
+        return all(fnmatchcase(part, wanted) for part, wanted in zip(parts, wanted_parts))
+
+    def template_dirs(self, provider: str) -> List[str]:
+        """
+        Lists the template directories a working directory of this template is materialized
+        from, which is exactly what the provisioners' ``copy_template`` hands ``materialize``.
+
+        :param provider: The cloud provider, in any casing.
+        :return: ``<name>/<provider>`` for a per-provider template, else ``<name>``, followed by
+            ``ansible`` for a playbook, whose ``ansible.cfg`` arrives with it.
+        """
+        dirs = [f"{self.name}/{provider.lower()}" if self.per_provider else self.name]
+        if self.kind == "ansible":
+            dirs.append(SHARED_ANSIBLE_DIR)
+        return dirs
+
+    def missing_outputs(self, directory: Path) -> List[str]:
+        """
+        Lists the outputs Opsmith reads back that a working directory no longer provides.
+
+        The whole directory is read rather than one file, so an output moved into a file of its
+        own, such as an extension ``.tf`` file, still counts.
+
+        :param directory: A working directory of this template.
+        :return: For a Terraform module, each declared output that no ``*.tf`` file declares with
+            an ``output "NAME"`` block. For a playbook, each whose ``OPSMITH_OUTPUT_NAME=``
+            marker no playbook file prints. Empty for any other kind.
+        """
+        if self.kind == "terraform":
+            text = _read_all(directory, ["*.tf"])
+            declared = set(re.findall(r'^output\s+"([^"]+)"', text, flags=re.MULTILINE))
+            return [name for name in self.outputs if name not in declared]
+        if self.kind == "ansible":
+            text = _read_all(directory, ["*.yml", "*.yaml"])
+            return [name for name in self.outputs if f"OPSMITH_OUTPUT_{name}=" not in text]
+        return []
+
+
+def _read_all(directory: Path, patterns: List[str]) -> str:
+    """
+    :param directory: A directory.
+    :param patterns: Globs of the files to read, at the top of the directory only.
+    :return: The text of every matching file, one after another.
+    """
+    texts = []
+    for pattern in patterns:
+        for path in sorted(directory.glob(pattern)):
+            if path.is_file():
+                texts.append(path.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(texts)
+
 
 class TemplateRegistry(BaseModel):
     """Every registered template directory."""
@@ -69,6 +184,21 @@ class TemplateRegistry(BaseModel):
         """
         for template in self.templates:
             if template.name == name:
+                return template
+        return None
+
+    def for_working_dir(self, relative: str, scope: TemplateScope) -> Optional[TemplateSpec]:
+        """
+        Says which template a working directory belongs to.
+
+        :param relative: The directory's path relative to its environment's directory, such as
+            "virtual_machine" or "AWS-us-east-1/container_registry".
+        :param scope: ``global`` for a directory under ``environments/global/``, else
+            ``environment``.
+        :return: The template, or None when the directory is no registered template's.
+        """
+        for template in self.templates:
+            if template.scope == scope and template.matches_working_dir(relative):
                 return template
         return None
 

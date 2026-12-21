@@ -10,7 +10,7 @@ import base64
 import json
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 from unittest.mock import MagicMock
 
 import git
@@ -337,16 +337,23 @@ class FakeGitRepo:
     """A git repository that needs no repository on disk."""
 
     def __init__(
-        self, archive_path: Optional[Path] = None, uncommitted: Optional[List[str]] = None
+        self,
+        archive_path: Optional[Path] = None,
+        uncommitted: Optional[List[str]] = None,
+        merged: Optional[Tuple[str, int]] = None,
     ):
         """
         :param archive_path: What ``git_archive_context`` yields as the clean build context.
         :param uncommitted: What ``uncommitted_changes`` reports. A clean tree by default.
+        :param merged: What ``merge_file`` writes into the file and how many conflicts it says
+            are left. Without it, a merge fails the test, since nothing scripted one.
         """
         self.archive_path = archive_path if archive_path is not None else Path("/fake/archive")
         self.uncommitted = uncommitted if uncommitted is not None else []
         self.uncommitted_excluding: List[Optional[Path]] = []
         self.ensure_gitignore_calls = 0
+        self.merged = merged
+        self.merges: List[Tuple[Path, Path, Path, Tuple[str, str, str]]] = []
 
     def get_git_tracked_files(self, src_dirs: List[str]) -> List[Path]:
         """Returns no tracked files, which is enough for every strategy path."""
@@ -365,6 +372,16 @@ class FakeGitRepo:
     def ensure_gitignore(self):
         """Records that the caller asked for the opsmith ignore block."""
         self.ensure_gitignore_calls += 1
+
+    def merge_file(
+        self, current: Path, base: Path, other: Path, labels: Tuple[str, str, str]
+    ) -> int:
+        """Writes the scripted merge into the file, as git would, and records the call."""
+        assert self.merged is not None, "The test merged a file without scripting the merge."
+        self.merges.append((current, base, other, labels))
+        text, conflicts = self.merged
+        current.write_text(text)
+        return conflicts
 
 
 class FakeProvisioner:

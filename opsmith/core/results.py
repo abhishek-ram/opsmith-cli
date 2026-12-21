@@ -16,7 +16,9 @@ from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from opsmith.core.interaction import Notice
+from opsmith.core.ownership import OwnedFile, Ownership
 from opsmith.core.questions import ChoiceOption, PlannedQuestion
+from opsmith.core.templates import FileState, TemplateIssue
 from opsmith.types import InfrastructureDependency, ServiceInfo
 
 
@@ -546,6 +548,83 @@ class AgentStatusResult(OperationResult):
     )
 
 
+class PathsResult(OperationResult):
+    """What every path under ``.opsmith/`` is, and what each file of an environment is."""
+
+    patterns: List[Ownership] = Field(
+        ..., description="Every ownership rule, in the order they are tried: the first match wins."
+    )
+    files: List[OwnedFile] = Field(
+        default_factory=list, description="Each file under the environment directories asked about."
+    )
+
+
+class TemplateDiffResult(OperationResult):
+    """How an environment's copy of a template differs from Opsmith's default."""
+
+    environment: str = Field(..., description="The environment, or 'global'.")
+    path: str = Field(..., description="The file, relative to the environment's directory.")
+    template: str = Field(..., description="Its path in the template tree.")
+    state: FileState = Field(
+        ..., description="Whether it is untouched, edited, or in conflict with a changed default."
+    )
+    file: str = Field(..., description="Where the file is.")
+    base: Optional[str] = Field(
+        None,
+        description="Where the copy of the default its edit started from is, when one was kept.",
+    )
+    default: str = Field(..., description="Where Opsmith's current default is.")
+    changes: str = Field(
+        ...,
+        description=(
+            "The unified diff from the file to the current default; empty when they hold the"
+            " same text."
+        ),
+    )
+    upstream: Optional[str] = Field(
+        None,
+        description=(
+            "What Opsmith changed: the unified diff from the default the edit started from to"
+            " the current one. None when no copy of that base was kept."
+        ),
+    )
+
+
+class TemplateMergeResult(OperationResult):
+    """What merging Opsmith's change into an edited template left behind."""
+
+    environment: str = Field(..., description="The environment, or 'global'.")
+    path: str = Field(..., description="The file, relative to the environment's directory.")
+    resolved: bool = Field(
+        ...,
+        description=(
+            "Whether the merge was clean and passed the checks, and was recorded as resolved."
+        ),
+    )
+    conflicts: int = Field(
+        ..., description="How many conflicts the merge left in the file, marked for a person."
+    )
+    issues: List[TemplateIssue] = Field(
+        default_factory=list,
+        description="Why a clean merge was not recorded: what the checks found in it.",
+    )
+
+
+class TemplateResolveResult(OperationResult):
+    """What accepting an edited template against the current default did."""
+
+    environment: str = Field(..., description="The environment, or 'global'.")
+    path: str = Field(..., description="The file, relative to the environment's directory.")
+    state: FileState = Field(..., description="What the file was before it was resolved.")
+    resolved: bool = Field(
+        ...,
+        description=(
+            "Whether the current default was recorded as the file's base. False for an untouched"
+            " file, which already follows the default and has nothing to resolve."
+        ),
+    )
+
+
 #: Two re-exports. A notice is part of every result even though it is declared beside the
 #: ``notify`` that produces it, and a planned question is part of a result even though it is
 #: declared beside the tree it is worked out from.
@@ -574,12 +653,16 @@ __all__ = [
     "InitResult",
     "Notice",
     "OperationResult",
+    "PathsResult",
     "PlannedQuestion",
     "ReleaseResult",
     "Resource",
     "ResourceKind",
     "RunResult",
     "SetupResult",
+    "TemplateDiffResult",
+    "TemplateMergeResult",
+    "TemplateResolveResult",
     "UpdateResult",
     "ValidateResult",
 ]

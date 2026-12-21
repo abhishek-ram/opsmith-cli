@@ -1,10 +1,11 @@
 """Generating the parts of the Agent Skill that must never drift from the code.
 
-The skill is mostly prose, written by hand. Two of its references are not: what the commands are
-and what the configuration schema is, both of which change whenever the code does. They are
-generated here from the Typer app and the pydantic models themselves, committed alongside the
-prose, and compared against the generator by ``opsmith/tests/test_skill_refs.py``. A command, flag,
-exit code or schema field that changed without a regenerate fails CI.
+The skill is mostly prose, written by hand. Three of its references are not: what the commands
+are, what the configuration schema is, and what the templates are, each of which changes whenever
+the code does. They are generated here from the Typer app, the pydantic models and the template
+registry themselves, committed alongside the prose, and compared against the generator by
+``opsmith/tests/test_skill_refs.py``. A command, flag, exit code, schema field or template that
+changed without a regenerate fails CI.
 
 This lives under ``opsmith/cli/`` because it walks the Typer app, and nothing outside ``cli/`` may
 import typer. It takes the app as an argument rather than importing it, so that a command module
@@ -36,6 +37,10 @@ from opsmith.cli.commands import needs_model, requirements_of
 from opsmith.core import errors
 from opsmith.core.config import config_json_schema, markdown_section, schema_to_markdown
 from opsmith.core.errors import EXIT_CODES, OpsmithError
+from opsmith.core.ownership import extension_globs
+from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR
+from opsmith.core.templates import default_files
+from opsmith.templates.registry import SHARED_ANSIBLE_DIR, TEMPLATES, TemplateSpec
 
 #: Where the generated references are committed.
 SKILL_REFERENCES_DIR = Path(__file__).parent.parent / "skill" / "references"
@@ -424,11 +429,144 @@ def render_config_schema_markdown(app: Any) -> str:
     )
 
 
+def _cell(text: str) -> str:
+    """
+    :param text: Free text bound for a table cell.
+    :return: The same, with nothing in it that would end the cell or the row.
+    """
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _code_list(names: List[str]) -> str:
+    """
+    :param names: Names to show as code.
+    :return: Each in backticks, separated by commas.
+    """
+    return ", ".join(f"`{name}`" for name in names)
+
+
+def _template_location(template: TemplateSpec) -> str:
+    """
+    :param template: A registered template.
+    :return: Where its working directories are, as a code span, or in words for the one that
+        has none of its own.
+    """
+    if template.scope == "shared":
+        return template.working_dir
+    return f"`.opsmith/{template.working_dir}`"
+
+
+def _template_files(template: TemplateSpec) -> str:
+    """
+    :param template: A registered template.
+    :return: The files it copies into a working directory, per provider when it has variants.
+    """
+    if not template.per_provider:
+        return _code_list(sorted(default_files(PACKAGE_TEMPLATES_DIR, template.name)))
+    variants = sorted(
+        path.name for path in (PACKAGE_TEMPLATES_DIR / template.name).iterdir() if path.is_dir()
+    )
+    described = [
+        f"{variant}: "
+        + _code_list(sorted(default_files(PACKAGE_TEMPLATES_DIR, f"{template.name}/{variant}")))
+        for variant in variants
+    ]
+    text = "; ".join(described)
+    if SHARED_ANSIBLE_DIR in template.template_dirs(variants[0] if variants else ""):
+        text += f"; and `ansible.cfg`, from the `{SHARED_ANSIBLE_DIR}` template, beside them"
+    return text
+
+
+def _template_section(template: TemplateSpec) -> List[str]:
+    """
+    :param template: A registered template.
+    :return: Its section of the reference.
+    """
+    applied_by = ", ".join(f"`opsmith {command}`" for command in template.applied_by)
+    extensions = extension_globs(template)
+    lines = [
+        f"## {template.name}",
+        "",
+        template.description,
+        "",
+        f"- **Kind:** {template.kind}",
+        f"- **Working directory:** {_template_location(template)}",
+        f"- **Applied by:** {applied_by}",
+        f"- **Files:** {_template_files(template)}",
+        (
+            f"- **Extension files you may add:** {_code_list(extensions)}"
+            if extensions
+            else "- **Extension files you may add:** none"
+        ),
+        "",
+    ]
+
+    if template.variables:
+        lines += [
+            "What Opsmith passes it:",
+            "",
+            "| Variable | What it is |",
+            "|---|---|",
+        ]
+        lines += [
+            f"| `{name}` | {_cell(description)} |"
+            for name, description in template.variables.items()
+        ]
+        lines.append("")
+
+    if template.outputs:
+        lines += [
+            "What Opsmith reads back from it, which `opsmith template resolve` refuses a file"
+            f" for leaving out: {_code_list(template.outputs)}.",
+            "",
+        ]
+    return lines
+
+
+def render_templates_markdown(app: Any) -> str:
+    """
+    Renders every registered template: where it is copied to, what applies it, what Opsmith
+    passes it and reads back, and what may be added beside it.
+
+    :param app: The Typer application, which this reference does not need.
+    :return: The reference, as markdown.
+    """
+    lines = _generated_header("the template registry")
+    lines += [
+        "# Opsmith's templates",
+        "",
+        "Every template an environment uses is copied into a working directory under"
+        " `.opsmith/environments/`, where you may edit it. An untouched file follows Opsmith's"
+        " default. An edited one is kept, and when its default changes after the edit, the run"
+        " that uses it stops with `TEMPLATE_DRIFT` until the two are reconciled with"
+        " `opsmith template diff`, `merge` and `resolve`. `opsmith paths --env <env>` says which"
+        " files are edited.",
+        "",
+        "Where a template takes extension files, prefer one to an edit: the tool merges it by"
+        " itself, so it never conflicts with an upgrade.",
+        "",
+        "| Template | Kind | Working directory | Applied by |",
+        "|---|---|---|---|",
+    ]
+    for template in TEMPLATES.templates:
+        lines.append(
+            f"| `{template.name}` | {template.kind} | {_template_location(template)} |"
+            f" {', '.join(template.applied_by)} |"
+        )
+    lines.append("")
+
+    for template in TEMPLATES.templates:
+        lines += _template_section(template)
+
+    return _plain_backticks("\n".join(lines).rstrip() + "\n")
+
+
 #: Every reference generated from the code. A later phase adds one entry; the freshness test walks
 #: this mapping, so nothing about the test has to change.
 GENERATED_REFERENCES: Dict[str, Callable[[Any], str]] = {
     "commands.md": render_commands_markdown,
     "config-schema.md": render_config_schema_markdown,
+    "templates.md": render_templates_markdown,
 }
 
 

@@ -30,7 +30,7 @@ repos:
         entry: uv run python scripts/build_skill_refs.py
         language: system
         pass_filenames: false
-        files: ^(opsmith/(cli|core)/|opsmith/types\.py|scripts/build_skill_refs\.py)
+        files: ^(opsmith/(cli|core|templates)/|opsmith/types\.py|scripts/build_skill_refs\.py)
       - id: terraform-fmt
         name: terraform fmt the templates
         # A client's `terraform fmt` must change nothing in Opsmith's files, which are compared

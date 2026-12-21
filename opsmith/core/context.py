@@ -15,7 +15,7 @@ from opsmith.agent import AgentDeps
 from opsmith.core.answers import AnswerStore
 from opsmith.core.events import EventSink
 from opsmith.core.interaction import Interaction
-from opsmith.core.provisioners import Provisioners
+from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR, Provisioners
 from opsmith.core.steps import StepLedger
 from opsmith.git_repo import GitRepo, Repository
 from opsmith.utils import project_state_dir
@@ -39,6 +39,7 @@ class OpsmithContext:
         git_repo: Optional[Repository] = None,
         verbose: bool = False,
         answers: Optional[AnswerStore] = None,
+        templates_dir: Optional[Path] = None,
     ):
         """
         The first five are how a run reaches the world, so every run has them: a context without
@@ -59,6 +60,9 @@ class OpsmithContext:
         :param answers: What this environment has already been asked. Built here when it is not
             supplied; the CLI supplies one because it has to hand the same store to the
             interaction it builds against it, and that happens before there is a context.
+        :param templates_dir: The template tree the run's working directories are compared with.
+            The package's own when left out; a test points it at a tree of its own, as it does
+            the provisioner factory.
         """
         state_dir = project_state_dir(deployments_path)
         self.src_dir = src_dir
@@ -69,6 +73,7 @@ class OpsmithContext:
         self.agent = agent
         self.verbose = verbose
         self._git_repo = git_repo
+        self.templates_dir = templates_dir if templates_dir is not None else PACKAGE_TEMPLATES_DIR
 
         # Where an answer already given is read from, and where a new one is written. Never
         # None: a strategy asks a question wherever it needs one, and should not have to check

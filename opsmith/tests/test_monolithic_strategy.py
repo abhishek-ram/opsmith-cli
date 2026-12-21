@@ -41,7 +41,12 @@ from opsmith.core.errors import (
 )
 from opsmith.core.interaction import HeadlessInteraction
 from opsmith.core.results import ResourceKind
-from opsmith.core.templates import MANIFEST_NAME, Manifest, write_rendered
+from opsmith.core.templates import (
+    MANIFEST_NAME,
+    Manifest,
+    environment_location,
+    write_rendered,
+)
 from opsmith.deployment_strategies.base import IMAGE_TAG
 from opsmith.deployment_strategies.monolithic.compose import (
     COMPOSE_RENDERER_VERSION,
@@ -59,6 +64,7 @@ from opsmith.infra_provisioners.terraform_provisioner import (
     PlannedChange,
     PlannedChangeList,
 )
+from opsmith.templates.registry import TEMPLATES, TemplateScope
 from opsmith.tests.conftest import (
     FakeGitRepo,
     FakeInteraction,
@@ -1281,6 +1287,48 @@ def test_a_frontend_deploy_reports_its_delivery_network_as_a_resource(
         "container_registry",
         "virtual_machine",
     ]
+
+
+def test_every_directory_a_deploy_copies_into_matches_its_registry_pattern(
+    headless_ctx, frontend_config, frontend_environment, provisioners
+):
+    """
+    `opsmith paths` and the template commands find a working directory by the pattern the
+    registry declares for its template. A deploy that reaches every kind of module - registry,
+    image, machine, compose, frontend - copies each template into a directory that pattern
+    matches, of the template's own tool, so the commands see exactly what the run wrote.
+    """
+    context = headless_ctx(
+        inline={
+            "env.capacity.confirm": "yes",
+            "build_env.react_web_1.VITE_API_URL": "https://api.example.test",
+            "build_env.react_web_1.VITE_ANALYTICS_TOKEN": "tok",
+        },
+        env_file={"envvar.DATABASE_URL": "postgres://supplied/db"},
+    )
+
+    _headless_strategy(context).deploy(frontend_config, frontend_environment)
+
+    copies = [call for call in provisioners.calls if call["action"] == "copy_template"]
+    assert {call["template"] for call in copies} >= {
+        "container_registry",
+        "docker_build_push",
+        "virtual_machine",
+        "virtual_machine_setup",
+        "docker_compose_deploy",
+        "frontend_bucket_cert",
+        "frontend_cdn",
+        "frontend_deploy",
+    }
+    for call in copies:
+        location = environment_location(call["working_dir"])
+        assert location is not None, call["working_dir"]
+        environment, relative = location
+        scope: TemplateScope = "global" if environment == "global" else "environment"
+        template = TEMPLATES.for_working_dir(relative, scope)
+        assert template is not None, relative
+        assert template.name == call["template"]
+        assert template.kind == call["kind"]
 
 
 #: The record AWS validates a frontend's certificate through, as the certificate step reports it.

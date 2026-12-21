@@ -24,8 +24,10 @@ from opsmith.cli.commands import config as config_commands
 from opsmith.cli.commands import deploy
 from opsmith.cli.commands import env as env_commands
 from opsmith.cli.commands import needs_model
+from opsmith.cli.commands import paths as paths_commands
 from opsmith.cli.commands import release as release_commands
 from opsmith.cli.commands import requirements_of, setup
+from opsmith.cli.commands import template as template_commands
 from opsmith.cli.commands import validate as validate_commands
 from opsmith.cli.flags import build_interaction
 from opsmith.cli.output import (
@@ -57,6 +59,9 @@ config_app = typer.Typer(
 env_app = typer.Typer(help="Inspect and create the deployment environments of this repository.")
 dockerfile_app = typer.Typer(help="Check the Dockerfiles this repository declares.")
 agent_app = typer.Typer(help="Install the Opsmith skill into your coding harness.")
+template_app = typer.Typer(
+    help="Reconcile an edited template with a default Opsmith has changed since the edit."
+)
 
 
 #: Options whose value is a credential. They are dropped from the resume command, which is
@@ -557,6 +562,7 @@ app.command("release")(handle_errors(release_commands.release))
 app.command("update")(handle_errors(release_commands.update))
 app.command("run")(handle_errors(release_commands.run))
 app.command("destroy")(handle_errors(release_commands.destroy))
+app.command("paths")(handle_errors(paths_commands.paths))
 
 config_app.command("validate")(handle_errors(config_commands.validate))
 config_app.command("schema")(handle_errors(config_commands.schema))
@@ -578,3 +584,8 @@ agent_app.command("install")(handle_errors(agent_commands.install))
 agent_app.command("uninstall")(handle_errors(agent_commands.uninstall))
 agent_app.command("status")(handle_errors(agent_commands.status))
 app.add_typer(agent_app, name="agent")
+
+template_app.command("diff")(handle_errors(template_commands.diff))
+template_app.command("merge")(handle_errors(template_commands.merge))
+template_app.command("resolve")(handle_errors(template_commands.resolve))
+app.add_typer(template_app, name="template")

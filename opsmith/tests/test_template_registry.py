@@ -11,9 +11,10 @@ from typing import Set
 
 import pytest
 
-from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR
-from opsmith.core.templates import EXCLUDED_TEMPLATE_DIRS
+from opsmith.core.provisioners import PACKAGE_TEMPLATES_DIR, ProvisionerFactory
+from opsmith.core.templates import EXCLUDED_TEMPLATE_DIRS, Manifest
 from opsmith.templates.registry import TEMPLATES, TemplateSpec
+from opsmith.tests.conftest import RecordingSink
 
 PROVIDERS = ["aws", "gcp"]
 
@@ -25,6 +26,13 @@ def _by_kind(kind: str):
         for template in TEMPLATES.templates
         if template.kind == kind
     ]
+
+
+def _named(name: str) -> TemplateSpec:
+    """:return: A template the registry has to hold."""
+    template = TEMPLATES.named(name)
+    assert template is not None, name
+    return template
 
 
 def _declared(path: Path, block: str) -> Set[str]:
@@ -118,3 +126,90 @@ def test_only_ansible_yaml_is_compared_as_parsed_yaml():
 def test_no_template_has_hooks_yet():
     """The hook includes arrive with 3c; until then no playbook declares them."""
     assert not [template.name for template in TEMPLATES.templates if template.hooks]
+
+
+def test_every_working_directory_has_a_pattern_and_only_ansible_is_shared():
+    """
+    Each template says where its working directories are, relative to its environment's
+    directory, so a command can find them from the directory alone. The one exception is
+    ansible.cfg, which has no directory of its own and arrives beside every playbook.
+    """
+    patterns = {template.name: template.directory_pattern for template in TEMPLATES.templates}
+
+    assert patterns["virtual_machine"] == "virtual_machine"
+    assert patterns["docker_build_push"] == "docker_build_push/*"
+    assert patterns["container_registry"] == "*/container_registry"
+    assert [name for name, pattern in patterns.items() if pattern is None] == ["ansible"]
+    assert _named("container_registry").scope == "global"
+    assert _named("ansible").scope == "shared"
+
+
+def test_a_working_directory_is_matched_to_its_template_in_its_own_scope():
+    """
+    A directory is found by its path within the environment: a per-service template by its
+    parent, the registry only under the shared directory, and an unknown directory not at all.
+    """
+    machine = TEMPLATES.for_working_dir("virtual_machine", "environment")
+    cdn = TEMPLATES.for_working_dir("frontend_cdn/web", "environment")
+    registry = TEMPLATES.for_working_dir("AWS-us-east-1/container_registry", "global")
+
+    assert machine is not None and machine.name == "virtual_machine"
+    assert cdn is not None and cdn.name == "frontend_cdn"
+    assert registry is not None and registry.name == "container_registry"
+    assert TEMPLATES.for_working_dir("AWS-us-east-1/container_registry", "environment") is None
+    assert TEMPLATES.for_working_dir("frontend_cdn", "environment") is None
+    assert TEMPLATES.for_working_dir("notes", "environment") is None
+
+
+@pytest.mark.parametrize(
+    "template",
+    [pytest.param(t, id=t.name) for t in TEMPLATES.templates if t.kind in ("terraform", "ansible")],
+)
+def test_template_dirs_are_what_copy_template_materializes(tmp_path: Path, template: TemplateSpec):
+    """
+    The registry's template directories are the ones the real provisioner copies from: the
+    provider's variant, and ansible.cfg beside a playbook. A command that inspects a working
+    directory by the registry therefore sees the files a run would write there.
+    """
+    factory = ProvisionerFactory(events=RecordingSink())
+    working_dir = tmp_path / "working"
+    if template.kind == "terraform":
+        factory.terraform(working_dir).copy_template(template.name, "AWS")
+    else:
+        factory.ansible(working_dir).copy_template(template.name, "AWS")
+
+    written = {
+        entry.template[: -len(path) - 1]
+        for path, entry in Manifest.load(working_dir).files.items()
+        if entry.template
+    }
+
+    assert written == set(template.template_dirs("AWS"))
+
+
+@pytest.mark.parametrize(
+    "template",
+    [pytest.param(t, id=t.name) for t in TEMPLATES.templates if t.outputs],
+)
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_the_shipped_modules_and_playbooks_miss_no_output(template: TemplateSpec, provider: str):
+    """
+    The check `template resolve` makes passes on Opsmith's own files, so it can only ever refuse
+    an edit that dropped something.
+    """
+    assert template.missing_outputs(PACKAGE_TEMPLATES_DIR / template.name / provider) == []
+
+
+def test_missing_outputs_names_what_a_directory_no_longer_provides(tmp_path: Path):
+    """
+    A module whose output was deleted is missing it; one whose output moved into a file of its
+    own, as an extension file, is not, because the whole directory is read.
+    """
+    template = _named("container_registry")
+    (tmp_path / "outputs.tf").write_text('output "something_else" {\n  value = 1\n}\n')
+
+    assert template.missing_outputs(tmp_path) == ["registry_url"]
+
+    (tmp_path / "registry_override.tf").write_text('output "registry_url" {\n  value = "x"\n}\n')
+
+    assert template.missing_outputs(tmp_path) == []

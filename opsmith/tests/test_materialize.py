@@ -20,7 +20,7 @@ from opsmith.core.templates import (
     inspect,
     materialize,
 )
-from opsmith.tests.conftest import template_tree
+from opsmith.tests.conftest import hint_of, template_tree
 
 TEMPLATE_DIR = "docker_compose_deploy/aws"
 PLAYBOOK = f"{TEMPLATE_DIR}/main.yml"
@@ -179,9 +179,11 @@ def test_row_6_an_edit_whose_default_changed_stops_and_changes_nothing(
     assert _snapshot(working_dir) == before
     assert not (working_dir / "inventory.yml").exists()
     assert raised.value.details["working_dir"] == str(working_dir)
+    assert raised.value.details["environment"] == "prod"
     assert raised.value.details["conflicts"] == [
         {
             "path": "main.yml",
+            "environment_path": "docker_compose_deploy/main.yml",
             "template": PLAYBOOK,
             "base": str(working_dir / BASE_DIR / "main.yml"),
             "default": str(templates / PLAYBOOK),
@@ -396,3 +398,69 @@ def test_an_existing_directory_from_before_manifests_keeps_its_ansible_cfg(worki
     assert result.kept == []
     assert (working_dir / "ansible.cfg").read_text() == legacy
     assert (working_dir / "ansible.cfg").stat().st_mtime_ns == mtime
+
+
+def _conflicted(templates: Path, working_dir: Path) -> TemplateDrift:
+    """
+    Puts an edit made to the old default in a working directory, and materializes it.
+
+    :return: The error the pass raised.
+    """
+    working_dir.mkdir(parents=True, exist_ok=True)
+    (working_dir / "main.yml").write_text(EDIT)
+    _record_base(working_dir, OLD)
+    with pytest.raises(TemplateDrift) as raised:
+        materialize(templates, [TEMPLATE_DIR], working_dir)
+    return raised.value
+
+
+def test_a_conflict_names_the_environment_and_the_path_the_template_commands_take(
+    templates: Path, tmp_path: Path
+):
+    """
+    A conflict is addressed the way `opsmith template` takes it: the environment, and the path
+    relative to its directory. The environment is the directory after `.opsmith/environments/`,
+    even when a service's own slug is `environments`, and the hint names the commands for it.
+    """
+    working_dir = tmp_path / ".opsmith" / "environments" / "prod" / "docker_build_push"
+    working_dir = working_dir / "environments"
+
+    error = _conflicted(templates, working_dir)
+
+    assert error.details["environment"] == "prod"
+    assert error.details["conflicts"][0]["environment_path"] == (
+        "docker_build_push/environments/main.yml"
+    )
+    assert "opsmith template diff docker_build_push/environments/main.yml --env prod" in hint_of(
+        error
+    )
+    assert "opsmith template resolve" in hint_of(error)
+
+
+def test_a_conflict_in_global_is_addressed_from_the_shared_directory(
+    templates: Path, tmp_path: Path
+):
+    """The shared registry's directory is addressed under the environment called global."""
+    working_dir = tmp_path / ".opsmith/environments/global/AWS-us-east-1/container_registry"
+
+    error = _conflicted(templates, working_dir)
+
+    assert error.details["environment"] == "global"
+    assert error.details["conflicts"][0]["environment_path"] == (
+        "AWS-us-east-1/container_registry/main.yml"
+    )
+
+
+def test_a_conflict_outside_an_environment_directory_has_no_address(
+    templates: Path, tmp_path: Path
+):
+    """
+    A working directory that is in no environment's directory cannot be named to the template
+    commands, so the conflict says so rather than guessing, and the hint falls back to a merge
+    by hand.
+    """
+    error = _conflicted(templates, tmp_path / "run")
+
+    assert error.details["environment"] is None
+    assert error.details["conflicts"][0]["environment_path"] is None
+    assert "by hand" in hint_of(error)

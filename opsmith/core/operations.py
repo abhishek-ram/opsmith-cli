@@ -35,6 +35,7 @@ from opsmith.core.errors import (
     InvalidArgument,
     InvalidConfig,
     OpsmithError,
+    TemplateInvalid,
     UnknownService,
 )
 from opsmith.core.events import (
@@ -45,6 +46,7 @@ from opsmith.core.events import (
     STEP_SETUP,
 )
 from opsmith.core.interaction import Choice
+from opsmith.core.ownership import OWNERSHIP, OwnedFile
 from opsmith.core.questions import (
     Question,
     Resolution,
@@ -66,11 +68,16 @@ from opsmith.core.results import (
     EnvVarsResult,
     InitResult,
     OperationResult,
+    PathsResult,
     ReleaseResult,
     RunResult,
     SetupResult,
+    TemplateDiffResult,
+    TemplateMergeResult,
+    TemplateResolveResult,
     UpdateResult,
 )
+from opsmith.core.templates import GLOBAL_ENVIRONMENT, EnvironmentDirectory
 from opsmith.deployment_strategies import DEPLOYMENT_STRATEGY_REGISTRY
 from opsmith.deployment_strategies.base import BaseDeploymentStrategy
 from opsmith.service_detector import ServiceDetector
@@ -585,6 +592,282 @@ def environment_status(
     environment = deployment_config.get_environment(environment_name)
     strategy = strategy_for(ctx, environment)
     return reported(ctx, strategy.status(deployment_config, environment))
+
+
+# --- the files of an environment ----------------------------------------------------------
+
+
+def environment_directory(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, environment_name: str
+) -> EnvironmentDirectory:
+    """
+    Finds the directory an environment's modules run in.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment_name: An environment the configuration declares, or 'global' for the
+        directory every environment in a region shares.
+    :return: Its directory, which need not exist yet.
+    :raises UnknownEnvironment: The configuration declares no such environment.
+    """
+    if environment_name == GLOBAL_ENVIRONMENT:
+        return EnvironmentDirectory.of(ctx.deployments_path, GLOBAL_ENVIRONMENT)
+    environment = deployment_config.get_environment(environment_name)
+    return EnvironmentDirectory.of(
+        ctx.deployments_path, environment.name, environment.provider_name
+    )
+
+
+def list_paths(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    environment_name: Optional[str] = None,
+) -> PathsResult:
+    """
+    Reports what every path under ``.opsmith/`` is, and what each file of the environments is.
+
+    It reads the files and the template tree and writes nothing: a file's state is what the next
+    run would find, not what it would do, so asking changes nothing. Nothing here reaches a cloud
+    or needs a tool installed.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment_name: One environment, or 'global', to report on; every declared
+        environment and the shared directory when left out.
+    :return: The ownership rules, and one entry per file.
+    :raises UnknownEnvironment: The named environment is not declared.
+    :raises TemplateInvalid: A working directory's manifest does not parse.
+    """
+    if environment_name is not None:
+        directories = [environment_directory(ctx, deployment_config, environment_name)]
+    else:
+        directories = [
+            EnvironmentDirectory.of(
+                ctx.deployments_path, environment.name, environment.provider_name
+            )
+            for environment in deployment_config.environments
+        ]
+        shared = EnvironmentDirectory.of(ctx.deployments_path, GLOBAL_ENVIRONMENT)
+        if shared.path.is_dir():
+            directories.append(shared)
+
+    files: List[OwnedFile] = []
+    for directory in directories:
+        files.extend(OWNERSHIP.files_in(directory, ctx.templates_dir, ctx.src_dir))
+    return reported(ctx, PathsResult(patterns=OWNERSHIP.rules, files=files))
+
+
+def diff_template(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, environment_name: str, path: str
+) -> TemplateDiffResult:
+    """
+    Shows how an environment's copy of a template differs from Opsmith's current default, and
+    what Opsmith changed since the copy was edited.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment_name: The environment, or 'global'.
+    :param path: The file, relative to the environment's directory.
+    :return: Both differences, and the three files they are between.
+    :raises UnknownEnvironment: The environment is not declared.
+    :raises InvalidArgument: The path names no template file of the environment, or one whose
+        template Opsmith no longer ships.
+    """
+    directory = environment_directory(ctx, deployment_config, environment_name)
+    working_dir, status = directory.locate(ctx.templates_dir, path)
+    if status.default is None:
+        raise _orphaned(directory.name, path)
+
+    base_copy = working_dir.base_copy(status.path)
+    return reported(
+        ctx,
+        TemplateDiffResult(
+            environment=directory.name,
+            path=working_dir.environment_path(status.path),
+            template=status.template,
+            state=status.state,
+            file=str(working_dir.path / status.path),
+            base=str(base_copy) if base_copy.is_file() else None,
+            default=status.default,
+            changes=working_dir.changes_from_default(status),
+            upstream=working_dir.opsmith_changes(status),
+        ),
+    )
+
+
+def merge_template(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, environment_name: str, path: str
+) -> TemplateMergeResult:
+    """
+    Brings Opsmith's change to a default into the edited copy of it, with ``git merge-file``.
+
+    The merge is written into the file, as an uncommitted change to review. A clean merge that
+    passes the checks is recorded as resolved; anything else is left for a person to finish, and
+    to accept with :func:`resolve_template`. A clean text merge is not a correct file, which is
+    why it is checked, and why a deploy never merges.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment_name: The environment, or 'global'.
+    :param path: The file, relative to the environment's directory.
+    :return: Whether it was resolved, and what is left if not.
+    :raises UnknownEnvironment: The environment is not declared.
+    :raises InvalidArgument: The file is not in conflict, or no copy of the default its edit
+        started from was kept.
+    """
+    directory = environment_directory(ctx, deployment_config, environment_name)
+    working_dir, status = directory.locate(ctx.templates_dir, path)
+    address = working_dir.environment_path(status.path)
+    if status.default is None:
+        raise _orphaned(directory.name, path)
+    if status.state != "conflict":
+        raise InvalidArgument(
+            f"'{address}' is {status.state}: Opsmith's default has not changed since it was"
+            " edited, so there is nothing to merge.",
+            hint=(
+                f"Run 'opsmith template diff {address} --env {directory.name}' to see how it"
+                " differs from the default."
+            ),
+            details={"environment": directory.name, "path": address, "state": status.state},
+        )
+
+    base_copy = working_dir.base_copy(status.path)
+    if not base_copy.is_file():
+        raise InvalidArgument(
+            f"No copy of the default '{address}' was edited from was kept, so it cannot be"
+            " merged automatically.",
+            hint=(
+                f"Merge it by hand: bring in what changed in the new default at {status.default},"
+                f" then run 'opsmith template resolve {address} --env {directory.name}'."
+            ),
+            details={"environment": directory.name, "path": address, "default": status.default},
+        )
+
+    target = working_dir.path / status.path
+    # As a person types it at the repository's root, which is where git diff is run from.
+    shown = target.relative_to(ctx.src_dir) if target.is_relative_to(ctx.src_dir) else target
+    ctx.events.log(STEP_CONFIG, f"Merging Opsmith's change into {shown}...")
+    conflicts = ctx.git_repo.merge_file(
+        target, base_copy, Path(status.default), ("yours", "base", "opsmith")
+    )
+
+    issues = working_dir.issues_in(status) if conflicts == 0 else []
+    resolved = conflicts == 0 and not issues
+    if resolved:
+        working_dir.resolve(status)
+        ctx.interact.notify(
+            f"Merged Opsmith's change into {shown}, and recorded it as resolved.",
+            details={
+                "next_steps": [
+                    f"Review the merge with 'git diff {shown}' before the next run uses it."
+                ]
+            },
+        )
+    else:
+        problem = (
+            f"{conflicts} conflict(s) are marked in it"
+            if conflicts
+            else "it merged cleanly but does not pass the checks"
+        )
+        ctx.interact.notify(
+            f"Merged what could be merged into {shown}, but {problem}.",
+            details={
+                "issues": [issue.model_dump() for issue in issues],
+                "next_steps": [
+                    f"Finish the merge in {shown}, then run 'opsmith template resolve"
+                    f" {address} --env {directory.name}'."
+                ],
+            },
+        )
+    return reported(
+        ctx,
+        TemplateMergeResult(
+            environment=directory.name,
+            path=address,
+            resolved=resolved,
+            conflicts=conflicts,
+            issues=issues,
+        ),
+    )
+
+
+def resolve_template(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, environment_name: str, path: str
+) -> TemplateResolveResult:
+    """
+    Accepts an edited template as it stands, against Opsmith's current default.
+
+    It is how a merge made by hand or by an agent is accepted, and also how keeping an edit as
+    it is gets said. Whatever of the current default the file does not hold is declined for
+    good: the next conflict is only about what changes after this one.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment_name: The environment, or 'global'.
+    :param path: The file, relative to the environment's directory.
+    :return: What the file was, and whether anything was recorded.
+    :raises UnknownEnvironment: The environment is not declared.
+    :raises InvalidArgument: The path names no template file of the environment, or one whose
+        template Opsmith no longer ships.
+    :raises TemplateInvalid: The file still holds conflict markers, does not parse, or no longer
+        provides an output Opsmith reads back.
+    """
+    directory = environment_directory(ctx, deployment_config, environment_name)
+    working_dir, status = directory.locate(ctx.templates_dir, path)
+    address = working_dir.environment_path(status.path)
+    if status.default is None:
+        raise _orphaned(directory.name, path)
+
+    if status.state == "untouched":
+        ctx.interact.notify(
+            f"'{address}' already follows Opsmith's default, so there is nothing to resolve."
+        )
+        return reported(
+            ctx,
+            TemplateResolveResult(
+                environment=directory.name, path=address, state=status.state, resolved=False
+            ),
+        )
+
+    issues = working_dir.issues_in(status)
+    if issues:
+        raise TemplateInvalid(
+            f"'{address}' cannot be accepted as it is: {issues[0].message}",
+            hint=(
+                "Fix every issue the details list, then run 'opsmith template resolve"
+                f" {address} --env {directory.name}' again."
+            ),
+            details={"issues": [issue.model_dump() for issue in issues]},
+        )
+
+    working_dir.resolve(status)
+    ctx.events.log(
+        STEP_CONFIG,
+        f"Recorded {working_dir.path / status.path} as resolved against Opsmith's current default.",
+    )
+    return reported(
+        ctx,
+        TemplateResolveResult(
+            environment=directory.name, path=address, state=status.state, resolved=True
+        ),
+    )
+
+
+def _orphaned(environment_name: str, path: str) -> InvalidArgument:
+    """
+    :param environment_name: The environment.
+    :param path: A file whose template Opsmith no longer ships.
+    :return: The error saying there is no default to compare it with.
+    """
+    return InvalidArgument(
+        f"'{path}' was copied from a template Opsmith no longer ships, so there is no default to"
+        " compare it with.",
+        hint=(
+            "Nothing uses the file any more. Delete it, or keep it: Opsmith leaves it where it"
+            " is either way."
+        ),
+        details={"environment": environment_name, "path": path},
+    )
 
 
 def select_environment(ctx: OpsmithContext, deployment_config: DeploymentConfig) -> str:
@@ -1395,19 +1678,24 @@ __all__ = [
     "create_environment",
     "declares_questions",
     "destroy_environment",
+    "diff_template",
     "domain_questions",
+    "environment_directory",
     "environment_questions",
     "environment_status",
     "init_config",
     "is_deployed",
     "list_environments",
+    "list_paths",
     "load_config",
+    "merge_template",
     "must_be_an_email",
     "must_not_be_blank",
     "plan_environment",
     "release",
     "reported",
     "resize_environment",
+    "resolve_template",
     "run_command",
     "run_setup",
     "select_environment",

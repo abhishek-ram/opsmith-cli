@@ -228,3 +228,51 @@ def test_the_build_context_is_the_last_commit_not_the_working_tree(tmp_project: 
     with GitRepo(tmp_project).git_archive_context() as context_path:
         assert (context_path / "app.py").read_text() == "print('v1')\n"
         assert not (context_path / "untracked.py").exists()
+
+
+#: Three versions of one file: what both sides started from, an edit near its top, and the new
+#: default, which changed its bottom.
+MERGE_BASE = "first\nsecond\nthird\nfourth\nfifth\n"
+MERGE_YOURS = "first, edited\nsecond\nthird\nfourth\nfifth\n"
+MERGE_THEIRS = "first\nsecond\nthird\nfourth\nfifth, changed\n"
+
+
+def _merge_sides(directory: Path, yours: str) -> tuple:
+    """
+    Writes the three sides of a merge.
+
+    :return: The paths of the edited file, the base and the new default.
+    """
+    current, base, other = directory / "main.tf", directory / "base.tf", directory / "default.tf"
+    current.write_text(yours)
+    base.write_text(MERGE_BASE)
+    other.write_text(MERGE_THEIRS)
+    return current, base, other
+
+
+def test_merge_file_merges_non_overlapping_changes_in_place(tmp_project: Path):
+    """
+    Two changes to different lines merge cleanly: the edited file ends up holding both, and no
+    conflict is counted.
+    """
+    current, base, other = _merge_sides(tmp_project, MERGE_YOURS)
+
+    conflicts = GitRepo(tmp_project).merge_file(current, base, other, ("yours", "base", "opsmith"))
+
+    assert conflicts == 0
+    assert current.read_text() == "first, edited\nsecond\nthird\nfourth\nfifth, changed\n"
+
+
+def test_merge_file_returns_the_number_of_conflicts(tmp_project: Path):
+    """
+    Two changes to the same line conflict. git leaves both in the file between markers carrying
+    the labels it was given, and the conflict is counted rather than raised.
+    """
+    current, base, other = _merge_sides(tmp_project, "first\nsecond\nthird\nfourth\nfifth, mine\n")
+
+    conflicts = GitRepo(tmp_project).merge_file(current, base, other, ("yours", "base", "opsmith"))
+
+    assert conflicts == 1
+    merged = current.read_text()
+    assert "<<<<<<< yours" in merged
+    assert ">>>>>>> opsmith" in merged

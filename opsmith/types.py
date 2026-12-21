@@ -694,6 +694,15 @@ class DeploymentEnvironment(BaseModel):
         return domains
 
     @property
+    def provider_name(self) -> Optional[str]:
+        """
+        :return: The name of the cloud provider the environment was created on, such as "AWS",
+            read without constructing the provider; None when the configuration names none.
+        """
+        name = self.cloud_provider.get("name")
+        return str(name) if name else None
+
+    @property
     def cloud_provider_instance(self) -> BaseCloudProvider:
         """
         Retrieves a cloud provider instance for the environment.

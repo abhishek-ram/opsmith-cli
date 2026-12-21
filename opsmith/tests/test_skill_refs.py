@@ -24,6 +24,7 @@ from opsmith.cli.skill_refs import (
     walk_commands,
 )
 from opsmith.core.config import validate_config_data
+from opsmith.templates.registry import TEMPLATES
 
 REGENERATE = "Run: uv run python scripts/build_skill_refs.py"
 
@@ -216,3 +217,26 @@ def test_the_skill_names_no_flag_that_does_not_exist():
 
         for flag in sorted(set(quoted)):
             assert flag in every_flag, f"{document.name} names '{flag}', which no command takes"
+
+
+def test_every_registered_template_has_a_section_in_the_templates_reference():
+    """
+    The templates reference has one section per registered template, so an agent looking for
+    what it may edit or add in a working directory finds every one.
+    """
+    text = (SKILL_REFERENCES_DIR / "templates.md").read_text(encoding="utf-8")
+    sections = set(re.findall(r"^## (\S+)$", text, flags=re.MULTILINE))
+
+    assert sections == {template.name for template in TEMPLATES.templates}
+
+
+def test_every_command_a_template_is_applied_by_exists():
+    """
+    The registry says which commands apply each template, and the reference prints them as
+    `opsmith <command>`, so each has to be a command the application answers to.
+    """
+    known = _command_paths()
+
+    for template in TEMPLATES.templates:
+        for command in template.applied_by:
+            assert command in known, f"{template.name} is applied by '{command}', not a command"

@@ -32,6 +32,7 @@ Every command accepts the global options below. With `--output json` a command w
 | `opsmith config` | Inspect and validate the deployment configuration, without touching a cloud. |
 | `opsmith dockerfile` | Check the Dockerfiles this repository declares. |
 | `opsmith env` | Inspect and create the deployment environments of this repository. |
+| `opsmith template` | Reconcile an edited template with a default Opsmith has changed since the edit. |
 
 ## Commands
 
@@ -255,6 +256,18 @@ Create a deployment configuration for this repository, without scanning it.
 |---|---|---|---|
 | `--app-name` | str | — | The name of the application. Asked for when it is not given. |
 
+### opsmith paths
+
+Show what each file under .opsmith/ is, and whether it may be edited.
+
+**Needs:** nothing - it runs on a machine with neither docker nor terraform installed.
+
+**Result:** [`PathsResult`](#pathsresult).
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `--env` | str | — | Only this environment's files, or 'global' for the shared registry. Every environment's when left out. |
+
 ### opsmith release
 
 Build the current code and deploy it to an environment.
@@ -309,6 +322,45 @@ Identifies services, their languages, types, and frameworks.
 |---|---|---|---|
 | `--rescan` | boolean | `false` | Re-scan a repository that already has a configuration, instead of leaving it alone. |
 | `--accept-detected` | boolean | `false` | Take the detected services and dependencies as they are, without opening an editor to review each one. |
+
+### opsmith template diff
+
+Show how a template file differs from Opsmith's default, and what Opsmith changed.
+
+**Needs:** nothing - it runs on a machine with neither docker nor terraform installed.
+
+**Result:** [`TemplateDiffResult`](#templatediffresult).
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `path` (argument) | str | required | The file, relative to the environment's directory, such as virtual_machine/main.tf. Under --env global, such as AWS-us-east-1/container_registry/main.tf. |
+| `--env` | str | required | The environment the file belongs to, or 'global' for the shared registry. |
+
+### opsmith template merge
+
+Merge Opsmith's change to a default into your edited copy, with git merge-file.
+
+**Needs:** `git`.
+
+**Result:** [`TemplateMergeResult`](#templatemergeresult).
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `path` (argument) | str | required | The file, relative to the environment's directory, such as virtual_machine/main.tf. Under --env global, such as AWS-us-east-1/container_registry/main.tf. |
+| `--env` | str | required | The environment the file belongs to, or 'global' for the shared registry. |
+
+### opsmith template resolve
+
+Accept an edited template as it stands, against Opsmith's current default.
+
+**Needs:** nothing - it runs on a machine with neither docker nor terraform installed.
+
+**Result:** [`TemplateResolveResult`](#templateresolveresult).
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `path` (argument) | str | required | The file, relative to the environment's directory, such as virtual_machine/main.tf. Under --env global, such as AWS-us-east-1/container_registry/main.tf. |
+| `--env` | str | required | The environment the file belongs to, or 'global' for the shared registry. |
 
 ### opsmith update
 
@@ -559,6 +611,17 @@ What `opsmith init` created.
 | `app_name_slug` | string | yes |  | The slug the name was reduced to. |
 | `config_path` | string | yes |  | The configuration file that was written. |
 
+## PathsResult
+
+What every path under `.opsmith/` is, and what each file of an environment is.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `notices` | Notice[] | no |  | What the run told the user while it worked. |
+| `next_steps` | string[] | no |  | What the user or the driver should do next. |
+| `patterns` | Ownership[] | yes |  | Every ownership rule, in the order they are tried: the first match wins. |
+| `files` | OwnedFile[] | no |  | Each file under the environment directories asked about. |
+
 ## ReleaseResult
 
 What `opsmith release` built and deployed.
@@ -607,6 +670,51 @@ What `opsmith setup` detected and wrote.
 | `dockerfiles` | string[] | no |  | The Dockerfiles written, one per service that needs one. |
 | `infra_deps` | InfrastructureDependency[] | no |  | The infrastructure dependencies the run confirmed. |
 | `config_path` | string | yes |  | The configuration file that was written. |
+
+## TemplateDiffResult
+
+How an environment's copy of a template differs from Opsmith's default.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `notices` | Notice[] | no |  | What the run told the user while it worked. |
+| `next_steps` | string[] | no |  | What the user or the driver should do next. |
+| `environment` | string | yes |  | The environment, or 'global'. |
+| `path` | string | yes |  | The file, relative to the environment's directory. |
+| `template` | string | yes |  | Its path in the template tree. |
+| `state` | string | yes |  | Whether it is untouched, edited, or in conflict with a changed default. |
+| `file` | string | yes |  | Where the file is. |
+| `base` | string | null | no | `None` | Where the copy of the default its edit started from is, when one was kept. |
+| `default` | string | yes |  | Where Opsmith's current default is. |
+| `changes` | string | yes |  | The unified diff from the file to the current default; empty when they hold the same text. |
+| `upstream` | string | null | no | `None` | What Opsmith changed: the unified diff from the default the edit started from to the current one. None when no copy of that base was kept. |
+
+## TemplateMergeResult
+
+What merging Opsmith's change into an edited template left behind.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `notices` | Notice[] | no |  | What the run told the user while it worked. |
+| `next_steps` | string[] | no |  | What the user or the driver should do next. |
+| `environment` | string | yes |  | The environment, or 'global'. |
+| `path` | string | yes |  | The file, relative to the environment's directory. |
+| `resolved` | boolean | yes |  | Whether the merge was clean and passed the checks, and was recorded as resolved. |
+| `conflicts` | integer | yes |  | How many conflicts the merge left in the file, marked for a person. |
+| `issues` | TemplateIssue[] | no |  | Why a clean merge was not recorded: what the checks found in it. |
+
+## TemplateResolveResult
+
+What accepting an edited template against the current default did.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `notices` | Notice[] | no |  | What the run told the user while it worked. |
+| `next_steps` | string[] | no |  | What the user or the driver should do next. |
+| `environment` | string | yes |  | The environment, or 'global'. |
+| `path` | string | yes |  | The file, relative to the environment's directory. |
+| `state` | string | yes |  | What the file was before it was resolved. |
+| `resolved` | boolean | yes |  | Whether the current default was recorded as the file's base. False for an untouched file, which already follows the default and has nothing to resolve. |
 
 ## UpdateResult
 
@@ -831,6 +939,35 @@ module - an import this way round closes that circle, the other way round does n
 | `message` | string | yes |  | What the run said, in plain text. |
 | `details` | any | null | no | `None` | Machine-readable context the notice carried, when it carried any. |
 
+## OwnedFile
+
+One file under an environment's directory, and what it is.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `path` | string | yes |  | Its path relative to the repository. |
+| `environment` | string | yes |  | The environment it belongs to, or 'global'. |
+| `environment_path` | string | yes |  | Its path relative to the environment's directory: the path the 'opsmith template' commands take. |
+| `category` | string | yes |  | What it is. |
+| `editable_by_agents` | boolean | yes |  | Whether a person or an agent may edit it. |
+| `extension` | boolean | no | `False` | Whether it is an extension file a person added. |
+| `template` | string | null | no | `None` | For a template file, its path in the template tree. |
+| `state` | string | null | no | `None` | For a template file, whether it is untouched, edited, in conflict with a changed default, or orphaned by a template Opsmith no longer ships. For a rendered file, untouched or edited. |
+| `outdated` | boolean | no | `False` | Whether it is untouched and its default has changed, so the next run that uses it will replace or remove it. |
+
+## Ownership
+
+One rule: the paths a pattern matches, and what they are.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `pattern` | string | yes |  | The paths the rule covers, relative to the repository: '*' within one directory, '**' across any number of them. |
+| `category` | string | yes |  | What the paths are. |
+| `editable_by_agents` | boolean | yes |  | Whether a person or an agent may edit them. |
+| `description` | string | yes |  | What the paths hold, in one or two sentences. |
+| `extension` | boolean | no | `False` | Whether the paths are extension files: added by a person beside Opsmith's own files and merged by the tool itself, so they never conflict with an upgrade. |
+| `tracked` | boolean | no | `False` | Whether the category is decided by the working directory's manifest and the template tree rather than by the pattern, which then only says where such files can be. |
+
 ## PlannedQuestion
 
 One answer a run is going to need, described for somebody who has not run it yet.
@@ -928,6 +1065,15 @@ Whether a service is reachable from outside is decided by its `routes`, not by i
 the type says what kind of process it is.
 
 One of: `WEB_SERVICE`, `WORKER`, `STATIC_SITE`
+
+## TemplateIssue
+
+One reason a file cannot be accepted as it is.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `path` | string | yes |  | The file the problem is in. |
+| `message` | string | yes |  | What is wrong with it. |
 
 ## VolumeMount
 

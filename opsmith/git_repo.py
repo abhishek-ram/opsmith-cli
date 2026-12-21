@@ -3,9 +3,9 @@ import tarfile
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, ContextManager, Iterator, List, Optional, Protocol
+from typing import Any, ContextManager, Iterator, List, Optional, Protocol, Tuple
 
-from opsmith.core.errors import GitNotAvailable, NotAGitRepository
+from opsmith.core.errors import GitNotAvailable, InvalidArgument, NotAGitRepository
 from opsmith.core.events import STEP_BUILD, STEP_SETUP, EventSink, resolve_sink
 
 
@@ -49,6 +49,10 @@ class Repository(Protocol):
     def uncommitted_changes(self, excluding: Optional[Path] = None) -> List[str]: ...
 
     def ensure_gitignore(self): ...
+
+    def merge_file(
+        self, current: Path, base: Path, other: Path, labels: Tuple[str, str, str]
+    ) -> int: ...
 
 
 class GitRepo:
@@ -179,6 +183,48 @@ class GitRepo:
                 index += 1
 
         return changed
+
+    def merge_file(
+        self, current: Path, base: Path, other: Path, labels: Tuple[str, str, str]
+    ) -> int:
+        """
+        Merges into a file the change between two others, as ``git merge-file`` does.
+
+        The merge is written into ``current``. Where both sides changed the same lines, the file
+        is left holding conflict markers, labelled with ``labels``.
+
+        :param current: The file to merge into: the edited one.
+        :param base: The version both sides started from.
+        :param other: The version whose change is brought in.
+        :param labels: What the markers call ``current``, ``base`` and ``other``.
+        :return: How many conflicts the merge left, which is 0 when it merged cleanly. git counts
+            no further than 127.
+        :raises InvalidArgument: git could not merge the files at all.
+        """
+        arguments = []
+        for label in labels:
+            arguments += ["-L", label]
+        arguments += [str(current), str(base), str(other)]
+
+        with self._reporting_a_missing_git():
+            try:
+                self.repo.git.merge_file(*arguments)
+            except self._git.exc.GitCommandError as err:
+                # merge-file exits with the number of conflicts, and negatively on an error.
+                if isinstance(err.status, int) and 0 < err.status < 128:
+                    return err.status
+                raise InvalidArgument(
+                    f"git could not merge {current}.",
+                    hint=(
+                        "Merge the file by hand, using the base and the new default as the"
+                        " other two sides, then run 'opsmith template resolve'."
+                    ),
+                    details={
+                        "file": str(current),
+                        "problem": str(err.stderr or err).strip().splitlines()[-1:],
+                    },
+                ) from err
+        return 0
 
     @contextmanager
     def git_archive_context(self):

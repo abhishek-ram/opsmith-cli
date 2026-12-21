@@ -99,26 +99,50 @@ class TemplateDrift(OpsmithError):
 
     code: ClassVar[str] = "TEMPLATE_DRIFT"
 
-    def __init__(self, working_dir: str, conflicts: List[Dict[str, Any]]):
+    def __init__(
+        self,
+        working_dir: str,
+        conflicts: List[Dict[str, Any]],
+        environment: Optional[str] = None,
+    ):
         """
         :param working_dir: The working directory the conflicts are in.
         :param conflicts: One entry per conflicting file: ``path`` (relative to the working
-            directory), ``template`` (its path in the template tree), ``base`` (the path of the
-            copy of the default it was edited from, or None when none was captured) and
-            ``default`` (the path of the new default in the installed package).
+            directory), ``environment_path`` (relative to the environment's directory, which is
+            the path the ``opsmith template`` commands take, or None outside one), ``template``
+            (its path in the template tree), ``base`` (the path of the copy of the default it
+            was edited from, or None when none was captured) and ``default`` (the path of the new
+            default in the installed package).
+        :param environment: The environment the working directory belongs to, or None when it is
+            in no environment's directory. ``global`` for the shared directory.
         """
         paths = ", ".join(conflict["path"] for conflict in conflicts)
+        first_path = conflicts[0].get("environment_path") if conflicts else None
+        if environment is not None and first_path is not None:
+            hint = (
+                f"See what changed with 'opsmith template diff {first_path} --env {environment}',"
+                f" then bring Opsmith's change in with 'opsmith template merge {first_path} --env"
+                f" {environment}' - or merge by hand and accept it with 'opsmith template resolve"
+                f" {first_path} --env {environment}'. Do the same for every file the details"
+                " name. Or delete a file to take Opsmith's new default instead."
+            )
+        else:
+            hint = (
+                "Merge Opsmith's change into each file by hand, comparing the base and the new"
+                " default named in the details, and run again. Or delete the file to take"
+                " Opsmith's new default instead."
+            )
         super().__init__(
             message=(
                 f"Opsmith's default changed for {len(conflicts)} edited file(s) in"
                 f" {working_dir}: {paths}."
             ),
-            hint=(
-                "Merge Opsmith's change into each file by hand, comparing the base and the new"
-                " default named in the details, and run again. Or delete the file to take"
-                " Opsmith's new default instead."
-            ),
-            details={"working_dir": working_dir, "conflicts": conflicts},
+            hint=hint,
+            details={
+                "working_dir": working_dir,
+                "environment": environment,
+                "conflicts": conflicts,
+            },
         )
 
 

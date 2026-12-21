@@ -405,7 +405,7 @@ The command goes after `--`, so its own flags are not read as Opsmith's.
 
 Do not reach for these; they do not exist yet, and a command that does not exist is an exit 2:
 
-- There is no template or override mechanism, and no `opsmith template ...`.
+- There is no compose override file and no playbook hooks.
 - There are no recipes for deploying packaged applications such as Odoo.
 - There is no MCP server. Drive the CLI through your shell.
 <!-- opsmith:future-end -->
@@ -422,3 +422,6 @@ Do not reach for these; they do not exist yet, and a command that does not exist
   a configuration change, changing a value that is set, a failure.
 - [references/ownership.md](references/ownership.md) — what is yours, what is Opsmith's, and what
   never enters the repository.
+- [references/templates.md](references/templates.md) — every template Opsmith copies into a
+  working directory: what it is passed, what is read back from it, and what you may add beside
+  it. Generated from the template registry.
