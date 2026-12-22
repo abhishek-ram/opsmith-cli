@@ -5,6 +5,19 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Moving Terraform state to an S3 bucket still failed in 1.1.1.** `terraform state push` stored
+  the resources under a new lineage, at serial 1, so the check that reads the copy back refused
+  it. Opsmith now stores the local state file in the bucket itself, byte for byte, with a
+  create-only write that never replaces an object. It then reads the copy back, renames the
+  local file and writes the module's backend file; no Terraform runs during the move. A move
+  that failed under 1.1.0 or 1.1.1 left the local state as it was. If 1.1.1 left a copy with
+  another lineage in the bucket, the next move stops with `STATE_CONFLICT` and names it: delete
+  that object's versions and run the command again.
+
 ## [1.1.1] - 2026-12-22
 
 ### Fixed

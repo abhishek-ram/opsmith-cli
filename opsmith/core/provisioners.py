@@ -50,8 +50,6 @@ class TerraformRunner(Protocol):
 
     def get_output(self) -> Dict[str, Any]: ...
 
-    def push_state(self): ...
-
 
 class AnsibleRunner(Protocol):
     """What a strategy actually uses an ansible provisioner for. See :class:`TerraformRunner`."""

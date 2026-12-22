@@ -33,7 +33,7 @@ from typing import (
 from pydantic import BaseModel, Field
 
 from opsmith.core.errors import InvalidArgument, StateConflict
-from opsmith.core.templates import BASE_DIR
+from opsmith.core.templates import BASE_DIR, check_rendered, write_rendered
 
 if TYPE_CHECKING:
     from opsmith.types import DeploymentConfig
@@ -257,6 +257,17 @@ class StateBackend(Protocol):
         """
         ...
 
+    def create_state(self, module_key: str, text: str) -> bool:
+        """
+        Stores a module's state file under its key, byte for byte, only when the key holds
+        nothing: the write is refused by the bucket itself rather than replace an object.
+
+        :param module_key: The module's key.
+        :param text: The state file as Terraform wrote it, lineage and serial included.
+        :return: Whether it was stored; False when the key already held an object.
+        """
+        ...
+
     def delete(self, module_keys: List[str]) -> None:
         """
         Deletes the current state of each module. Versioning keeps the previous objects.
@@ -369,6 +380,31 @@ def backend_file_text(backend_type: str) -> str:
         f'  backend "{backend_type}" {{}}\n'
         "}\n"
     )
+
+
+def write_backend_file(working_dir: Path, backend_type: str):
+    """
+    Writes the file that tells Terraform a working directory's state is in the bucket, and
+    records it so an edit to it is refused. A file that already says so is left alone.
+
+    :param working_dir: A Terraform working directory.
+    :param backend_type: Terraform's name for the backend, ``s3`` or ``gcs``.
+    :raises TemplateInvalid: The file was edited by hand.
+    """
+    check_rendered(
+        working_dir,
+        BACKEND_FILE,
+        hint=(
+            f"Delete {BACKEND_FILE} and run the command again: Opsmith writes it. A backend of"
+            " your own goes in a .tf file of your own, and Opsmith then leaves the directory's"
+            " state where that file says."
+        ),
+    )
+    text = backend_file_text(backend_type)
+    path = working_dir / BACKEND_FILE
+    if path.is_file() and path.read_text(encoding="utf-8") == text:
+        return
+    write_rendered(working_dir, BACKEND_FILE, text)
 
 
 def _terraform_blocks(text: str) -> List[str]:
@@ -589,6 +625,17 @@ class StateBinding:
         self.check_claim()
         return self.backend.holds_any(environment_prefix(self.app_slug, environment_name))
 
+    def create_state(self, working_dir: Path, text: str) -> bool:
+        """
+        Stores a working directory's local state file under its key, only when the key holds
+        nothing.
+
+        :param working_dir: A bound working directory.
+        :param text: Its state file.
+        :return: Whether it was stored; False when the key already held an object.
+        """
+        return self.backend.create_state(self.module_key(working_dir), text)
+
     def delete(self, working_dirs: Sequence[Path]):
         """
         Deletes the state of exactly these working directories. Versioning keeps the previous
@@ -601,18 +648,6 @@ class StateBinding:
             self.backend.delete(keys)
 
 
-class StatePusher(Protocol):
-    """What the move asks of a Terraform provisioner: to push a local state to the bucket."""
-
-    def push_state(self): ...
-
-
-class TerraformFactory(Protocol):
-    """Where the move gets a provisioner for a working directory."""
-
-    def terraform(self, working_dir: Path, step: str = ...) -> StatePusher: ...
-
-
 def local_state_dirs(environments_dir: Path, names: Sequence[str]) -> List[Path]:
     """
     Finds the working directories that still keep their state in a local file.
@@ -620,9 +655,10 @@ def local_state_dirs(environments_dir: Path, names: Sequence[str]) -> List[Path]
     :param environments_dir: The ``.opsmith/environments`` directory.
     :param names: The directories under it to look in, such as ``prod`` and
         ``global/AWS-us-east-1``.
-    :return: Every working directory below them holding a ``terraform.tfstate``, except those
-        that declare a backend of their own. Terraform's and Opsmith's own directories are not
-        looked in: the file of that name inside ``.terraform/`` is the backend's configuration.
+    :return: Every working directory below them holding a ``terraform.tfstate``, a module someone
+        added beside Opsmith's included, except those that declare a backend of their own.
+        Terraform's and Opsmith's own directories are not looked in: the file of that name inside
+        ``.terraform/`` is the backend's configuration.
     """
     found: List[Path] = []
     for name in names:
@@ -639,23 +675,23 @@ def local_state_dirs(environments_dir: Path, names: Sequence[str]) -> List[Path]
     return found
 
 
-def move_local_state(
-    binding: StateBinding, provisioners: TerraformFactory, working_dirs: Sequence[Path], step: str
-) -> List[Path]:
+def move_local_state(binding: StateBinding, working_dirs: Sequence[Path]) -> List[Path]:
     """
     Moves the state of working directories from their local files to the bucket.
 
     What each directory comes to is decided for all of them before anything changes, so a
     conflict in one stops the move with none of them touched. A state with resources that the
-    bucket does not hold is pushed, and read back to be sure it arrived; every local file is then
-    renamed to :data:`MOVED_STATE_FILE`, which keeps it as a backup and stops the next run moving
-    it again.
+    bucket does not hold is stored under its key byte for byte, and read back to be sure it
+    arrived with its lineage and serial. ``terraform state push`` is not used: to an S3 backend it
+    writes the resources under a new lineage and serial 1, and the next run could then tell that
+    copy from the local one only as a conflict. Every local file is then renamed to
+    :data:`MOVED_STATE_FILE`, which keeps it as a backup and stops the next run moving it again,
+    and the directory is given its backend file, so a ``terraform`` typed in it is told to
+    initialize rather than plan from no state at all.
 
     :param binding: The bucket to move to.
-    :param provisioners: Where the provisioner that pushes a state comes from.
     :param working_dirs: The directories holding a local ``terraform.tfstate``.
-    :param step: The step the pushes report under.
-    :return: The directories whose state was pushed.
+    :return: The directories whose state was stored.
     :raises StateConflict: A local copy and the bucket's differ in a way only a person can settle.
     """
     planned: List[Tuple[Path, StateMove, StateSnapshot]] = []
@@ -688,13 +724,17 @@ def move_local_state(
     for working_dir, move, local in planned:
         if move is StateMove.PUSH:
             binding.ready_for_writes()
-            provisioners.terraform(working_dir, step=step).push_state()
+            text = (working_dir / STATE_FILE).read_text(encoding="utf-8")
+            stored = binding.create_state(working_dir, text)
             arrived = binding.snapshot(working_dir)
             if arrived is None or arrived.lineage != local.lineage or arrived.serial < local.serial:
                 raise StateConflict(
-                    f"The Terraform state of {working_dir} was pushed to the state bucket, but the"
-                    " bucket does not hold it. The local file was kept.",
-                    hint="Run the command again. If it stops here again, check the bucket's copy.",
+                    f"The Terraform state of {working_dir} was not stored in the state bucket:"
+                    " the bucket's copy is not this one. The local file was kept.",
+                    hint=(
+                        "Compare the two copies and keep the one that matches what exists in the"
+                        " cloud. Opsmith never overwrites a state it cannot account for."
+                    ),
                     details={
                         "working_dir": str(working_dir),
                         "key": binding.module_key(working_dir),
@@ -702,6 +742,8 @@ def move_local_state(
                         "bucket": arrived.describe() if arrived else None,
                     },
                 )
-            pushed.append(working_dir)
+            if stored:
+                pushed.append(working_dir)
         (working_dir / STATE_FILE).replace(working_dir / MOVED_STATE_FILE)
+        write_backend_file(working_dir, binding.backend_type)
     return pushed

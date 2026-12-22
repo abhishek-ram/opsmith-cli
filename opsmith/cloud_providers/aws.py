@@ -176,6 +176,10 @@ _CREDENTIAL_ERROR_CODES = {
 #: The error codes that mean an object, or the bucket holding it, is not there.
 _MISSING_CODES = {"NoSuchKey", "NoSuchBucket", "404", "NotFound"}
 
+#: What S3 answers a create-only write to a key that holds an object, or that another write to
+#: it is racing.
+_TAKEN_CODES = {"PreconditionFailed", "412", "ConditionalRequestConflict", "409"}
+
 #: The actions the state bucket needs, for the hint when one is refused.
 STATE_BUCKET_ACTIONS = (
     "s3:CreateBucket, s3:GetBucketLocation, s3:PutBucketVersioning,"
@@ -475,6 +479,33 @@ class S3StateBackend:
                 Body=claim.model_dump_json(indent=2).encode("utf-8"),
                 ContentType="application/json",
             )
+
+    def create_state(self, module_key: str, text: str) -> bool:
+        """
+        Stores a module's state file under its key, only when the key holds nothing:
+        ``IfNoneMatch`` has S3 refuse the write rather than replace an object. It is stored as
+        Terraform's S3 backend stores one, encrypted and as JSON.
+
+        :param module_key: The module's key.
+        :param text: The state file.
+        :return: Whether it was stored; False when the key already held an object.
+        """
+        client = self._s3()
+        with state_bucket_errors(self.bucket, f"write {module_key}"):
+            try:
+                client.put_object(
+                    Bucket=self.bucket,
+                    Key=module_key,
+                    Body=text.encode("utf-8"),
+                    ContentType="application/json",
+                    ServerSideEncryption="AES256",
+                    IfNoneMatch="*",
+                )
+            except ClientError as e:
+                if _error_code(e) in _TAKEN_CODES:
+                    return False
+                raise
+        return True
 
     def delete(self, module_keys: List[str]) -> None:
         """

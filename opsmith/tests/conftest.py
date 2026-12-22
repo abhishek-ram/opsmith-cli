@@ -486,6 +486,14 @@ class FakeStateBackend:
         self.calls.append("write_claim")
         self.claims[app_slug] = claim
 
+    def create_state(self, module_key: str, text: str) -> bool:
+        """Stores a state file's snapshot under a key that holds none, as a create-only write."""
+        self.calls.append(f"create_state:{module_key}")
+        if module_key in self.objects:
+            return False
+        self.objects[module_key] = StateSnapshot.from_json(text, module_key)
+        return True
+
     def delete(self, module_keys: List[str]):
         """Deletes exactly the keys given."""
         self.calls.append("delete")
@@ -639,16 +647,6 @@ class FakeTerraformProvisioner(FakeProvisioner):
         """Returns the outputs scripted for this working directory."""
         self._record("get_output")
         return dict(self.outputs)
-
-    def push_state(self):
-        """Puts the local state file's snapshot into the bucket, as ``terraform state push`` does."""
-        self._record("push_state")
-        assert self.state is not None, "Only a bound directory is pushed."
-        self.state.ready_for_writes()
-        backend = self.state.backend
-        assert isinstance(backend, FakeStateBackend)
-        local = StateSnapshot.read(self.working_dir / STATE_FILE)
-        backend.objects[self.state.module_key(self.working_dir)] = local
 
 
 #: What a playbook is scripted to return: its outputs, or a function of the extra vars it was

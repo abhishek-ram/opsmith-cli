@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 from botocore.exceptions import ClientError
-from google.api_core.exceptions import Conflict, NotFound
+from google.api_core.exceptions import Conflict, NotFound, PreconditionFailed
 
 from opsmith.cloud_providers.aws import AWSProvider, S3StateBackend
 from opsmith.cloud_providers.gcp import GCPProvider, GCSStateBackend
@@ -246,6 +246,8 @@ class FakeS3:
         self.buckets: Dict[str, Dict[str, Any]] = {}
         self.foreign: set = set()
         self.calls: List[str] = []
+        #: The arguments of the write that stored each object, beyond its bucket, key and body.
+        self.stored_with: Dict[str, Dict[str, Any]] = {}
 
     def head_bucket(self, Bucket: str):
         self.calls.append("head_bucket")
@@ -301,9 +303,13 @@ class FakeS3:
         body.__enter__.return_value.read.return_value = objects[Key]
         return {"Body": body}
 
-    def put_object(self, Bucket: str, Key: str, Body: bytes, ContentType: str):
+    def put_object(self, Bucket: str, Key: str, Body: bytes, **arguments: Any):
         self.calls.append("put_object")
-        self._objects(Bucket, "PutObject")[Key] = Body
+        objects = self._objects(Bucket, "PutObject")
+        if arguments.get("IfNoneMatch") == "*" and Key in objects:
+            raise _client_error("PreconditionFailed", 412, "PutObject")
+        objects[Key] = Body
+        self.stored_with[Key] = arguments
 
     def list_objects_v2(self, Bucket: str, Prefix: str, MaxKeys: int):
         self.calls.append("list_objects_v2")
@@ -471,6 +477,30 @@ def test_s3_snapshots_claims_and_deletes_round_trip(s3: FakeS3):
     assert cdn_key in objects
 
 
+def test_s3_stores_a_moved_state_as_it_is_and_never_over_an_object(s3: FakeS3):
+    """
+    A moved state is stored byte for byte, so its lineage and serial arrive with it, encrypted
+    and as JSON as Terraform stores one. The write is create-only: a key that holds an object is
+    left as it is, and the write says so rather than failing.
+    """
+    backend = _s3_backend()
+    backend.ensure()
+    objects = s3.buckets["opsmith-myapp-123456789012"]["objects"]
+    key = "myapp/tfstate/prod/virtual_machine/terraform.tfstate"
+    moved = state_json(lineage="lineage-local", serial=14)
+
+    assert backend.create_state(key, moved) is True
+    assert backend.create_state(key, state_json(lineage="another", serial=1)) is False
+
+    assert objects[key] == moved.encode()
+    assert backend.snapshot(key) == StateSnapshot(lineage="lineage-local", serial=14, resources=1)
+    assert s3.stored_with[key] == {
+        "ContentType": "application/json",
+        "ServerSideEncryption": "AES256",
+        "IfNoneMatch": "*",
+    }
+
+
 def test_the_aws_provider_offers_the_recorded_bucket_over_the_derived_one():
     """
     The backend is keyed by provider and account. An entry in state_buckets names the bucket
@@ -508,7 +538,11 @@ class FakeBlob:
             raise NotFound(self.name)
         return self.store[self.name]
 
-    def upload_from_string(self, data: str, content_type: str):
+    def upload_from_string(
+        self, data: str, content_type: str, if_generation_match: Optional[int] = None
+    ):
+        if if_generation_match == 0 and self.name in self.store:
+            raise PreconditionFailed(self.name)
         self.store[self.name] = data
 
     def delete(self):
@@ -627,6 +661,24 @@ def test_gcs_keeps_state_at_the_prefix_terraform_uses(gcs: FakeStorageClient):
 
     backend.delete([key])
     assert objects == {}
+
+
+def test_gcs_stores_a_moved_state_only_where_there_is_none(gcs: FakeStorageClient):
+    """
+    As on S3, a moved state is stored as it is, at the object the GCS backend reads, and a
+    create-only write leaves a live object where it is.
+    """
+    backend = _gcs_backend()
+    backend.ensure()
+    objects = gcs.created["opsmith-myapp-my-project"]["objects"]
+    key = "myapp/tfstate/prod/virtual_machine/terraform.tfstate"
+    moved = state_json(lineage="lineage-local", serial=14)
+
+    assert backend.create_state(key, moved) is True
+    assert backend.create_state(key, state_json(lineage="another", serial=1)) is False
+
+    assert objects["myapp/tfstate/prod/virtual_machine/default.tfstate"] == moved
+    assert backend.snapshot(key) == StateSnapshot(lineage="lineage-local", serial=14, resources=1)
 
 
 def test_gcs_reads_of_a_missing_bucket_find_nothing(gcs: FakeStorageClient):

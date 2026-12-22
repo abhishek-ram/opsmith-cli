@@ -268,7 +268,7 @@ def prepare_state(
     # older Opsmith wrote.
     ctx.git_repo.ensure_gitignore()
     with ctx.events.waiting(STEP_STATE, "Moving Terraform state to the state bucket"):
-        pushed = move_local_state(binding, ctx.provisioner_factory, working_dirs, STEP_STATE)
+        pushed = move_local_state(binding, working_dirs)
     bucket = binding.backend.entry().bucket
 
     def shown(path: Path) -> str:

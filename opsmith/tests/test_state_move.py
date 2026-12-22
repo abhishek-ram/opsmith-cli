@@ -25,6 +25,7 @@ from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import InvalidArgument, StateConflict
 from opsmith.core.questions import Question
 from opsmith.core.state_backend import (
+    BACKEND_FILE,
     MOVED_STATE_FILE,
     STATE_FILE,
     AppClaim,
@@ -241,11 +242,15 @@ def binding(ctx, deployment_config, environments, bucket) -> StateBinding:
 def test_a_state_the_bucket_does_not_hold_is_pushed_and_kept_as_a_backup(
     ctx, binding, bucket, environments
 ):
-    """The state is pushed, found in the bucket, and the local file renamed rather than deleted."""
+    """
+    The state is stored under its key as it is, its lineage and serial with it, and found there;
+    the local file is renamed rather than deleted, and the directory given its backend file, so
+    a terraform typed in it asks to be initialized rather than planning from no state.
+    """
     vm = module_dirs(environments)["vm"]
     local_state(vm)
 
-    pushed = move_local_state(binding, ctx.provisioner_factory, [vm], "state")
+    pushed = move_local_state(binding, [vm])
 
     assert pushed == [vm]
     assert bucket.objects[binding.module_key(vm)] == StateSnapshot(
@@ -253,6 +258,7 @@ def test_a_state_the_bucket_does_not_hold_is_pushed_and_kept_as_a_backup(
     )
     assert not (vm / STATE_FILE).exists()
     assert (vm / MOVED_STATE_FILE).exists()
+    assert (vm / BACKEND_FILE).exists()
 
 
 def test_a_state_with_nothing_in_it_is_renamed_without_reaching_the_bucket(
@@ -262,7 +268,7 @@ def test_a_state_with_nothing_in_it_is_renamed_without_reaching_the_bucket(
     vm = module_dirs(environments)["vm"]
     local_state(vm, resources=0)
 
-    assert move_local_state(binding, ctx.provisioner_factory, [vm], "state") == []
+    assert move_local_state(binding, [vm]) == []
 
     assert bucket.exists is False
     assert (vm / MOVED_STATE_FILE).exists()
@@ -280,7 +286,7 @@ def test_an_interrupted_move_is_finished_by_renaming(ctx, binding, bucket, envir
         lineage="lineage-a", serial=6, resources=1
     )
 
-    assert move_local_state(binding, ctx.provisioner_factory, [vm], "state") == []
+    assert move_local_state(binding, [vm]) == []
 
     assert ctx.provisioner_factory.actions() == []
     assert (vm / MOVED_STATE_FILE).exists()
@@ -308,13 +314,40 @@ def test_a_conflict_in_one_directory_moves_none_of_them(
     )
 
     with pytest.raises(StateConflict) as raised:
-        move_local_state(binding, ctx.provisioner_factory, [dirs["registry"], dirs["vm"]], "state")
+        move_local_state(binding, [dirs["registry"], dirs["vm"]])
 
     assert raised.value.details["local"]["serial"] == 4
     assert raised.value.details["bucket"]["lineage"] == lineage
-    assert ctx.provisioner_factory.actions() == []
+    assert not any(call.startswith("create_state") for call in bucket.calls)
     assert (dirs["registry"] / STATE_FILE).exists()
     assert (dirs["vm"] / STATE_FILE).exists()
+
+
+def test_a_key_another_state_took_since_is_never_written_over(
+    ctx, binding, bucket, environments, monkeypatch
+):
+    """
+    The bucket holding nothing is decided before the write, and the write is create-only: a
+    state stored under the key in between is not replaced, and the move stops with both copies
+    named, the local file kept and the directory without a backend file.
+    """
+    vm = module_dirs(environments)["vm"]
+    local_state(vm, lineage="lineage-a", serial=4)
+    key = binding.module_key(vm)
+
+    def taken_meanwhile(module_key: str, text: str) -> bool:
+        bucket.objects[module_key] = StateSnapshot(lineage="lineage-b", serial=1, resources=1)
+        return False
+
+    monkeypatch.setattr(bucket, "create_state", taken_meanwhile)
+
+    with pytest.raises(StateConflict) as raised:
+        move_local_state(binding, [vm])
+
+    assert bucket.objects[key].lineage == "lineage-b"
+    assert raised.value.details["bucket"]["lineage"] == "lineage-b"
+    assert (vm / STATE_FILE).exists()
+    assert not (vm / BACKEND_FILE).exists()
 
 
 # --- the move, by command --------------------------------------------------------------------
@@ -345,6 +378,28 @@ def test_the_first_release_moves_every_module_and_the_region_registry(
     assert any("state bucket" in notice.message for notice in result.notices)
     assert deployment_config.app_id is not None
     assert bucket.claims["acme-app"].app_id == deployment_config.app_id
+
+
+def test_a_module_someone_added_beside_opsmiths_is_moved_too(
+    ctx, deployment_config, environments, bucket
+):
+    """
+    A Terraform module a person added under the environment's directory has its state moved
+    with Opsmith's own, its lineage and serial kept, so nothing of the environment is left on
+    one machine.
+    """
+    their_module = environments / "prod" / "rds"
+    local_state(their_module, lineage="their-lineage", serial=14, resources=5)
+
+    operations.release(ctx, deployment_config, "prod")
+
+    binding = ctx.provisioner_factory.state
+    assert binding is not None
+    assert bucket.objects[binding.module_key(their_module)] == StateSnapshot(
+        lineage="their-lineage", serial=14, resources=5
+    )
+    assert (their_module / MOVED_STATE_FILE).exists()
+    assert (their_module / BACKEND_FILE).exists()
 
 
 def test_a_release_that_moved_state_ends_with_a_commit_step(

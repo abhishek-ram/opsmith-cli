@@ -299,11 +299,12 @@ through `state_backend(app_slug, recorded)` (`S3StateBackend` in `aws.py`, `GCSS
 runs Terraform calls `prepare_state` in `core/operations.py`, which binds a `StateBinding` on the
 factory with `bind_state`, checks the Terraform version (1.10, for `use_lockfile`) and the claim,
 and moves any local `terraform.tfstate` there first (`move_local_state`: decide every directory,
-then `state push` and rename to `.migrated`). The push runs from a scratch directory holding only
-the backend file, because `init` beside a local state offers to migrate it, even with
-`-reconfigure`, and cannot ask under `-input=false`. The factory hands the binding to every working
-directory under `.opsmith/environments/`, so a plugin strategy's directories are bound too. The
-provisioner then writes `opsmith_backend.tf` - only `backend "s3" {}`, since a region's registry
+then store the local file's bytes create-only, read them back, rename to `.migrated` and write the
+backend file). It is not `terraform state push`: to an S3 backend that rewrites the lineage and
+the serial, and `init` beside a local state offers to migrate it, even with `-reconfigure`, and
+cannot ask under `-input=false`. The factory hands the binding to every working directory under
+`.opsmith/environments/`, so a plugin strategy's directories are bound too. The provisioner then
+writes `opsmith_backend.tf` - only `backend "s3" {}`, since a region's registry
 directory is shared across accounts - and passes the bucket and the key on `init -reconfigure`,
 initializes before `destroy` and `get_output`, and maps a held lock to `STATE_LOCKED`. The binding
 reaches the cloud only when asked: the claim is read before the first read, and the bucket created,

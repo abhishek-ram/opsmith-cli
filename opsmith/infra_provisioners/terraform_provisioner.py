@@ -3,7 +3,6 @@
 import json
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
@@ -12,14 +11,12 @@ from pydantic import BaseModel, Field
 from opsmith.core.errors import StateConflict, StateLocked, TerraformFailed
 from opsmith.core.events import EventSink
 from opsmith.core.state_backend import (
-    BACKEND_FILE,
     MOVED_STATE_FILE,
     STATE_FILE,
     StateBinding,
-    backend_file_text,
     declares_backend,
+    write_backend_file,
 )
-from opsmith.core.templates import check_rendered, write_rendered
 from opsmith.infra_provisioners.base_provisioner import BaseInfrastructureProvisioner
 
 #: The file a reviewed plan is saved to, so what is applied is exactly what was reviewed.
@@ -120,20 +117,7 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         :param state: The bucket.
         :raises TemplateInvalid: The file was edited by hand.
         """
-        check_rendered(
-            self.working_dir,
-            BACKEND_FILE,
-            hint=(
-                f"Delete {BACKEND_FILE} and run the command again: Opsmith writes it. A backend of"
-                " your own goes in a .tf file of your own, and Opsmith then leaves the directory's"
-                " state where that file says."
-            ),
-        )
-        text = backend_file_text(state.backend_type)
-        path = self.working_dir / BACKEND_FILE
-        if path.is_file() and path.read_text(encoding="utf-8") == text:
-            return
-        write_rendered(self.working_dir, BACKEND_FILE, text)
+        write_backend_file(self.working_dir, state.backend_type)
 
     def _backend_arguments(self, state: StateBinding) -> List[str]:
         """
@@ -194,23 +178,19 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         )
 
     def _run_command(
-        self,
-        command: List[str],
-        env: Optional[Dict[str, str]] = None,
-        cwd: Optional[Path] = None,
+        self, command: List[str], env: Optional[Dict[str, str]] = None
     ) -> Dict[str, str]:
         """
         Runs a terraform command, telling a lock another run holds from any other failure.
 
         :param command: The argument vector to run.
         :param env: Extra environment variables for the process.
-        :param cwd: Where to run it, when not in the working directory.
         :return: What the base provisioner returns.
         :raises StateLocked: Another run holds the lock on the directory's state.
         :raises TerraformFailed: terraform is missing, or the command failed.
         """
         try:
-            return super()._run_command(command, env=env, cwd=cwd)
+            return super()._run_command(command, env=env)
         except TerraformFailed as error:
             tail = str(error.details.get("output_tail", ""))
             if LOCK_ERROR not in tail:
@@ -231,39 +211,6 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
                     "command": " ".join(command),
                 },
             )
-
-    def push_state(self):
-        """
-        Puts the directory's local state into its key in the bucket, and leaves the local file as
-        it was for the caller to rename.
-
-        The push runs from a scratch directory that holds only the backend file. In the working
-        directory itself, ``init`` would find the local ``terraform.tfstate`` beside the files
-        and, configuring a backend there for the first time, offer to migrate it, even with
-        ``-reconfigure``: a question that cannot be asked without input, and whose answer would
-        empty the local file. ``state push`` names the local file by its path instead, and
-        Terraform refuses it over another lineage or a later serial.
-
-        The working directory is given its backend file once the push has succeeded. So a
-        directory whose state did not move is left as it was found, and a ``terraform`` typed in
-        one whose state did is told to initialize, rather than planning from no state at all.
-
-        :raises TerraformFailed: terraform is missing, or the push failed.
-        """
-        state = self._bound_state()
-        assert state is not None, "Only a directory whose state goes in a bucket is pushed."
-        state.ready_for_writes()
-        local_state = (self.working_dir / STATE_FILE).resolve()
-        with tempfile.TemporaryDirectory(prefix="opsmith-state-push-") as scratch:
-            scratch_dir = Path(scratch)
-            (scratch_dir / BACKEND_FILE).write_text(
-                backend_file_text(state.backend_type), encoding="utf-8"
-            )
-            command = ["terraform", "init", "-input=false", "-no-color"]
-            command.extend(self._backend_arguments(state))
-            self._run_command(command, cwd=scratch_dir)
-            self._run_command(["terraform", "state", "push", str(local_state)], cwd=scratch_dir)
-        self._write_backend_file(state)
 
     def _declared_variables(self) -> Set[str]:
         """
