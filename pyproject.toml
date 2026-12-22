@@ -1,6 +1,6 @@
 [project]
 name = "opsmith-cli"
-version = "1.1.0"
+version = "1.1.1"
 description = "Opsmith is an AI devops engineer in your terminal"
 readme = {file = "README.md", content-type = "text/markdown"}
 classifiers = [
