@@ -284,6 +284,8 @@ This spec stops changing now that the phase has landed. Where the code departs f
 
 **`env create`'s refusals are `INVALID_ARGUMENT`** (exit 2), for an environment the bucket already holds and for the name `global` alike. The name is the thing to change. The first carries `environment` and `bucket` in its details.
 
+**The push runs from a scratch directory**, not from the module's own. `terraform init -reconfigure` beside a local `terraform.tfstate` configures the backend for the first time, and a first-time setup offers to migrate the local state, `-reconfigure` or not. With `-input=false`, Terraform cannot ask, and stops with "Can't ask approval for state migration when interactive input is disabled". So the push initializes a temporary directory that holds only the backend file, and runs `terraform state push` there, naming the module's local file by its path. The module's directory gets its `opsmith_backend.tf` only once the push has succeeded. Its next `init` finds no local state, because the file has been renamed, and so it asks nothing. The fakes never ran real Terraform, so this was found on the first real move. `test_terraform_backend.py` now records which files each command ran beside.
+
 **The bucket and the move report under their own event step, `state`** (`STEP_STATE` in `core/events.py`).
 
 **`STATE_LOCKED` carries the lock id in `details` and the `terraform force-unlock` command in its hint**, where a harness reads the next command, rather than both in `details`.

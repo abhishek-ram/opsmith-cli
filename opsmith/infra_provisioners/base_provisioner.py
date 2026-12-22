@@ -112,13 +112,17 @@ class BaseInfrastructureProvisioner:
         result.report(self.events, self.step, self.working_dir, self.command_name)
 
     def _run_command(
-        self, command: List[str], env: Optional[Dict[str, str]] = None
+        self,
+        command: List[str],
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[Path] = None,
     ) -> Dict[str, str]:
         """
         Runs a command in the working directory and streams its output as events.
 
         :param command: The argument vector to run.
         :param env: Extra environment variables for the process.
+        :param cwd: Where to run it, when not in the working directory.
         :return: The values the run handed back through ``OPSMITH_OUTPUT_`` markers.
         :raises OpsmithError: The executable is missing, or the command exited non-zero.
         """
@@ -130,7 +134,7 @@ class BaseInfrastructureProvisioner:
         try:
             process = subprocess.Popen(
                 command,
-                cwd=self.working_dir,
+                cwd=cwd or self.working_dir,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

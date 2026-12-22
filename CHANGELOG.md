@@ -5,6 +5,19 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Moving an environment's Terraform state to the bucket failed** for every module that held
+  resources, with "Can't ask approval for state migration when interactive input is disabled".
+  Terraform, initialized in a module's directory with its local `terraform.tfstate` still
+  beside it, offers to migrate that file, even with `-reconfigure`, and cannot ask without
+  input. The push now runs from a temporary directory holding only the backend file, and names
+  the local file by its path. A move that failed under 1.1.0 left the local state as it was, so
+  the next `release`, `update`, `env resize` or `destroy` on the machine that deployed the
+  environment moves it.
+
 ## [1.1.0] - 2026-12-22
 
 Remote Terraform state, [phase 4](docs/specs/2026-09-04-phase-4-remote-state.md) of the

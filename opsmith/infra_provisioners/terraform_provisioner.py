@@ -3,17 +3,13 @@
 import json
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from opsmith.core.errors import (
-    OpsmithError,
-    StateConflict,
-    StateLocked,
-    TerraformFailed,
-)
+from opsmith.core.errors import StateConflict, StateLocked, TerraformFailed
 from opsmith.core.events import EventSink
 from opsmith.core.state_backend import (
     BACKEND_FILE,
@@ -198,19 +194,23 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         )
 
     def _run_command(
-        self, command: List[str], env: Optional[Dict[str, str]] = None
+        self,
+        command: List[str],
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[Path] = None,
     ) -> Dict[str, str]:
         """
         Runs a terraform command, telling a lock another run holds from any other failure.
 
         :param command: The argument vector to run.
         :param env: Extra environment variables for the process.
+        :param cwd: Where to run it, when not in the working directory.
         :return: What the base provisioner returns.
         :raises StateLocked: Another run holds the lock on the directory's state.
         :raises TerraformFailed: terraform is missing, or the command failed.
         """
         try:
-            return super()._run_command(command, env=env)
+            return super()._run_command(command, env=env, cwd=cwd)
         except TerraformFailed as error:
             tail = str(error.details.get("output_tail", ""))
             if LOCK_ERROR not in tail:
@@ -234,32 +234,36 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
 
     def push_state(self):
         """
-        Puts the directory's local state into its key in the bucket: ``init`` connects to the
-        bucket without moving anything, and ``state push`` writes the local file there, which
-        Terraform refuses over another lineage or a later serial. The local file is left as it
-        was; the caller renames it.
+        Puts the directory's local state into its key in the bucket, and leaves the local file as
+        it was for the caller to rename.
 
-        A backend file written here is taken away again when the push fails, so a directory whose
-        state did not move is left as it was found.
+        The push runs from a scratch directory that holds only the backend file. In the working
+        directory itself, ``init`` would find the local ``terraform.tfstate`` beside the files
+        and, configuring a backend there for the first time, offer to migrate it, even with
+        ``-reconfigure``: a question that cannot be asked without input, and whose answer would
+        empty the local file. ``state push`` names the local file by its path instead, and
+        Terraform refuses it over another lineage or a later serial.
+
+        The working directory is given its backend file once the push has succeeded. So a
+        directory whose state did not move is left as it was found, and a ``terraform`` typed in
+        one whose state did is told to initialize, rather than planning from no state at all.
 
         :raises TerraformFailed: terraform is missing, or the push failed.
         """
         state = self._bound_state()
         assert state is not None, "Only a directory whose state goes in a bucket is pushed."
-        backend_file = self.working_dir / BACKEND_FILE
-        created = not backend_file.exists()
-        try:
-            state.ready_for_writes()
-            self._write_backend_file(state)
+        state.ready_for_writes()
+        local_state = (self.working_dir / STATE_FILE).resolve()
+        with tempfile.TemporaryDirectory(prefix="opsmith-state-push-") as scratch:
+            scratch_dir = Path(scratch)
+            (scratch_dir / BACKEND_FILE).write_text(
+                backend_file_text(state.backend_type), encoding="utf-8"
+            )
             command = ["terraform", "init", "-input=false", "-no-color"]
             command.extend(self._backend_arguments(state))
-            self._run_command(command)
-            self._run_command(["terraform", "state", "push", STATE_FILE])
-        except OpsmithError:
-            if created:
-                backend_file.unlink(missing_ok=True)
-            raise
-        self._initialized = True
+            self._run_command(command, cwd=scratch_dir)
+            self._run_command(["terraform", "state", "push", str(local_state)], cwd=scratch_dir)
+        self._write_backend_file(state)
 
     def _declared_variables(self) -> Set[str]:
         """

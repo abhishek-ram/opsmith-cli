@@ -48,15 +48,26 @@ Lock Info:
 
 
 class Commands:
-    """Records every command line the provisioner would have run, and can fail one of them."""
+    """
+    Records every command line the provisioner would have run, and can fail one of them. For a
+    command run outside the working directory, it also records what was in the directory it ran
+    in, since that directory is gone by the time a test could look.
+    """
 
     def __init__(self):
         self.lines: List[List[str]] = []
+        self.ran_beside: List[Optional[List[str]]] = []
         self.failure: Optional[Exception] = None
         self.fail_on: Optional[str] = None
 
-    def __call__(self, command: List[str], env: Optional[Dict[str, str]] = None):
+    def __call__(
+        self,
+        command: List[str],
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[Path] = None,
+    ):
         self.lines.append(list(command))
+        self.ran_beside.append(sorted(path.name for path in cwd.iterdir()) if cwd else None)
         if self.failure is not None and self.fail_on in command:
             raise self.failure
         return {}
@@ -325,8 +336,10 @@ def test_pushing_a_state_connects_to_the_bucket_then_pushes_the_local_file(
     factory, commands, environments
 ):
     """
-    A push initializes against the bucket without moving anything, then pushes the local file,
-    which it leaves where it is for the caller to rename.
+    A push connects to the bucket from a directory holding only the backend file: run beside
+    the local terraform.tfstate, init would offer to migrate it, which it cannot ask without
+    input, and fails. The push then names the local file by its path, and leaves it where it is
+    for the caller to rename. The working directory gets its backend file after the push.
     """
     working_dir = environments / "prod" / "virtual_machine"
     working_dir.mkdir(parents=True)
@@ -336,12 +349,18 @@ def test_pushing_a_state_connects_to_the_bucket_then_pushes_the_local_file(
 
     assert [line[1] for line in commands.lines] == ["init", "state"]
     assert "-reconfigure" in commands.lines[0]
-    assert commands.lines[1] == ["terraform", "state", "push", STATE_FILE]
+    assert commands.ran_beside == [[BACKEND_FILE], [BACKEND_FILE]]
+    assert commands.lines[1] == [
+        "terraform",
+        "state",
+        "push",
+        str((working_dir / STATE_FILE).resolve()),
+    ]
     assert (working_dir / STATE_FILE).exists()
     assert (working_dir / BACKEND_FILE).exists()
 
 
-def test_a_failed_push_takes_the_new_backend_file_away(factory, commands, environments):
+def test_a_failed_push_leaves_the_directory_as_it_was(factory, commands, environments):
     """A directory whose state did not move is left as it was found: with no backend file."""
     working_dir = environments / "prod" / "virtual_machine"
     working_dir.mkdir(parents=True)
