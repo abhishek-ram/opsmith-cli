@@ -90,7 +90,13 @@ def test_a_project_with_an_older_block_gains_only_what_it_lacks(tmp_project: Pat
     content = gitignore.read_text()
     assert content.startswith(OLDER_BLOCK)
     added = content[len(OLDER_BLOCK) :].splitlines()
-    assert added == ["", "# Opsmith", "**/opsmith.auto.tfvars.json"]
+    assert added == [
+        "",
+        "# Opsmith",
+        "**/opsmith.auto.tfvars.json",
+        "**/*.tfstate.migrated",
+        "**/opsmith.tfplan",
+    ]
 
 
 def test_a_project_with_none_of_the_block_gains_all_of_it(tmp_project: Path):
@@ -260,6 +266,34 @@ def test_changes_under_the_excluded_directory_are_not_reported(tmp_project: Path
     changed = GitRepo(tmp_project).uncommitted_changes(excluding=tmp_project / ".opsmith")
 
     assert changed == ["app.py"]
+
+
+def test_the_changes_under_opsmith_can_be_asked_for_alone(tmp_project: Path):
+    """
+    What a command changed under .opsmith/ is what it reminds the user to commit, so those
+    changes can be listed without the rest of the tree's. A directory outside the repository
+    holds none.
+    """
+    (tmp_project / "app.py").write_text("print('v1')\n")
+    (tmp_project / ".opsmith" / "deployments.yml").write_text("app_name: test\n")
+    _commit_everything(tmp_project)
+
+    (tmp_project / ".opsmith" / "deployments.yml").write_text("app_name: changed\n")
+    (tmp_project / "app.py").write_text("print('v2')\n")
+    repo = GitRepo(tmp_project)
+
+    assert repo.uncommitted_changes(under=tmp_project / ".opsmith") == [".opsmith/deployments.yml"]
+    assert repo.uncommitted_changes(under=tmp_project.parent / "elsewhere") == []
+
+
+def test_a_repository_knows_whether_it_has_a_remote(tmp_project: Path):
+    """Without a remote, what is committed exists on this machine only, which is worth saying."""
+    repo = GitRepo(tmp_project)
+    assert repo.has_remote() is False
+
+    repo.repo.create_remote("origin", "https://example.test/acme.git")
+
+    assert repo.has_remote() is True
 
 
 def test_the_build_context_is_the_last_commit_not_the_working_tree(tmp_project: Path):

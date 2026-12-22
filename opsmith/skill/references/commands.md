@@ -390,6 +390,7 @@ Reconcile a deployed environment with the configuration as it now stands.
 | 4 | `ANSIBLE_FAILED`, `DEPLOY_UNHEALTHY`, `DOCKER_FAILED`, `EDIT_REQUIRED`, `TERRAFORM_FAILED` |
 | 5 | `CLOUD_CREDENTIALS`, `CLOUD_PERMISSION` |
 | 6 | `LLM_GAVE_UP` |
+| 7 | `STATE_CONFLICT`, `STATE_LOCKED` |
 | 8 | `PENDING_ACTION` |
 
 ## Error codes
@@ -415,6 +416,8 @@ Reconcile a deployed environment with the configuration as it now stands.
 | `CLOUD_CREDENTIALS` | 5 | The cloud provider's credentials are missing, expired or unusable. |
 | `CLOUD_PERMISSION` | 5 | The cloud credentials are valid but lack a permission the operation needs. |
 | `LLM_GAVE_UP` | 6 | A model step could not produce a usable result within its configured limits. |
+| `STATE_CONFLICT` | 7 | Two copies of a module's Terraform state disagree, or the state bucket belongs to another |
+| `STATE_LOCKED` | 7 | Another run holds the lock on a module's Terraform state. |
 | `PENDING_ACTION` | 8 | The run is waiting on something only a person can do, such as creating a DNS record. |
 
 ## Result shapes

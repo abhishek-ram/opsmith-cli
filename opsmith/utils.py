@@ -41,7 +41,8 @@ class ExternalToolReport:
     #: The tools that are absent, or present but not working.
     missing: List[str] = field(default_factory=list)
 
-    #: The versions of the tools that report one. Only terraform does today.
+    #: The versions of the tools that report one: only terraform, whose version is empty when it
+    #: printed nothing this could read.
     versions: Dict[str, str] = field(default_factory=dict)
 
 
@@ -63,7 +64,7 @@ def _probe_terraform() -> Optional[str]:
         return json.loads(completed.stdout)["terraform_version"]
     except (ValueError, KeyError, TypeError):
         # A terraform too old for -json still counts as installed; the version is what is
-        # unknown, and phase 4 is what will care about the difference.
+        # unknown, and a run that uses the state bucket refuses it.
         return ""
 
 
@@ -96,7 +97,9 @@ def check_external_tools(tools: Sequence[str]) -> ExternalToolReport:
             version = _probe_terraform()
             if version is None:
                 report.missing.append(tool)
-            elif version:
+            else:
+                # An empty version is a terraform too old to describe itself in JSON. It is
+                # recorded as it is, so a run that needs a minimum can tell it from none checked.
                 report.versions[tool] = version
         elif not shutil.which(tool):
             report.missing.append(tool)

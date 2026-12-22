@@ -12,8 +12,8 @@ The specs live in [`../specs/`](../specs/), one per phase:
 | 1 | [Coding-harness integration](../specs/2026-09-04-phase-1-harness-integration.md) | 0 | M | 0.6.0 |
 | 2 | [Service model v2 and deterministic rendering](../specs/2026-09-04-phase-2-service-model-v2/) | 0 | XL | 0.8.0 |
 | 3 | [Customization layer](../specs/2026-09-04-phase-3-customization.md) | 0, 2 | M | 1.0.0 |
-| 4 | [Remote state and config sync](../specs/2026-09-04-phase-4-remote-state.md) | 0; 3 recommended first | M | 1.1.0 |
-| 5 | [Recipes](../specs/2026-09-04-phase-5-recipes.md) | 2, 3, 4 | L | 1.2.0 |
+| 4 | [Remote Terraform state](../specs/2026-09-04-phase-4-remote-state.md) | 0, 3 | M | 1.1.0 |
+| 5 | [Recipes](../specs/2026-09-04-phase-5-recipes.md) | 2, 3 | L | 1.2.0 |
 | 6 | [Agentic repo analysis](../specs/2026-09-04-phase-6-agentic-analysis.md) | 0, 2 | M | 1.3.0 |
 | 7 | [MCP server](../specs/2026-09-04-phase-7-mcp-server.md) | 1; 5 for the recipe tools | S | 1.3.x |
 | 8 | [Data durability](../specs/2026-09-04-phase-8-data-durability.md) | 2, 4 | M | 1.4.0 |
@@ -30,13 +30,12 @@ Harness integration goes first because almost all of it is already possible: the
 graph LR
   P0[0 Headless core] --> P1[1 Harness integration]
   P0 --> P2[2 Service model v2]
-  P0 --> P4[4 Remote state]
+  P0 --> P4[4 Remote Terraform state]
   P0 --> P6[6 Agentic analysis]
   P2 --> P3[3 Customization]
-  P3 -. recommended .-> P4
+  P3 --> P4
   P2 --> P5[5 Recipes]
   P3 --> P5
-  P4 --> P5
   P2 --> P6
   P1 --> P7[7 MCP server]
   P5 -. recipe tools .-> P7
@@ -137,7 +136,7 @@ Exit codes:
 | 4 | external tool failed (terraform, ansible, docker) | `TERRAFORM_FAILED`, `ANSIBLE_FAILED`, `DOCKER_FAILED`, `DEPLOY_UNHEALTHY` |
 | 5 | cloud credentials or permissions | `CLOUD_CREDENTIALS`, `CLOUD_PERMISSION` |
 | 6 | a model step could not produce a usable result within its limits | `LLM_GAVE_UP` |
-| 7 | state conflict (lock held, remote newer than local) | `STATE_LOCKED`, `STATE_CONFLICT` |
+| 7 | Terraform state: another run holds the lock, this machine's copy conflicts with the bucket's, or the bucket's state belongs to another project | `STATE_LOCKED`, `STATE_CONFLICT` |
 | 8 | an external action is required before the run can continue; run again after performing it | `PENDING_ACTION` |
 
 ### Events
@@ -188,7 +187,6 @@ Stable keys used by the interaction API. Flags map onto these, and an answers fi
 | `env.capacity.confirm` | `env create`, `update`, `env resize` | `--answer env.capacity.confirm=true` |
 | `env.domain_email` | `env create`, `update` | `--domain-email` |
 | `env.domain.<slug>` | `env create`, `update` | `--domain slug=host` |
-| `env.state_backend` | `env create` (phase 4) | `--state cloud\|local` |
 | `envvar.<KEY>` | before rendering, in `env create` and `update`, for a value that is empty or new; `release`, for a value that is empty; `env vars`, for each value the machine holds | `--env-var KEY=VALUE` |
 | `build_env.<slug>.<KEY>` | frontend build env | `--build-env slug:KEY=VALUE` |
 | `dns.confirm` | the DNS confirmation as it stands today, over every record at once | `--answer dns.confirm=true` |
@@ -208,8 +206,8 @@ Every path under `.opsmith/` belongs to exactly one category, declared in code b
 |----------|-------|-----------|
 | owned | `deployments.yml`, `docker/<slug>/Dockerfile`, `files/**`, `environments/<env>/files/**`, `recipes/**`, and the extension files a person adds to a working directory: Terraform overrides and Ansible hooks | people and agents |
 | template | every file Opsmith copies from the package into `environments/<env>/<module>/`: Terraform modules, playbooks, `ansible.cfg`, the compose snippets | people and agents; opsmith replaces a file only while it is untouched |
-| rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml` | opsmith only; written from the configuration |
-| state | `environments/<env>/state.yml`, `.opsmith-manifest.json`, `.opsmith-base/**`, `opsmith.auto.tfvars.json`, `backend.tf`, Terraform state, `.sync.json` | opsmith only; never by hand |
+| rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml`, and `opsmith_backend.tf` in a Terraform working directory (phase 4) | opsmith only; written from the configuration |
+| state | `environments/<env>/state.yml`, `.opsmith-manifest.json`, `.opsmith-base/**`, `opsmith.auto.tfvars.json`, Terraform state | opsmith only; never by hand |
 
 What Opsmith *remembers* is not in the repository at all. The answers an environment has given,
 the secrets it holds until the environment itself does, and the steps a run has finished live
@@ -268,7 +266,7 @@ numbers; everything between shifted.
 | 6 | 1 | Coding-harness integration |
 | 1 | 2 | Service model v2 and deterministic rendering |
 | 2 | 3 | Customization layer |
-| 3 | 4 | Remote state and config sync |
+| 3 | 4 | Remote Terraform state |
 | 4 | 5 | Recipes |
 | 5 | 6 | Agentic repo analysis |
 

@@ -26,7 +26,9 @@ Three things, and they are worth keeping straight:
    database, and its environments. Written by a person or by you, committed to the repository.
 2. **An environment** — a named deployment of that configuration, such as `dev` or `prod`, with a
    cloud provider, a region and a strategy. Its state lives in
-   `.opsmith/environments/<env>/state.yml` and is Opsmith's alone.
+   `.opsmith/environments/<env>/state.yml` and is Opsmith's alone. On AWS and GCP, the Terraform
+   state of what it created is kept in a state bucket in the cloud account, so any checkout of
+   the repository - another machine, a CI runner - can manage the environment.
 3. **A strategy** — how an environment is actually built. `Monolithic` is the one that ships: one
    VM, one Docker Compose stack, one Traefik in front of it.
 
@@ -44,7 +46,9 @@ provider's own key variable. The `agent` commands are the exception and need nei
 | Extension files: `*.tf` and `*.tfvars` beside a Terraform module, `hooks/pre.yml` and `hooks/post.yml` beside a playbook that has hooks | yours | Add freely. Opsmith never writes them, so no upgrade can conflict with them. |
 | Template files in `.opsmith/environments/<env>/<module>/`, the compose snippets included | Opsmith's until edited, then yours | Edit only when nothing above can express the change. The edit is kept, but an upgrade that changes the same file stops the run with `TEMPLATE_DRIFT`. |
 | `.opsmith/environments/<env>/docker_compose_deploy/docker-compose.yml` | Opsmith's | Never edit. It is rendered from the configuration, and an edit is refused with `TEMPLATE_INVALID`. |
-| `state.yml`, `.opsmith-manifest.json`, `.opsmith-base/`, `opsmith.auto.tfvars.json`, `opsmith.tfplan`, Terraform state, `.terraform/`, `.terraform.lock.hcl` | Opsmith's | Never touch. |
+| `opsmith_backend.tf` in a Terraform module's directory | Opsmith's | Never edit. It tells Terraform the module's state is in the state bucket, and an edit is refused with `TEMPLATE_INVALID`. A backend of the user's own goes in an extension `.tf` file, and Opsmith then leaves that module's state where it says. |
+| `state.yml`, `.opsmith-manifest.json`, `.opsmith-base/`, `opsmith.auto.tfvars.json`, `opsmith.tfplan`, Terraform state (`terraform.tfstate`, `terraform.tfstate.migrated`), `.terraform/`, `.terraform.lock.hcl` | Opsmith's | Never touch. |
+| `app_id` and `state_buckets` in `deployments.yml` | Opsmith's | Never change. `app_id` is what makes the state bucket's state this project's. |
 
 When you are not sure what a file is, ask before you write:
 
@@ -401,9 +405,11 @@ Opsmith does not track whether an edit has been applied. Run the command that ap
 
 To apply a Terraform edit to a live environment, work in the module's working directory:
 
-1. Run `terraform plan`. It needs no flags: `opsmith.auto.tfvars.json` holds the values Opsmith
-   last applied the module with. It is on the machine that last applied it, as the Terraform
-   state is.
+1. Run `terraform plan`. It needs no flags on the machine that last applied the module:
+   `opsmith.auto.tfvars.json` holds the values Opsmith applied it with, and `.terraform/` points
+   at the module's state in the state bucket. Neither is committed. If `plan` asks for variables,
+   or says the backend needs initializing, stop and ask the user: initializing a module by hand
+   needs the bucket's settings, and is theirs to do.
 2. Read the plan and show it to the user. Stop if it destroys or replaces anything: nothing guards
    a hand run the way `env resize` guards its own.
 3. Run `terraform apply` once the user agrees.
@@ -460,8 +466,14 @@ anything is built or created.
 ## Never
 
 - **Never edit** `state.yml`, `.opsmith-manifest.json`, anything under `.opsmith-base/`,
-  `docker-compose.yml`, `opsmith.auto.tfvars.json`, Terraform state or `.terraform/`. They are
+  `docker-compose.yml`, `opsmith_backend.tf`, `opsmith.auto.tfvars.json`, Terraform state or
+  `.terraform/`. They are
   Opsmith's record of what it wrote and of what exists; `opsmith paths` says which files are.
+- **Never touch Terraform state yourself.** Do not edit or delete objects in the state bucket,
+  delete a local `terraform.tfstate` or `terraform.tfstate.migrated`, change `app_id`, or run
+  `terraform init -reconfigure`, `terraform state push` or `terraform force-unlock` unless the
+  user asks for it by name. Opsmith moves an environment's state to the bucket itself, the first
+  time it runs Terraform for it on the machine that holds it.
 - **Never run `ansible` yourself.** Run `terraform` only to apply your own edit to a live
   environment, as [Applying an edit](#applying-an-edit) says: plan first, show the user the plan,
   and stop if it destroys or replaces anything. A partial apply is the one failure Opsmith cannot
@@ -482,12 +494,12 @@ anything is built or created.
 |---|---|---|
 | 0 | success | — |
 | 1 | unexpected failure | Report it. Re-run with `--verbose` for a traceback. |
-| 2 | usage or configuration error; `CAPACITY_UNSATISFIABLE` when no machine on offer meets the capacity plan; `TEMPLATE_DRIFT` when an edited file's default changed; `TEMPLATE_INVALID` when a file Opsmith tracks cannot be used | Read `error.hint`; it names the command or flag to fix. For `CAPACITY_UNSATISFIABLE`, `error.details` has the vCPUs and RAM needed and the largest type offered: ask the user whether to plan for a smaller `--workload-scale`, lower the services' `resources`, or name an `--instance-type`. For the two template errors, see [Customizing a deployment](#when-the-run-stops-with-template_drift). |
+| 2 | usage or configuration error; `CAPACITY_UNSATISFIABLE` when no machine on offer meets the capacity plan; `TEMPLATE_DRIFT` when an edited file's default changed; `TEMPLATE_INVALID` when a file Opsmith tracks cannot be used; `UNKNOWN_ENVIRONMENT` with `error.details.missing` when a module's Terraform state cannot be found | Read `error.hint`; it names the command or flag to fix. For `CAPACITY_UNSATISFIABLE`, `error.details` has the vCPUs and RAM needed and the largest type offered: ask the user whether to plan for a smaller `--workload-scale`, lower the services' `resources`, or name an `--instance-type`. For the two template errors, see [Customizing a deployment](#when-the-run-stops-with-template_drift). For missing state, the state is still on the machine that deployed the environment: ask the user to run `opsmith release --env <env>` there once, which moves it to the state bucket. |
 | 3 | an answer is missing | Add `--answer <key>=<value>` from `error.details` and run again. |
 | 4 | an external tool failed: docker, terraform or ansible; or a deployment did not come up (`DEPLOY_UNHEALTHY`) | Read the tails in `error.details`. For a Dockerfile, fix it and validate again. For `DEPLOY_UNHEALTHY`, see below. |
 | 5 | cloud credentials or permissions | The user has to fix their credentials. Say which account and region. |
 | 6 | the model could not produce a usable result | Retry once; then hand it to the user with the explanation. |
-| 7 | state conflict | Another run holds the lock, or the remote state is newer. |
+| 7 | Terraform state: `STATE_LOCKED` or `STATE_CONFLICT` | `STATE_LOCKED`: another run holds the lock. Wait for it to finish and run again; `terraform force-unlock` with `error.details.lock_id` only when the user knows that run is gone. `STATE_CONFLICT`: two copies of a module's state differ, or the state bucket's state belongs to another project (`error.details.claimed_by`). Only a person can settle which is right: hand the user `error.message` and `error.hint`, and change nothing. |
 | 8 | something outside Opsmith must happen first | Do what `error.details` says, then run again. |
 
 Every failure carries a `hint` naming a runnable next command. Read it before deciding anything.

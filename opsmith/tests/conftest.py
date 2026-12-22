@@ -19,12 +19,29 @@ import rich
 import yaml
 from typer.testing import CliRunner
 
+from opsmith.cloud_providers.aws import AWSProvider
+from opsmith.cloud_providers.gcp import GCPProvider
 from opsmith.core.context import OpsmithContext
-from opsmith.core.errors import AnsibleFailed, InteractionCancelled, OpsmithError
+from opsmith.core.errors import (
+    AnsibleFailed,
+    InteractionCancelled,
+    OpsmithError,
+    StateConflict,
+)
 from opsmith.core.events import Event, EventSink
 from opsmith.core.interaction import Notice, next_steps_of
+from opsmith.core.state_backend import (
+    STATE_FILE,
+    AppClaim,
+    StateBinding,
+    StateBucket,
+    StateSnapshot,
+)
 from opsmith.core.templates import FileHash, ShippedHashes
-from opsmith.infra_provisioners.terraform_provisioner import PlannedChangeList
+from opsmith.infra_provisioners.terraform_provisioner import (
+    PLAN_FILE,
+    PlannedChangeList,
+)
 from opsmith.settings import settings
 
 
@@ -90,6 +107,19 @@ def no_real_state_dir(tmp_path: Path, monkeypatch):
     read back another test's answers, and pass or fail depending on what had run before it.
     """
     monkeypatch.setattr(settings, "state_dir", str(tmp_path / "opsmith-state"))
+
+
+@pytest.fixture(autouse=True)
+def no_real_state_bucket(request, monkeypatch):
+    """
+    Keeps every test away from a real state bucket: AWS and GCP offer none, so an environment on
+    either keeps its state locally, as a provider without a bucket does. A test of the buckets
+    themselves opts out with the ``cloud_state_backend`` marker.
+    """
+    if request.node.get_closest_marker("cloud_state_backend"):
+        return
+    monkeypatch.setattr(AWSProvider, "state_backend", lambda self, app_slug, recorded: None)
+    monkeypatch.setattr(GCPProvider, "state_backend", lambda self, app_slug, recorded: None)
 
 
 class FakeDns:
@@ -341,15 +371,22 @@ class FakeGitRepo:
         archive_path: Optional[Path] = None,
         uncommitted: Optional[List[str]] = None,
         merged: Optional[Tuple[str, int]] = None,
+        uncommitted_opsmith: Optional[List[str]] = None,
+        remote: bool = True,
     ):
         """
         :param archive_path: What ``git_archive_context`` yields as the clean build context.
         :param uncommitted: What ``uncommitted_changes`` reports. A clean tree by default.
         :param merged: What ``merge_file`` writes into the file and how many conflicts it says
             are left. Without it, a merge fails the test, since nothing scripted one.
+        :param uncommitted_opsmith: What ``uncommitted_changes(under=...)`` reports: the changes
+            under ``.opsmith/``. None by default.
+        :param remote: Whether the repository has a remote. It has, by default.
         """
         self.archive_path = archive_path if archive_path is not None else Path("/fake/archive")
         self.uncommitted = uncommitted if uncommitted is not None else []
+        self.uncommitted_opsmith = uncommitted_opsmith if uncommitted_opsmith is not None else []
+        self.remote = remote
         self.uncommitted_excluding: List[Optional[Path]] = []
         self.ensure_gitignore_calls = 0
         self.merged = merged
@@ -364,10 +401,21 @@ class FakeGitRepo:
         """Yields the fixed archive path instead of exporting a real repository."""
         yield self.archive_path
 
-    def uncommitted_changes(self, excluding: Optional[Path] = None) -> List[str]:
-        """Reports the scripted changes, and records what the caller asked to leave out."""
+    def uncommitted_changes(
+        self, excluding: Optional[Path] = None, under: Optional[Path] = None
+    ) -> List[str]:
+        """
+        Reports the scripted changes: those under ``.opsmith/`` when the caller asks for one
+        directory, and otherwise the rest, recording what the caller asked to leave out.
+        """
+        if under is not None:
+            return list(self.uncommitted_opsmith)
         self.uncommitted_excluding.append(excluding)
         return list(self.uncommitted)
+
+    def has_remote(self) -> bool:
+        """Reports the scripted answer."""
+        return self.remote
 
     def ensure_gitignore(self):
         """Records that the caller asked for the opsmith ignore block."""
@@ -382,6 +430,83 @@ class FakeGitRepo:
         text, conflicts = self.merged
         current.write_text(text)
         return conflicts
+
+
+class FakeStateBackend:
+    """
+    A state bucket in memory, standing in for S3 and GCS behind a real :class:`StateBinding`.
+
+    It holds snapshots rather than state files, keyed as the real bucket keys them, and records
+    every call that reaches it. Like the real ones, a read of a bucket that does not exist finds
+    nothing, and only :meth:`ensure` creates it.
+    """
+
+    backend_type = "s3"
+
+    def __init__(self, key: str = "FAKE:000000000000", bucket: str = "opsmith-myapp-fake"):
+        self.key = key
+        self.bucket = bucket
+        self.region = "us-fake-1"
+        self.exists = False
+        self.objects: Dict[str, StateSnapshot] = {}
+        self.claims: Dict[str, AppClaim] = {}
+        self.calls: List[str] = []
+        self.deleted: List[str] = []
+
+    def entry(self) -> StateBucket:
+        """:return: The bucket, as state_buckets records it."""
+        return StateBucket(bucket=self.bucket, region=self.region)
+
+    def ensure(self):
+        """Creates the bucket, which changes nothing when it exists."""
+        self.calls.append("ensure")
+        self.exists = True
+
+    def backend_config(self, module_key: str) -> Dict[str, str]:
+        """:return: The pairs an S3 backend is given."""
+        return {"bucket": self.bucket, "key": module_key, "region": self.region}
+
+    def snapshot(self, module_key: str) -> Optional[StateSnapshot]:
+        """:return: What is stored under the key, or None."""
+        self.calls.append(f"snapshot:{module_key}")
+        return self.objects.get(module_key)
+
+    def holds_any(self, prefix: str) -> bool:
+        """:return: Whether anything is stored under the prefix."""
+        return any(key.startswith(prefix) for key in self.objects)
+
+    def read_claim(self, app_slug: str) -> Optional[AppClaim]:
+        """:return: The claim on the slug, or None."""
+        self.calls.append("read_claim")
+        return self.claims.get(app_slug)
+
+    def write_claim(self, app_slug: str, claim: AppClaim):
+        """Records a claim, which a bucket that does not exist cannot hold."""
+        assert self.exists, "A claim was written to a bucket nobody created."
+        self.calls.append("write_claim")
+        self.claims[app_slug] = claim
+
+    def delete(self, module_keys: List[str]):
+        """Deletes exactly the keys given."""
+        self.calls.append("delete")
+        for key in module_keys:
+            self.objects.pop(key, None)
+            self.deleted.append(key)
+
+    def applied(self, module_key: str, resources: int = 1):
+        """
+        Writes the state an apply leaves: the same lineage as before, one serial on.
+
+        :param module_key: The module's key.
+        :param resources: How many resources the state now holds.
+        """
+        assert self.exists, "State was written to a bucket nobody created."
+        before = self.objects.get(module_key)
+        self.objects[module_key] = StateSnapshot(
+            lineage=before.lineage if before else f"lineage-{module_key}",
+            serial=(before.serial if before else 0) + 1,
+            resources=resources,
+        )
 
 
 class FakeProvisioner:
@@ -436,13 +561,40 @@ class FakeTerraformProvisioner(FakeProvisioner):
         call_log: List[Dict[str, Any]],
         outputs: Dict[str, Any],
         planned: Optional[PlannedChangeList] = None,
+        state: Optional[StateBinding] = None,
     ):
         super().__init__(working_dir, step, call_log)
         self.outputs = outputs
         self.planned = planned or PlannedChangeList()
+        self.state = state
+
+    def _bound_backend(self) -> Optional["FakeStateBackend"]:
+        """
+        Gets the bucket ready for a write, as the real provisioner's init does, and refuses a
+        local state beside a bound directory as its guard does.
+
+        :return: The fake bucket the directory is bound to, or None for local state.
+        :raises StateConflict: A local state has not moved.
+        """
+        if self.state is None or not self.state.binds(self.working_dir):
+            return None
+        if (self.working_dir / STATE_FILE).exists():
+            raise StateConflict(f"{self.working_dir} holds a local Terraform state.")
+        self.state.ready_for_writes()
+        backend = self.state.backend
+        assert isinstance(backend, FakeStateBackend)
+        return backend
 
     def _write_state(self):
-        """Leaves a state file behind, as a real apply does, for a step that checks for one."""
+        """
+        Leaves state behind, as a real apply does, for a step that checks for one: a local file,
+        or the bucket's object when the directory is bound.
+        """
+        backend = self._bound_backend()
+        if backend is not None:
+            assert self.state is not None
+            backend.applied(self.state.module_key(self.working_dir))
+            return
         (self.working_dir / "terraform.tfstate").write_text("{}", encoding="utf-8")
 
     def init_and_apply(
@@ -455,23 +607,48 @@ class FakeTerraformProvisioner(FakeProvisioner):
     def plan(
         self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None
     ) -> PlannedChangeList:
-        """Records the variables planned with, and returns the changes scripted for here."""
+        """
+        Records the variables planned with, leaves the plan file a real plan saves, and returns
+        the changes scripted for here.
+        """
+        self._bound_backend()
         self._record("plan", variables=dict(variables), env_vars=dict(env_vars or {}))
+        (self.working_dir / PLAN_FILE).write_text("plan", encoding="utf-8")
         return self.planned.model_copy(deep=True)
 
     def apply_plan(self):
-        """Records that the saved plan would have been applied."""
+        """Records that the saved plan would have been applied, which uses the plan file up."""
         self._record("apply_plan")
         self._write_state()
+        (self.working_dir / PLAN_FILE).unlink(missing_ok=True)
 
     def destroy(self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None):
-        """Records the variables that would have been destroyed with."""
+        """
+        Records the variables that would have been destroyed with. A bound directory's state is
+        left in the bucket holding nothing, as Terraform leaves it.
+        """
         self._record("destroy", variables=dict(variables), env_vars=dict(env_vars or {}))
+        if self.state is not None and self.state.binds(self.working_dir):
+            key = self.state.module_key(self.working_dir)
+            backend = self.state.backend
+            assert isinstance(backend, FakeStateBackend)
+            if key in backend.objects:
+                backend.applied(key, resources=0)
 
     def get_output(self) -> Dict[str, Any]:
         """Returns the outputs scripted for this working directory."""
         self._record("get_output")
         return dict(self.outputs)
+
+    def push_state(self):
+        """Puts the local state file's snapshot into the bucket, as ``terraform state push`` does."""
+        self._record("push_state")
+        assert self.state is not None, "Only a bound directory is pushed."
+        self.state.ready_for_writes()
+        backend = self.state.backend
+        assert isinstance(backend, FakeStateBackend)
+        local = StateSnapshot.read(self.working_dir / STATE_FILE)
+        backend.objects[self.state.module_key(self.working_dir)] = local
 
 
 #: What a playbook is scripted to return: its outputs, or a function of the extra vars it was
@@ -551,15 +728,22 @@ class FakeProvisionerFactory:
         self.ansible_outputs: Dict[str, PlaybookOutputs] = ansible_outputs or {}
         self.ansible_failures: Dict[str, Exception] = ansible_failures or {}
         self.calls: List[Dict[str, Any]] = []
+        self.state: Optional[StateBinding] = None
+
+    def bind_state(self, state: Optional[StateBinding]):
+        """Binds the provisioners built from here on to a state bucket, as the real factory does."""
+        self.state = state
 
     def terraform(self, working_dir: Path, step: str = "provision") -> FakeTerraformProvisioner:
-        """Builds a recording terraform provisioner."""
+        """Builds a recording terraform provisioner, bound as the real factory would bind it."""
+        state = self.state if self.state is not None and self.state.covers(working_dir) else None
         return FakeTerraformProvisioner(
             working_dir=working_dir,
             step=step,
             call_log=self.calls,
             outputs=self._outputs_for(self.terraform_outputs, working_dir),
             planned=self._outputs_for(self.terraform_plans, working_dir) or None,
+            state=state,
         )
 
     def ansible(self, working_dir: Path, step: str = "provision") -> FakeAnsibleProvisioner:

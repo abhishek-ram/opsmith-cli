@@ -31,6 +31,13 @@ from opsmith.core.errors import CloudCredentialsError, CloudPermission, OpsmithE
 from opsmith.core.events import STEP_VM, EventSink
 from opsmith.core.interaction import Choice
 from opsmith.core.questions import Question, Resolution
+from opsmith.core.state_backend import (
+    AppClaim,
+    StateBucket,
+    StateSnapshot,
+    bucket_name,
+    claim_key,
+)
 
 if TYPE_CHECKING:
     from opsmith.core.context import OpsmithContext
@@ -152,6 +159,341 @@ def aws_errors(doing: str) -> Iterator[None]:
             message=f"An unexpected error occurred while {doing}: {e}",
             help_url=AWS_CREDENTIALS_HELP,
         )
+
+
+#: The error codes AWS answers with when the credentials themselves are the problem, rather than
+#: a permission they lack.
+_CREDENTIAL_ERROR_CODES = {
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "InvalidAccessKeyId",
+    "InvalidClientTokenId",
+    "InvalidToken",
+    "SignatureDoesNotMatch",
+    "UnrecognizedClientException",
+}
+
+#: The error codes that mean an object, or the bucket holding it, is not there.
+_MISSING_CODES = {"NoSuchKey", "NoSuchBucket", "404", "NotFound"}
+
+#: The actions the state bucket needs, for the hint when one is refused.
+STATE_BUCKET_ACTIONS = (
+    "s3:CreateBucket, s3:GetBucketLocation, s3:PutBucketVersioning,"
+    " s3:PutEncryptionConfiguration, s3:PutBucketPublicAccessBlock, s3:PutBucketTagging,"
+    " s3:ListBucket, s3:GetObject, s3:PutObject and s3:DeleteObject"
+)
+
+
+def _error_code(error: ClientError) -> str:
+    """:return: The code AWS answered with, such as ``NoSuchKey``."""
+    return str(error.response.get("Error", {}).get("Code", ""))
+
+
+def _status_code(error: ClientError) -> int:
+    """:return: The HTTP status AWS answered with."""
+    return int(error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)
+
+
+@contextmanager
+def state_bucket_errors(bucket: str, doing: str) -> Iterator[None]:
+    """
+    Reports an S3 failure on the state bucket as what it is: unusable credentials, or a
+    permission they lack.
+
+    :param bucket: The state bucket.
+    :param doing: What was being attempted, for the message.
+    :raises CloudCredentialsError: The credentials are missing or unusable.
+    :raises CloudPermission: S3 refused the call.
+    """
+    try:
+        yield
+    except OpsmithError:
+        raise
+    except NoCredentialsError as e:
+        raise CloudCredentialsError(
+            message=f"AWS credentials error while trying to {doing}: {e}",
+            help_url=AWS_CREDENTIALS_HELP,
+        )
+    except ClientError as e:
+        if _error_code(e) in _CREDENTIAL_ERROR_CODES:
+            raise CloudCredentialsError(
+                message=f"AWS credentials error while trying to {doing}: {e}",
+                help_url=AWS_CREDENTIALS_HELP,
+            )
+        raise CloudPermission(
+            f"S3 refused to {doing} for the Terraform state bucket '{bucket}': {e}",
+            hint=(
+                f"Allow {STATE_BUCKET_ACTIONS} on the bucket and its objects, or create the"
+                " bucket yourself and record it under state_buckets in .opsmith/deployments.yml."
+            ),
+            details={"bucket": bucket, "code": _error_code(e)},
+        )
+
+
+class S3StateBackend:
+    """
+    The S3 bucket an app's Terraform state is kept in, in one AWS account.
+
+    The bucket is created the first time a run writes to it, and never by a run that only reads:
+    every read of a bucket that is not there finds nothing.
+    """
+
+    backend_type = "s3"
+
+    def __init__(
+        self,
+        key: str,
+        bucket: str,
+        app_slug: str,
+        default_region: str,
+        region: Optional[str] = None,
+    ):
+        """
+        :param key: The ``state_buckets`` key of the account, such as ``AWS:123456789012``.
+        :param bucket: The bucket's name.
+        :param app_slug: The app's slug, for the bucket's tags.
+        :param default_region: The region to create the bucket in when it does not exist yet: the
+            environment's.
+        :param region: The bucket's region, when ``state_buckets`` records it. Otherwise it is
+            read from S3 when first needed.
+        """
+        self.key = key
+        self.bucket = bucket
+        self.app_slug = app_slug
+        self.default_region = default_region
+        self._region = region
+        self._exists: Optional[bool] = None
+        self._client: Any = None
+
+    def region(self) -> str:
+        """
+        :return: Where the bucket is, or where it will be created.
+        :raises CloudPermission: S3 refused to say.
+        """
+        if self._region is None:
+            self._look_up()
+        assert self._region is not None
+        return self._region
+
+    def _look_up(self):
+        """
+        Finds out whether the bucket exists and where.
+
+        :raises CloudPermission: The bucket belongs to another account, or the credentials may not
+            look at it.
+        """
+        client = boto3.client("s3", region_name=self._region or self.default_region)
+        try:
+            with state_bucket_errors(self.bucket, "look up the bucket"):
+                try:
+                    response = client.head_bucket(Bucket=self.bucket)
+                except ClientError as e:
+                    if _status_code(e) == 404 or _error_code(e) in _MISSING_CODES:
+                        self._exists = False
+                        self._region = self._region or self.default_region
+                        return
+                    if _status_code(e) == 301:
+                        # Asked in the wrong region: S3 still says where the bucket is.
+                        response = e.response
+                    else:
+                        raise
+        except CloudPermission as e:
+            raise CloudPermission(
+                f"The Terraform state bucket '{self.bucket}' cannot be used: it belongs to another"
+                " AWS account, or these credentials may not look at it.",
+                hint=(
+                    "Create a bucket under another name and record it under state_buckets in"
+                    f" .opsmith/deployments.yml, or allow {STATE_BUCKET_ACTIONS} on it."
+                ),
+                details=e.details,
+            )
+        headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+        self._exists = True
+        self._region = (
+            response.get("BucketRegion")
+            or headers.get("x-amz-bucket-region")
+            or self._region
+            or self.default_region
+        )
+
+    def _s3(self) -> Any:
+        """:return: An S3 client in the bucket's region, made once."""
+        if self._client is None:
+            self._client = boto3.client("s3", region_name=self.region())
+        return self._client
+
+    def entry(self) -> StateBucket:
+        """:return: What ``state_buckets`` records about the bucket."""
+        return StateBucket(bucket=self.bucket, region=self.region())
+
+    def ensure(self) -> None:
+        """
+        Creates the bucket when it does not exist: versioned, encrypted, never public, and tagged
+        as Opsmith's. An existing bucket the account owns is used as it is.
+
+        :raises CloudPermission: The name belongs to another account, or a call was refused.
+        """
+        if self._exists is None:
+            self._look_up()
+        if self._exists:
+            return
+
+        client = self._s3()
+        region = self.region()
+        create_args: Dict[str, Any] = {"Bucket": self.bucket}
+        if region != "us-east-1":
+            create_args["CreateBucketConfiguration"] = {"LocationConstraint": region}
+
+        with state_bucket_errors(self.bucket, "create the bucket"):
+            try:
+                client.create_bucket(**create_args)
+            except ClientError as e:
+                code = _error_code(e)
+                if code == "BucketAlreadyExists":
+                    raise CloudPermission(
+                        f"The name '{self.bucket}' for the Terraform state bucket is taken by"
+                        " another AWS account.",
+                        hint=(
+                            "Create a bucket under another name and record it under state_buckets"
+                            " in .opsmith/deployments.yml."
+                        ),
+                        details={"bucket": self.bucket},
+                    )
+                if code != "BucketAlreadyOwnedByYou":
+                    raise
+
+            client.put_bucket_versioning(
+                Bucket=self.bucket, VersioningConfiguration={"Status": "Enabled"}
+            )
+            client.put_bucket_encryption(
+                Bucket=self.bucket,
+                ServerSideEncryptionConfiguration={
+                    "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+                },
+            )
+            client.put_public_access_block(
+                Bucket=self.bucket,
+                PublicAccessBlockConfiguration={
+                    "BlockPublicAcls": True,
+                    "IgnorePublicAcls": True,
+                    "BlockPublicPolicy": True,
+                    "RestrictPublicBuckets": True,
+                },
+            )
+            client.put_bucket_tagging(
+                Bucket=self.bucket,
+                Tagging={
+                    "TagSet": [
+                        {"Key": "ManagedBy", "Value": "Opsmith"},
+                        {"Key": "App", "Value": self.app_slug},
+                    ]
+                },
+            )
+        self._exists = True
+
+    def backend_config(self, module_key: str) -> Dict[str, str]:
+        """
+        :param module_key: The module's key.
+        :return: The ``-backend-config`` pairs for the module: locked with a lock file, and
+            encrypted.
+        """
+        return {
+            "bucket": self.bucket,
+            "key": module_key,
+            "region": self.region(),
+            "encrypt": "true",
+            "use_lockfile": "true",
+        }
+
+    def _read(self, key: str) -> Optional[str]:
+        """
+        :param key: An object's key.
+        :return: Its content, or None when it or the bucket is not there.
+        """
+        if self._exists is False:
+            return None
+        client = self._s3()
+        with state_bucket_errors(self.bucket, f"read {key}"):
+            try:
+                response = client.get_object(Bucket=self.bucket, Key=key)
+            except ClientError as e:
+                if _error_code(e) in _MISSING_CODES:
+                    return None
+                raise
+            with response["Body"] as body:
+                return body.read().decode("utf-8")
+
+    def snapshot(self, module_key: str) -> Optional[StateSnapshot]:
+        """
+        :param module_key: The module's key.
+        :return: What the bucket holds under it, or None for nothing.
+        """
+        text = self._read(module_key)
+        if text is None:
+            return None
+        return StateSnapshot.from_json(text, f"s3://{self.bucket}/{module_key}")
+
+    def holds_any(self, prefix: str) -> bool:
+        """
+        :param prefix: A key prefix.
+        :return: Whether any object is stored under it.
+        """
+        if self._exists is False:
+            return False
+        client = self._s3()
+        with state_bucket_errors(self.bucket, f"list {prefix}"):
+            try:
+                response = client.list_objects_v2(Bucket=self.bucket, Prefix=prefix, MaxKeys=1)
+            except ClientError as e:
+                if _error_code(e) in _MISSING_CODES:
+                    return False
+                raise
+        return int(response.get("KeyCount") or 0) > 0
+
+    def read_claim(self, app_slug: str) -> Optional[AppClaim]:
+        """
+        :param app_slug: The app's slug.
+        :return: The project that owns the slug's state, or None.
+        """
+        text = self._read(claim_key(app_slug))
+        if text is None:
+            return None
+        return AppClaim.model_validate_json(text)
+
+    def write_claim(self, app_slug: str, claim: AppClaim) -> None:
+        """
+        Records the project that owns the slug's state.
+
+        :param app_slug: The app's slug.
+        :param claim: The project.
+        """
+        client = self._s3()
+        with state_bucket_errors(self.bucket, "write the claim"):
+            client.put_object(
+                Bucket=self.bucket,
+                Key=claim_key(app_slug),
+                Body=claim.model_dump_json(indent=2).encode("utf-8"),
+                ContentType="application/json",
+            )
+
+    def delete(self, module_keys: List[str]) -> None:
+        """
+        Deletes the current state of each module. Versioning keeps the previous objects.
+
+        :param module_keys: The modules' keys.
+        """
+        if not module_keys or self._exists is False:
+            return
+        client = self._s3()
+        with state_bucket_errors(self.bucket, "delete Terraform state"):
+            try:
+                client.delete_objects(
+                    Bucket=self.bucket,
+                    Delete={"Objects": [{"Key": key} for key in module_keys], "Quiet": True},
+                )
+            except ClientError as e:
+                if _error_code(e) not in _MISSING_CODES:
+                    raise
 
 
 class AWSAccountInfo(AccountInfo):
@@ -398,4 +740,30 @@ class AWSProvider(BaseCloudProvider[AWSAccountInfo, AWSCloudDetail]):
             account_id=account.account_id,
             ssm_plugin=account.ssm_plugin,
             region=answers["env.region"],
+        )
+
+    def account_ref(self) -> Optional[str]:
+        """:return: The AWS account id the environment deploys into."""
+        return self.provider_detail.account_id
+
+    def state_backend(
+        self, app_slug: str, recorded: Mapping[str, StateBucket]
+    ) -> Optional[S3StateBackend]:
+        """
+        Offers the S3 bucket the app's Terraform state is kept in, in this account.
+
+        :param app_slug: The app's slug.
+        :param recorded: The buckets ``deployments.yml`` records, by ``state_buckets`` key.
+        :return: The backend. Building it reaches nothing.
+        """
+        key = f"{self.name()}:{self.provider_detail.account_id}"
+        entry = recorded.get(key)
+        return S3StateBackend(
+            key=key,
+            bucket=(
+                entry.bucket if entry else bucket_name(app_slug, self.provider_detail.account_id)
+            ),
+            app_slug=app_slug,
+            default_region=self.provider_detail.region,
+            region=entry.region if entry else None,
         )

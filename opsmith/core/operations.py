@@ -32,8 +32,10 @@ from opsmith.core.config import ConfigIssue, parse_infra_deps, parse_service
 from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import (
     DockerFailed,
+    InteractionCancelled,
     InvalidArgument,
     InvalidConfig,
+    MissingAnswerError,
     OpsmithError,
     TemplateInvalid,
     UnknownService,
@@ -44,6 +46,7 @@ from opsmith.core.events import (
     STEP_DETECT,
     STEP_DNS,
     STEP_SETUP,
+    STEP_STATE,
 )
 from opsmith.core.interaction import Choice
 from opsmith.core.ownership import OWNERSHIP, OwnedFile
@@ -77,7 +80,17 @@ from opsmith.core.results import (
     TemplateResolveResult,
     UpdateResult,
 )
-from opsmith.core.templates import GLOBAL_ENVIRONMENT, EnvironmentDirectory
+from opsmith.core.state_backend import (
+    StateBinding,
+    local_state_dirs,
+    move_local_state,
+    require_lockfile_support,
+)
+from opsmith.core.templates import (
+    ENVIRONMENTS_DIR,
+    GLOBAL_ENVIRONMENT,
+    EnvironmentDirectory,
+)
 from opsmith.deployment_strategies import DEPLOYMENT_STRATEGY_REGISTRY
 from opsmith.deployment_strategies.base import BaseDeploymentStrategy
 from opsmith.service_detector import ServiceDetector
@@ -162,6 +175,121 @@ def bind_environment(ctx: OpsmithContext, environment_name: str):
     ctx.steps.use_environment(environment_name)
 
 
+def state_binding(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    provider: BaseCloudProvider,
+    *,
+    record_environment: bool = False,
+) -> Optional[StateBinding]:
+    """
+    Makes the binding to the state bucket a provider offers, reaching nothing.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys, which records the bucket.
+    :param provider: The environment's provider.
+    :param record_environment: Whether to save the configuration before the first write to the
+        bucket whether or not it changed, which is what ``env create`` asks.
+    :return: The binding, or None for a provider that keeps state locally.
+    """
+    backend = provider.state_backend(
+        deployment_config.app_name_slug, deployment_config.state_buckets
+    )
+    if backend is None:
+        return None
+
+    def save_config():
+        """Saves the configuration, as the binding asks before its first write."""
+        config_path = deployment_config.save(ctx.deployments_path)
+        ctx.events.log(STEP_STATE, f"Deployment configuration saved to: {config_path}")
+
+    return StateBinding(
+        backend=backend,
+        config=deployment_config,
+        environments_dir=ctx.deployments_path / ENVIRONMENTS_DIR,
+        save_config=save_config,
+        record_on_first_write=record_environment,
+    )
+
+
+def state_directories(environment: DeploymentEnvironment) -> List[str]:
+    """
+    :param environment: An environment.
+    :return: The directories under ``.opsmith/environments/`` whose Terraform state is its to
+        move: its own, and its provider's region under ``global/``.
+    """
+    provider_name = environment.cloud_provider_instance.name()
+    region = environment.cloud_provider_detail.region
+    return [environment.name, f"{GLOBAL_ENVIRONMENT}/{provider_name}-{region}"]
+
+
+def prepare_state(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    environment: DeploymentEnvironment,
+    *,
+    record_environment: bool = False,
+) -> Optional[StateBinding]:
+    """
+    Binds the run's Terraform to the environment's state bucket and moves any state still in a
+    local file there, before anything runs Terraform.
+
+    The Terraform version and the claim are checked first, so an old Terraform or another
+    project's bucket stops the run before anything is created. With nothing local to move, the
+    bucket is not written to, and is created only when Terraform first needs it.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment: The environment the run is about.
+    :param record_environment: Whether the configuration is saved before the first write.
+    :return: The binding, or None for a provider that keeps state locally.
+    :raises InvalidArgument: Terraform is too old to lock the bucket.
+    :raises StateConflict: Another project claimed the bucket, or a local state conflicts with
+        the bucket's.
+    """
+    binding = state_binding(
+        ctx,
+        deployment_config,
+        environment.cloud_provider_instance,
+        record_environment=record_environment,
+    )
+    ctx.provisioner_factory.bind_state(binding)
+    if binding is None:
+        return None
+
+    require_lockfile_support(ctx.terraform_version)
+    binding.check_claim()
+
+    working_dirs = local_state_dirs(binding.environments_dir, state_directories(environment))
+    if not working_dirs:
+        return binding
+
+    # Before the first rename, so the renamed files are ignored in a project whose .gitignore an
+    # older Opsmith wrote.
+    ctx.git_repo.ensure_gitignore()
+    with ctx.events.waiting(STEP_STATE, "Moving Terraform state to the state bucket"):
+        pushed = move_local_state(binding, ctx.provisioner_factory, working_dirs, STEP_STATE)
+    bucket = binding.backend.entry().bucket
+
+    def shown(path: Path) -> str:
+        """:return: The path as the repository names it, when it is inside it."""
+        return str(path.relative_to(ctx.src_dir)) if path.is_relative_to(ctx.src_dir) else str(path)
+
+    ctx.interact.notify(
+        (
+            f"The Terraform state of '{environment.name}' is now kept in the state bucket"
+            f" '{bucket}', so any checkout can manage it. The local files were renamed"
+            " terraform.tfstate.migrated and kept as a backup."
+        ),
+        details={
+            "bucket": bucket,
+            "moved": [shown(path) for path in working_dirs],
+            "pushed": [shown(path) for path in pushed],
+        },
+    )
+    return binding
+
+
 def load_config(ctx: OpsmithContext) -> DeploymentConfig:
     """
     Reads the deployment configuration, insisting that there is one.
@@ -192,6 +320,54 @@ def strategy_for(ctx: OpsmithContext, environment: DeploymentEnvironment) -> Bas
 
 
 ResultT = TypeVar("ResultT", bound=OperationResult)
+
+
+#: How many uncommitted paths under ``.opsmith/`` the commit reminder names before it summarises
+#: the rest as a count. The notice's details carry every one of them.
+UNCOMMITTED_OPSMITH_SHOWN = 5
+
+
+def remind_to_commit(ctx: OpsmithContext):
+    """
+    Ends a command that changes ``.opsmith/`` with what it left uncommitted there, and in a
+    repository with no remote, with the warning that ``.opsmith/`` exists on this machine only.
+
+    A change to an environment reaches every other checkout - another machine, a CI runner - once
+    it is committed and pushed, and not before. Both are notices, so they land in the result's
+    ``notices`` and ``next_steps`` for a harness as well as on a terminal.
+
+    :param ctx: The run's context.
+    """
+    changed = ctx.git_repo.uncommitted_changes(under=ctx.deployments_path)
+    directory = ctx.deployments_path.name
+    if changed:
+        shown = ", ".join(changed[:UNCOMMITTED_OPSMITH_SHOWN])
+        if len(changed) > UNCOMMITTED_OPSMITH_SHOWN:
+            shown += f" and {len(changed) - UNCOMMITTED_OPSMITH_SHOWN} more"
+        ctx.interact.notify(
+            (
+                f"Uncommitted changes under {directory}/: {shown}. Other checkouts deploy the"
+                " configuration they hold, so they see these once they are committed and pushed."
+            ),
+            details={
+                "uncommitted": changed,
+                "next_steps": [f"Commit and push the changes under {directory}/."],
+            },
+        )
+
+    if not ctx.git_repo.has_remote():
+        ctx.interact.notify(
+            (
+                f"This repository has no remote, so {directory}/ - what every environment is"
+                " made of - exists on this machine only. Losing the machine loses it, even where"
+                " the Terraform state is kept in a state bucket."
+            ),
+            details={
+                "next_steps": [
+                    "Add a remote with 'git remote add origin <url>', then push.",
+                ]
+            },
+        )
 
 
 def reported(ctx: OpsmithContext, result: ResultT) -> ResultT:
@@ -279,12 +455,13 @@ def init_config(ctx: OpsmithContext) -> InitResult:
     app_name = ctx.interact.ask(
         "app.name", "Enter the application name", validate=must_not_be_blank
     )
-    deployment_config = DeploymentConfig(app_name=app_name, app_name_slug=slugify(app_name))
+    deployment_config = DeploymentConfig.for_new_project(app_name, slugify(app_name))
     ctx.git_repo.ensure_gitignore()
 
     config_path = deployment_config.save(ctx.deployments_path)
     ctx.events.log(STEP_CONFIG, f"Deployment configuration written to: {config_path}")
 
+    remind_to_commit(ctx)
     return reported(
         ctx,
         InitResult(
@@ -323,7 +500,7 @@ def run_setup(ctx: OpsmithContext) -> SetupResult:
         app_name = ctx.interact.ask(
             "app.name", "Enter the application name", validate=must_not_be_blank
         )
-        deployment_config = DeploymentConfig(app_name=app_name, app_name_slug=slugify(app_name))
+        deployment_config = DeploymentConfig.for_new_project(app_name, slugify(app_name))
         ctx.git_repo.ensure_gitignore()
 
     ctx.events.step(
@@ -370,6 +547,7 @@ def run_setup(ctx: OpsmithContext) -> SetupResult:
     config_path = deployment_config.save(ctx.deployments_path)
     ctx.events.log(STEP_CONFIG, f"Deployment configuration saved to: {config_path}")
 
+    remind_to_commit(ctx)
     return reported(ctx, _setup_result(ctx, deployment_config, dockerfiles=dockerfiles))
 
 
@@ -1113,6 +1291,11 @@ def create_environment(
         name = value.strip()
         if not name or name == CREATE_NEW_ENVIRONMENT:
             return "Enter a name for the new environment."
+        if name == GLOBAL_ENVIRONMENT:
+            return (
+                f"'{GLOBAL_ENVIRONMENT}' cannot name an environment: it is the directory the"
+                " regions' container registries are kept in."
+            )
         if is_deployed(ctx, name):
             return f"An environment named '{name}' already exists."
         return None
@@ -1125,6 +1308,10 @@ def create_environment(
     existing = next(
         (env for env in deployment_config.environments if env.name == environment_name), None
     )
+    if existing is None:
+        _refuse_environment_in_bucket(
+            ctx, deployment_config, provider_class(cloud_details), environment_name
+        )
     selected_strategy = ctx.interact.select(
         "env.strategy",
         "Select a deployment strategy for the new environment",
@@ -1157,6 +1344,7 @@ def create_environment(
         # output of this run, and a later `env create` picks the environment up from here.
         config_path = deployment_config.save(ctx.deployments_path)
         ctx.events.log(STEP_CONFIG, f"Deployment configuration saved to: {config_path}")
+        remind_to_commit(ctx)
         return reported(
             ctx,
             EnvCreateResult(
@@ -1171,6 +1359,7 @@ def create_environment(
     # Before anything applies Terraform, so the files it leaves in a working directory that must
     # not be committed are ignored in a project whose .gitignore an older Opsmith wrote.
     ctx.git_repo.ensure_gitignore()
+    prepare_state(ctx, deployment_config, environment, record_environment=True)
     result = strategy_for(ctx, environment).deploy(deployment_config, environment)
 
     config_path = deployment_config.save(ctx.deployments_path)
@@ -1184,7 +1373,42 @@ def create_environment(
         ),
     )
 
+    remind_to_commit(ctx)
     return reported(ctx, result)
+
+
+def _refuse_environment_in_bucket(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    provider: BaseCloudProvider,
+    environment_name: str,
+):
+    """
+    Refuses a new environment the state bucket already holds state for.
+
+    The configuration does not know it, so it was created from another checkout - a branch that
+    is not merged - and creating it again here would apply over what that one created. The claim
+    is checked on the way, so another project's bucket stops the run here too.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param provider: The provider the environment is being created on.
+    :param environment_name: The name it is being given.
+    :raises InvalidArgument: The bucket holds state for an environment of that name.
+    :raises StateConflict: Another project claimed the bucket.
+    """
+    binding = state_binding(ctx, deployment_config, provider)
+    if binding is None or not binding.holds_environment(environment_name):
+        return
+    raise InvalidArgument(
+        f"The state bucket already holds Terraform state for an environment named"
+        f" '{environment_name}', which this configuration does not declare. Nothing was created.",
+        hint=(
+            "It was created from another checkout: merge the branch that declares it and run the"
+            " command there, or give this environment another name."
+        ),
+        details={"environment": environment_name, "bucket": binding.backend.entry().bucket},
+    )
 
 
 def declares_questions(implementation: type, base: type) -> bool:
@@ -1376,9 +1600,60 @@ def release(
     environment = deployment_config.get_environment(environment_name)
     bind_environment(ctx, environment_name)
 
+    moved = _move_state_before_release(ctx, deployment_config, environment)
     result = strategy_for(ctx, environment).release(deployment_config, environment)
     ctx.events.log(STEP_SETUP, f"Deployment to '{environment_name}' environment completed.")
+    if moved:
+        remind_to_commit(ctx)
     return reported(ctx, result)
+
+
+def _move_state_before_release(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, environment: DeploymentEnvironment
+) -> bool:
+    """
+    Moves the environment's Terraform state to the bucket when this machine still holds it in a
+    local file, and otherwise does nothing - not even reach the cloud.
+
+    A release runs no Terraform of its own, so a move that cannot be made never holds it up: it
+    is reported as a warning and a notice, and the next release tries again.
+
+    :param ctx: The run's context.
+    :param deployment_config: What the repository deploys.
+    :param environment: The environment being released.
+    :return: Whether the state was moved, which leaves changes under ``.opsmith/`` to commit.
+    :raises InteractionCancelled: The person cancelled, which is never a reason to carry on.
+    :raises MissingAnswerError: A question had no answer, which is not either.
+    """
+    binding = state_binding(ctx, deployment_config, environment.cloud_provider_instance)
+    if binding is None:
+        return False
+    if not local_state_dirs(binding.environments_dir, state_directories(environment)):
+        return False
+    try:
+        prepare_state(ctx, deployment_config, environment)
+        return True
+    except (InteractionCancelled, MissingAnswerError):
+        raise
+    except OpsmithError as error:
+        ctx.events.warning(
+            STEP_STATE,
+            f"The Terraform state of '{environment.name}' was not moved to the state bucket:"
+            f" {error.message}",
+        )
+        ctx.interact.notify(
+            (
+                f"The Terraform state of '{environment.name}' is still on this machine only: it"
+                f" could not be moved to the state bucket ({error.message}). The release went"
+                " ahead, and the next one tries again."
+            ),
+            details={
+                "code": error.code,
+                "hint": error.hint,
+                "next_steps": [error.hint] if error.hint else [],
+            },
+        )
+        return False
 
 
 def update(
@@ -1418,10 +1693,12 @@ def update(
     ctx.events.log(STEP_CONFIG, f"Domain configuration updated in: {config_path}")
 
     ctx.git_repo.ensure_gitignore()
+    prepare_state(ctx, deployment_config, environment)
     result = strategy_for(ctx, environment).update(deployment_config, environment)
     ctx.events.log(
         STEP_SETUP, f"Configuration update for '{environment_name}' environment completed."
     )
+    remind_to_commit(ctx)
     return reported(ctx, result)
 
 
@@ -1555,11 +1832,13 @@ def resize_environment(
 
     found, instance_type = ctx.interact.supplied("env.instance_type")
     ctx.git_repo.ensure_gitignore()
+    prepare_state(ctx, deployment_config, environment)
     result = strategy_for(ctx, environment).resize(
         deployment_config,
         environment,
         str(instance_type) if found and instance_type else None,
     )
+    remind_to_commit(ctx)
     return reported(ctx, result)
 
 
@@ -1670,7 +1949,13 @@ def destroy_environment(
             details={"environment": environment_name, "key": "delete.confirm"},
         )
 
+    if is_deployed(ctx, environment_name):
+        prepare_state(ctx, deployment_config, environment)
+    else:
+        # Nothing was deployed, so nothing runs Terraform, and nothing reaches the bucket.
+        ctx.provisioner_factory.bind_state(None)
     result = strategy_for(ctx, environment).destroy(deployment_config, environment)
+    remind_to_commit(ctx)
     return reported(ctx, result)
 
 
@@ -1697,7 +1982,9 @@ __all__ = [
     "must_be_an_email",
     "must_not_be_blank",
     "plan_environment",
+    "prepare_state",
     "release",
+    "remind_to_commit",
     "reported",
     "resize_environment",
     "resolve_template",
@@ -1707,6 +1994,8 @@ __all__ = [
     "services_needing_domains",
     "set_env_vars",
     "settable_env_vars",
+    "state_binding",
+    "state_directories",
     "state_path",
     "strategy_for",
     "update",

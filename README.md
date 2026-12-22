@@ -35,6 +35,9 @@ The primary goal of Opsmith is to make cloud deployments accessible to all devel
     - [Monolithic](#monolithic)
   - [Deployments Directory](#deployments-directory)
     - [The configuration schema](#the-configuration-schema)
+  - [Terraform state](#terraform-state)
+    - [From another machine, or CI](#from-another-machine-or-ci)
+    - [Running Terraform by hand](#running-terraform-by-hand)
   - [Customizing a deployment](#customizing-a-deployment)
   - [Extending Opsmith](#extending-opsmith)
     - [Adding a Cloud Provider](#adding-a-cloud-provider)
@@ -45,7 +48,7 @@ The primary goal of Opsmith is to make cloud deployments accessible to all devel
 
 ### Installation
 
-1.  **Prerequisites**: Opsmith requires `Docker` and `Terraform` to be installed and available in your system's `PATH`.
+1.  **Prerequisites**: Opsmith requires `Docker` and `Terraform` 1.10 or newer to be installed and available in your system's `PATH`. Terraform 1.10 is the first that can lock state kept in a bucket, which is where Opsmith keeps it on AWS and GCP.
 
     -   **macOS (with [Homebrew](https://brew.sh/))**:
         ```shell
@@ -221,6 +224,8 @@ The skill tells the agent, in as many words:
   says why. Ask `opsmith paths` what a file is before writing it.
 - Never edit the rendered compose file, `state.yml`, Terraform state or Opsmith's records of what
   it wrote into a working directory.
+- Never touch the state bucket, delete a local state file, change `app_id`, or run
+  `terraform init -reconfigure` or `terraform state push`: Opsmith moves state itself.
 - Never run ansible by hand. Run terraform only to apply an edit to a live environment, after
   showing you the plan, and stop if it would destroy or replace anything.
 - Never destroy an environment the user has not named. There is no flag that approves an
@@ -281,7 +286,7 @@ progress to stderr:
 | 4 | an external tool failed: terraform, ansible or docker |
 | 5 | cloud credentials or permissions |
 | 6 | a model step could not produce a usable result |
-| 7 | state conflict |
+| 7 | Terraform state: another run holds the lock (`STATE_LOCKED`), or two copies of a module's state differ, or the state bucket belongs to another project (`STATE_CONFLICT`) |
 | 8 | something outside Opsmith has to happen first |
 
 #### Answering questions from the command line
@@ -435,8 +440,9 @@ change to make. Nothing edits the compose file to make a deploy pass.
 Opsmith keeps what it deploys with in a `.opsmith` directory at the root of your project, and the
 directory is meant to be committed: the configuration, the Dockerfiles, and each environment's
 working directories, which hold the Terraform modules and Ansible playbooks it runs. Terraform
-state and the values Opsmith last applied with are kept out of git by the `.gitignore` entries it
-adds.
+state is kept in a bucket in your cloud account ([Terraform state](#terraform-state)), and what
+is left of it on a machine, with the values Opsmith last applied with, is kept out of git by the
+`.gitignore` entries it adds.
 
 Every path in it belongs to one of four categories. `opsmith paths --env <env>` says which, file
 by file, and whether a template file has been edited.
@@ -445,11 +451,11 @@ by file, and whether a template file has been edited.
 |----------|-------|----------------|
 | owned | `deployments.yml`; `docker/<slug>/Dockerfile`, generated once; `files/` and `environments/<env>/files/`, the files services mount; the extension files you add to a working directory | you |
 | template | every file Opsmith copies into a working directory under `environments/<env>/`: Terraform modules, playbooks, `ansible.cfg`, and the compose snippets in `docker_compose_snippets/` | you, when you need to; Opsmith updates one only while it is untouched |
-| rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml`, rendered from the configuration by `env create` and `update` | nobody: an edit is refused |
-| state | `environments/<env>/state.yml`; `.opsmith-manifest.json` and `.opsmith-base/` in each working directory; `opsmith.auto.tfvars.json`; Terraform state and `.terraform/` | Opsmith only |
+| rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml`, rendered from the configuration by `env create` and `update`; `opsmith_backend.tf` in each Terraform module's directory, which says its state is in the state bucket | nobody: an edit is refused |
+| state | `environments/<env>/state.yml`; `.opsmith-manifest.json` and `.opsmith-base/` in each working directory; `opsmith.auto.tfvars.json`; `opsmith.tfplan`; Terraform state, `terraform.tfstate.migrated` and `.terraform/` | Opsmith only |
 
 `environments/global/<Provider>-<region>/` holds what the environments in one region share: the
-container registry.
+container registry, one per cloud account. `global` cannot name an environment.
 
 What Opsmith remembers rather than deploys - each environment's answers, the secrets it generated,
 which steps of a run have finished - is not in the repository at all. It is under
@@ -490,6 +496,89 @@ strategy turns the fields into running services is its own; the Monolithic strat
 deploy is judged: an `every_release` job on `env create`, `release` and `update`, a `first_deploy`
 job on `env create` only. `resources` is what one container needs at light load; the capacity plan
 sizes the machine from it, and writes in the model's estimate for a service that has none.
+
+### Terraform state
+
+On AWS and GCP, every Terraform module's state is kept in a bucket in the cloud account the
+environment deploys into: one bucket per app and account, shared by the app's environments in
+that account, and named `opsmith-<app slug>-<account id or project id>`. Opsmith creates it the
+first time a run writes to it - versioned, encrypted, never public, and tagged as Opsmith's - and
+records it under `state_buckets` in `deployments.yml`. A bucket someone else created can be used
+by writing its entry there yourself:
+
+```yaml
+state_buckets:
+  "AWS:123456789012": { bucket: our-terraform-state, region: us-east-1 }
+```
+
+The bucket's state for an app belongs to one project. `setup` gives a new project an `app_id` in
+`deployments.yml`, and the bucket records it beside the state, so a second project that happens to
+name its app the same, in the same account, stops with `STATE_CONFLICT` rather than apply over the
+first one's machines. When you copy `.opsmith/` into another repository to start a new project from
+it, delete `app_id` and `state_buckets` from the copy.
+
+Every Terraform run locks the module's state, so two runs - a person and an agent, say - cannot
+apply the same environment at once: the second stops with `STATE_LOCKED` (exit 7). The minimum
+permissions the bucket needs are in
+[docs/reference/2026-12-22-permissions.md](docs/reference/2026-12-22-permissions.md). A third-party cloud
+provider that offers no bucket keeps its state in local files, as before.
+
+#### Moving existing state
+
+An environment created before 1.1 has its state in `terraform.tfstate` files on the machine that
+deployed it. The first `release`, `update`, `env resize` or `destroy` of it on that machine moves
+each one to the bucket, the region's registry included, and renames the local file
+`terraform.tfstate.migrated`, as a backup. A copy the bucket already holds is not pushed again,
+and one that differs from the bucket's stops the move with `STATE_CONFLICT`, changing nothing. A
+`release` whose move fails warns and releases anyway; the other three stop. Until the move, those
+three stop everywhere else, naming the machine that holds the state.
+
+So after upgrading, release each environment once from the machine that deployed it, and commit
+what the release changed: the new `opsmith_backend.tf` files, and `app_id` and `state_buckets`.
+
+#### From another machine, or CI
+
+Everything else an environment is made of is in the repository, so a fresh clone with the cloud's
+credentials is all another machine needs - there is nothing to restore:
+
+```shell
+git clone <repository> && cd <repository>
+opsmith release --env prod
+opsmith update --env prod
+```
+
+A command that changes `.opsmith/` - `setup`, `env create`, `update`, `env resize`, `destroy` -
+ends by naming what it left uncommitted there, since other checkouts see a change once it is
+pushed. In a repository with no remote it also says that `.opsmith/` exists on that machine only:
+losing the machine would lose the configuration, though no longer the state.
+
+#### Running Terraform by hand
+
+`opsmith_backend.tf` names only the kind of backend; the bucket and the key are passed to
+`terraform init` on the command line, because a region's registry directory is shared by
+environments in different accounts. To initialize a module's directory by hand - on a machine
+where Opsmith has not run Terraform in it - pass the same settings Opsmith passes:
+
+```shell
+cd .opsmith/environments/prod/virtual_machine
+terraform init -reconfigure \
+  -backend-config=bucket=opsmith-myapp-123456789012 \
+  -backend-config=key=myapp/tfstate/prod/virtual_machine/terraform.tfstate \
+  -backend-config=region=us-east-1 \
+  -backend-config=encrypt=true -backend-config=use_lockfile=true
+```
+
+The key is the directory's path under `.opsmith/environments/`. On GCP, pass `bucket` and
+`prefix=myapp/tfstate/prod/virtual_machine` instead. A module whose own `.tf` file declares a
+backend keeps its state where that file says, and Opsmith leaves it alone.
+
+#### Deleting the bucket
+
+Opsmith never deletes the bucket, because an environment created on a branch that is not merged
+may still be using it. `destroy` deletes the keys of the modules it destroyed, and versioning keeps
+their previous objects. Once no environment of the app is left in an account, delete the bucket
+yourself: empty it, every object version included, then delete it from the console or with
+`aws s3 rb` or `gcloud storage buckets delete`, and remove its entry from `state_buckets`.
 
 ### Customizing a deployment
 
@@ -539,9 +628,10 @@ Opsmith does not track whether a change has been applied. Run the command that a
 
 To apply Terraform by hand, in the module's working directory:
 
-1. Run `terraform plan`. It needs no flags: `opsmith.auto.tfvars.json` holds the values Opsmith
-   last applied the module with. It is on the machine where Opsmith last applied it, as the
-   Terraform state is.
+1. Run `terraform plan`. It needs no flags on the machine where Opsmith last applied the module:
+   `opsmith.auto.tfvars.json` holds the values it applied the module with, and `.terraform/`
+   points at the module's state in the state bucket. Elsewhere, initialize the directory first,
+   as [Running Terraform by hand](#running-terraform-by-hand) shows.
 2. Read the plan. Stop if it would destroy or replace anything: `env resize` refuses such a plan
    for the machine, and a hand run has no such guard.
 3. Run `terraform apply`.
@@ -551,6 +641,11 @@ its instance id or the registry's URL: nothing reads the new value back. And do 
 hand: the deploy playbook's variables include the whole `.env`, which is never left on disk.
 
 #### After upgrading Opsmith
+
+An environment created before 1.1 keeps its Terraform state in local files on the machine that
+deployed it, and its first `release`, `update`, `env resize` or `destroy` there moves the state to
+the bucket. Release each environment once from that machine after upgrading, then commit what the
+release changed: see [Moving existing state](#moving-existing-state).
 
 An untouched file follows Opsmith's default, so an upgrade replaces it the next time it is used.
 An edited file whose default the upgrade changed stops that run with `TEMPLATE_DRIFT` (exit 2),

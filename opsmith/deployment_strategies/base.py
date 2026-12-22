@@ -6,7 +6,7 @@ import platform
 import time
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Dict, List, Optional, Type
+from typing import Dict, List, Optional, Sequence, Type
 
 from pydantic_ai import Agent
 
@@ -24,6 +24,7 @@ from opsmith.core.errors import (
     InvalidConfig,
     OpsmithError,
     TerraformFailed,
+    UnknownEnvironment,
 )
 from opsmith.core.events import (
     STEP_BUILD,
@@ -44,6 +45,7 @@ from opsmith.core.results import (
     RunResult,
     UpdateResult,
 )
+from opsmith.core.state_backend import STATE_FILE, declares_backend
 from opsmith.types import (
     CapacityEstimate,
     CapacityPlan,
@@ -206,6 +208,99 @@ class BaseDeploymentStrategy(abc.ABC):
     def _get_env_state_path(self, environment_name: str) -> Path:
         return self.deployments_path / "environments" / environment_name / "state.yml"
 
+    def _registry_path(self, environment: DeploymentEnvironment) -> Path:
+        """
+        The working directory of the container registry an environment's region shares.
+
+        The directory name keeps the provider's own casing: it addresses Terraform state that
+        already exists in a user's project, so it cannot be normalised after the fact. It is
+        shared by the region's environments in every account, each of which keeps the registry's
+        state in its own account's bucket.
+
+        :param environment: The environment.
+        :return: The directory.
+        """
+        provider_name = environment.cloud_provider_instance.name()
+        return (
+            self.deployments_path
+            / "environments"
+            / "global"
+            / f"{provider_name}-{environment.cloud_provider_detail.region}"
+            / "container_registry"
+        )
+
+    def _require_terraform_state(
+        self, environment: DeploymentEnvironment, working_dirs: Sequence[Path]
+    ):
+        """
+        Stops a run before Terraform touches a module that some ``state.yml`` records as created
+        but whose state is nowhere to be found: planning against no state plans a second copy.
+
+        A directory whose state is in the bucket is looked for there, and any other in its local
+        file. A directory that declares a backend of its own is not looked for: its state is
+        wherever that file says.
+
+        :param environment: The environment the run is about.
+        :param working_dirs: The working directories of the recorded modules about to be run.
+        :raises UnknownEnvironment: A module's state is missing.
+        """
+        state = self.provisioners.state
+        missing: List[Path] = []
+        for working_dir in working_dirs:
+            if declares_backend(working_dir):
+                continue
+            if state is not None and state.covers(working_dir):
+                if state.snapshot(working_dir) is None:
+                    missing.append(working_dir)
+            elif not (working_dir / STATE_FILE).exists():
+                missing.append(working_dir)
+        if not missing:
+            return
+
+        if state is not None:
+            hint = (
+                "The state is on the machine that deployed the environment: run this command, or"
+                f" 'opsmith release --env {environment.name}', there once and it moves to the"
+                " state bucket. Otherwise restore it from the bucket's previous object versions."
+            )
+        else:
+            hint = (
+                "Run the command from the checkout the environment was created from: its"
+                " Terraform state is kept beside its files under .opsmith/environments/."
+            )
+        raise UnknownEnvironment(
+            f"There is no Terraform state for {', '.join(str(path) for path in missing)}, which"
+            f" '{environment.name}' records as created. Nothing was changed.",
+            hint=hint,
+            details={
+                "environment": environment.name,
+                "missing": [str(path) for path in missing],
+                "path": str(missing[0]),
+            },
+        )
+
+    def _forget_terraform_state(self, working_dirs: Sequence[Path]):
+        """
+        Deletes the state of modules just destroyed from the bucket: exactly their keys, never a
+        prefix. A delete that fails only warns, since what it would delete describes nothing.
+
+        :param working_dirs: The working directories whose modules were destroyed.
+        """
+        state = self.provisioners.state
+        if state is None:
+            return
+        bound = [working_dir for working_dir in working_dirs if state.binds(working_dir)]
+        if not bound:
+            return
+        try:
+            state.delete(bound)
+        except OpsmithError as error:
+            self.events.warning(
+                STEP_DESTROY,
+                f"The Terraform state of the destroyed modules was left in the state bucket:"
+                f" {error.message}",
+            )
+
     def _setup_container_registry(
         self, deployment_config: DeploymentConfig, environment: DeploymentEnvironment
     ) -> str:
@@ -217,15 +312,7 @@ class BaseDeploymentStrategy(abc.ABC):
         cloud_provider_instance = environment.cloud_provider_instance
         provider_name = cloud_provider_instance.name()
 
-        # The directory name keeps the provider's own casing: it addresses terraform state that
-        # already exists in a user's project, so it cannot be normalised after the fact.
-        registry_infra_path = (
-            self.deployments_path
-            / "environments"
-            / "global"
-            / f"{cloud_provider_instance.name()}-{environment.cloud_provider_detail.region}"
-            / "container_registry"
-        )
+        registry_infra_path = self._registry_path(environment)
         tf = self.provisioners.terraform(registry_infra_path, step=STEP_REGISTRY)
 
         variables = {

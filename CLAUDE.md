@@ -68,7 +68,7 @@ and is the first thing a new user does.
 | Module | Holds |
 |--------|-------|
 | `cli/` | Everything that knows about a terminal: `app.py` (Typer assembly, global options, the error handler), `output.py` (renderers), `interaction.py` (`TerminalInteraction`), `state.py` (`CliState`), `flags.py` (the flag-to-answer table), `skill_refs.py` (the skill reference generator, here because it walks the Typer app), `agent_install.py` (where the skill goes in each harness), `commands/` (one per command, plus the `@requires` and `@no_model` declarations in its `__init__.py`) |
-| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py`, `templates.py` (hashing, the manifest, materializing a working directory, the `template` commands' logic), `ownership.py` (what every path under `.opsmith/` is) |
+| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py`, `templates.py` (hashing, the manifest, materializing a working directory, the `template` commands' logic), `ownership.py` (what every path under `.opsmith/` is), `state_backend.py` (the state bucket's protocol, the binding a run's provisioners share, the claim, the move of local state) |
 | `cloud_providers/` | AWS and GCP, plus the registry third parties plug into |
 | `deployment_strategies/` | `base.py` holds the shared steps; the `monolithic/` package composes them in `strategy.py`, `bindings.py` says what references resolve to on its one machine, and `compose.py` is the pure renderer from config, bindings and answers to a `ComposeBundle` |
 | `infra/` | `providers.py`, the registry of what Opsmith knows about each infrastructure provider: port, images, connection URL, the credential env keys each image reads, accepted settings, sizing |
@@ -293,6 +293,28 @@ while the directories on disk are all lower-case. Working-directory names built 
 users' existing projects. `destroy` materializes no Terraform module before destroying with it:
 an environment is destroyed with the files that created it.
 
+Terraform state is kept in a bucket on AWS and GCP, and no strategy knows. A provider offers one
+through `state_backend(app_slug, recorded)` (`S3StateBackend` in `aws.py`, `GCSStateBackend` in
+`gcp.py`; the base returns `None`, so a plugin provider keeps local state). Every operation that
+runs Terraform calls `prepare_state` in `core/operations.py`, which binds a `StateBinding` on the
+factory with `bind_state`, checks the Terraform version (1.10, for `use_lockfile`) and the claim,
+and moves any local `terraform.tfstate` there first (`move_local_state`: decide every directory,
+then `state push` and rename to `.migrated`). The factory hands the binding to every working
+directory under `.opsmith/environments/`, so a plugin strategy's directories are bound too. The
+provisioner then writes `opsmith_backend.tf` - only `backend "s3" {}`, since a region's registry
+directory is shared across accounts - and passes the bucket and the key on `init -reconfigure`,
+initializes before `destroy` and `get_output`, and maps a held lock to `STATE_LOCKED`. The binding
+reaches the cloud only when asked: the claim is read before the first read, and the bucket created,
+`app_id` and `state_buckets` saved, and the claim written before the first write. A module whose
+own `.tf` declares a backend is left alone (`declares_backend`). The strategy's half is
+`_require_terraform_state`, which stops a run before Terraform touches a module some `state.yml`
+records but whose state is nowhere, and `_forget_terraform_state`, which deletes exactly the keys
+`destroy` destroyed. The registry is identified by provider, account and region
+(`DeploymentEnvironment.shares_account_and_region`); its `global/` directory goes only with the
+last environment of the provider and region. Tests reach no bucket: an autouse fixture in
+`conftest.py` makes AWS and GCP offer none, `FakeStateBackend` is the bucket behind a real
+binding, and a bound `FakeTerraformProvisioner` writes snapshots into it instead of a local file.
+
 ### Plugins
 
 Cloud providers, deployment strategies and LLM models are singleton registries loaded from entry
@@ -327,15 +349,19 @@ is rendered, not written by the model.
 `deployments.yml`, `docker/<slug>/Dockerfile` and extension files are owned by people and agents;
 the template files in `environments/<env>/<module>/` follow Opsmith's defaults until someone edits
 them; `docker_compose_deploy/docker-compose.yml` is rendered, and refused when edited;
-`environments/<env>/state.yml`, the manifests, base copies and Terraform state are opsmith's alone.
+`opsmith_backend.tf` is rendered too; `environments/<env>/state.yml`, the manifests, base copies,
+`app_id`, `state_buckets` and Terraform state are opsmith's alone.
 `opsmith/core/ownership.py` is the one place that says so: `opsmith paths` prints it and the
 skill's `references/ownership.md` is generated from it, so a new kind of file gets its row there.
-`GitRepo.ensure_gitignore` holds Opsmith's block - the Terraform state patterns and
-`opsmith.auto.tfvars.json` - and appends whichever of `GITIGNORE_PATTERNS` the file lacks. It runs
-on `setup` and before `env create`, `update` and `env resize`, so a pattern added to the block
+`GitRepo.ensure_gitignore` holds Opsmith's block - the Terraform state patterns, the moved
+state, `opsmith.tfplan` and `opsmith.auto.tfvars.json` - and appends whichever of
+`GITIGNORE_PATTERNS` the file lacks. It runs on `setup`, before `env create`, `update` and
+`env resize`, and before a move renames anything, so a pattern added to the block
 reaches an existing project on its next run that applies Terraform. Still, nothing goes in the
 repository merely to be ignored: `answers.yml`, `secrets.yml`, `steps.yml` and the rendered
-`files/` are outside it entirely.
+`files/` are outside it entirely. A command that changes `.opsmith/` ends with `remind_to_commit`,
+which names what it left uncommitted there and warns of a repository with no remote: other
+checkouts see a change once it is pushed.
 
 `state.yml` existing is what says an environment has been deployed — `MonolithicDeploymentState.load`
 raises `UnknownEnvironment` without it and `destroy` removes the directory — so nothing that has
@@ -373,8 +399,9 @@ phase from 2 on owns its part of the skill**, under the migration plan's definit
 Where a shipped part departs from its spec is recorded under *As built*, not here: phase 0's in
 [its README](docs/specs/2026-09-04-phase-0-headless-core/README.md#as-built), phase 1's at the
 end of [its spec](docs/specs/2026-09-04-phase-1-harness-integration.md#as-built), phase 2's
-in [its README](docs/specs/2026-09-04-phase-2-service-model-v2/README.md#as-built), and phase 3's
-at the end of [its spec](docs/specs/2026-09-04-phase-3-customization.md#as-built). Read the
+in [its README](docs/specs/2026-09-04-phase-2-service-model-v2/README.md#as-built), phase 3's
+at the end of [its spec](docs/specs/2026-09-04-phase-3-customization.md#as-built), and phase 4's
+at the end of [its spec](docs/specs/2026-09-04-phase-4-remote-state.md#as-built). Read the
 entries for the parts a new part depends on before starting it. Two of phase 0's look forward:
 the answer store is outside the repository, which the phase 3 and 4 specs were written before,
 and there is no `--yes`.

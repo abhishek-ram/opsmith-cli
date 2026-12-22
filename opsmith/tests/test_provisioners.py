@@ -174,21 +174,28 @@ def test_a_missing_executable_is_reported_with_the_tool_to_install(factory, tmp_
 
 
 def test_terraform_outputs_are_read_back_as_values(factory, tmp_path: Path):
-    """Terraform wraps each output in a value object; the caller wants the values."""
+    """
+    Terraform wraps each output in a value object; the caller wants the values. The directory is
+    initialized first, so the outputs come from wherever its state is kept.
+    """
     provisioner = factory.terraform(tmp_path / "run")
     completed = MagicMock(stdout=json.dumps({"registry_url": {"value": "registry.test/app"}}))
 
-    with patch("subprocess.run", return_value=completed):
-        assert provisioner.get_output() == {"registry_url": "registry.test/app"}
+    with patch.object(provisioner, "_run_command", return_value={}) as run_command:
+        with patch("subprocess.run", return_value=completed):
+            assert provisioner.get_output() == {"registry_url": "registry.test/app"}
+
+    assert run_command.call_args_list[0].args[0][:2] == ["terraform", "init"]
 
 
 def test_unreadable_terraform_outputs_are_reported_as_a_failure(factory, tmp_path: Path):
     """Terraform writing something that is not JSON is a failure, not a crash."""
     provisioner = factory.terraform(tmp_path / "run")
 
-    with patch("subprocess.run", return_value=MagicMock(stdout="not json at all")):
-        with pytest.raises(TerraformFailed) as raised:
-            provisioner.get_output()
+    with patch.object(provisioner, "_run_command", return_value={}):
+        with patch("subprocess.run", return_value=MagicMock(stdout="not json at all")):
+            with pytest.raises(TerraformFailed) as raised:
+                provisioner.get_output()
 
     assert "JSON" in raised.value.message
 
@@ -198,9 +205,10 @@ def test_failing_to_read_terraform_outputs_carries_the_stderr(factory, tmp_path:
     provisioner = factory.terraform(tmp_path / "run")
     failure = subprocess.CalledProcessError(1, "terraform output", stderr="no state file")
 
-    with patch("subprocess.run", side_effect=failure):
-        with pytest.raises(TerraformFailed) as raised:
-            provisioner.get_output()
+    with patch.object(provisioner, "_run_command", return_value={}):
+        with patch("subprocess.run", side_effect=failure):
+            with pytest.raises(TerraformFailed) as raised:
+                provisioner.get_output()
 
     assert raised.value.details["output_tail"] == "no state file"
 

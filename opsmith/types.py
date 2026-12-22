@@ -1,3 +1,4 @@
+import uuid
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Type, Union
@@ -13,6 +14,7 @@ from opsmith.cloud_providers.base import (
     MachineType,
 )
 from opsmith.core.errors import InvalidConfig, UnknownEnvironment
+from opsmith.core.state_backend import StateBucket
 from opsmith.settings import settings
 
 
@@ -729,6 +731,29 @@ class DeploymentEnvironment(BaseModel):
         """Retrieves the cloud provider details for the environment."""
         return self.cloud_provider_instance.provider_detail
 
+    def shares_provider_and_region(self, other: "DeploymentEnvironment") -> bool:
+        """
+        :param other: Another environment.
+        :return: Whether the two run in the same provider's region, whatever their accounts:
+            what decides whether they share the region's working directory under ``global/``.
+        """
+        return (
+            self.cloud_provider_instance.name() == other.cloud_provider_instance.name()
+            and self.cloud_provider_detail.region == other.cloud_provider_detail.region
+        )
+
+    def shares_account_and_region(self, other: "DeploymentEnvironment") -> bool:
+        """
+        :param other: Another environment.
+        :return: Whether the two run in the same account and region of the same provider: what
+            decides whether they share a container registry, and its state.
+        """
+        return (
+            self.shares_provider_and_region(other)
+            and self.cloud_provider_instance.account_ref()
+            == other.cloud_provider_instance.account_ref()
+        )
+
 
 class DeploymentConfig(ServiceList):
     """Describes the deployment config for the repository, listing all services."""
@@ -736,9 +761,54 @@ class DeploymentConfig(ServiceList):
     schema_version: int = Field(2, description="The version of this file's schema.")
     app_name: str = Field(..., description="The name of the application.")
     app_name_slug: str = Field(..., description="The slugified name of the application.")
+    app_id: Optional[str] = Field(
+        None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The project's id, written once by setup and never changed: a state bucket's claim"
+            " names it, so another project with the same app name in the same account cannot"
+            " use this one's Terraform state. Delete it from a configuration copied into another"
+            " repository."
+        ),
+    )
+    state_buckets: Dict[str, StateBucket] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=(
+            "The bucket each cloud account keeps this app's Terraform state in, by provider and"
+            " account, such as 'AWS:123456789012'. Opsmith records the bucket it creates or finds;"
+            " an entry written by hand names a bucket someone else created."
+        ),
+    )
     environments: List[DeploymentEnvironment] = Field(
         default_factory=list, description="A list of deployment environments."
     )
+
+    @classmethod
+    def for_new_project(cls, app_name: str, app_name_slug: str) -> "DeploymentConfig":
+        """
+        Starts the configuration of a project that has none, with an id of its own.
+
+        :param app_name: The application's name.
+        :param app_name_slug: Its slug.
+        :return: A configuration with no services and no environments yet.
+        """
+        config = cls(app_name=app_name, app_name_slug=app_name_slug)
+        config.assign_app_id()
+        return config
+
+    def assign_app_id(self) -> bool:
+        """
+        Gives the project an id when it has none. The id is random, never derived from the app's
+        name, the repository or the account, which are exactly what two projects can share, and
+        an id that is set is never replaced.
+
+        :return: Whether an id was assigned, which leaves the configuration to be saved.
+        """
+        if self.app_id:
+            return False
+        self.app_id = str(uuid.uuid4())
+        return True
 
     @property
     def environment_names(self) -> List[str]:

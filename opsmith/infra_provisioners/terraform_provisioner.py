@@ -8,8 +8,22 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from opsmith.core.errors import TerraformFailed
+from opsmith.core.errors import (
+    OpsmithError,
+    StateConflict,
+    StateLocked,
+    TerraformFailed,
+)
 from opsmith.core.events import EventSink
+from opsmith.core.state_backend import (
+    BACKEND_FILE,
+    MOVED_STATE_FILE,
+    STATE_FILE,
+    StateBinding,
+    backend_file_text,
+    declares_backend,
+)
+from opsmith.core.templates import check_rendered, write_rendered
 from opsmith.infra_provisioners.base_provisioner import BaseInfrastructureProvisioner
 
 #: The file a reviewed plan is saved to, so what is applied is exactly what was reviewed.
@@ -21,6 +35,12 @@ INPUTS_FILE = "opsmith.auto.tfvars.json"
 
 #: A variable block in a Terraform file.
 _VARIABLE_BLOCK = re.compile(r'^variable\s+"([^"]+)"', flags=re.MULTILINE)
+
+#: What Terraform prints when another run holds the lock on a state.
+LOCK_ERROR = "Error acquiring the state lock"
+
+#: The lock's id, in what Terraform prints about a held lock.
+_LOCK_ID = re.compile(r"^\s*ID:\s+(\S+)", flags=re.MULTILINE)
 
 
 class PlannedChange(BaseModel):
@@ -59,12 +79,21 @@ class PlannedChangeList(BaseModel):
 class TerraformProvisioner(BaseInfrastructureProvisioner):
     """A wrapper for running terraform commands."""
 
-    def __init__(self, working_dir: Path, events: EventSink, step: str, templates_dir: Path):
+    def __init__(
+        self,
+        working_dir: Path,
+        events: EventSink,
+        step: str,
+        templates_dir: Path,
+        state: Optional[StateBinding] = None,
+    ):
         """
         :param working_dir: Directory the terraform configuration lives and runs in.
         :param events: Sink the streamed output is reported to.
         :param step: The step name every event from this provisioner carries.
         :param templates_dir: Root of the template tree to copy configurations from.
+        :param state: The state bucket the directory's state is kept in, or None for a local
+            file.
         """
         super().__init__(
             working_dir=working_dir,
@@ -75,6 +104,162 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
             templates_dir=templates_dir,
             error_class=TerraformFailed,
         )
+        self.state = state
+        self._initialized = False
+
+    def _bound_state(self) -> Optional[StateBinding]:
+        """
+        :return: The bucket the directory's state is kept in, or None when it is kept in a local
+            file or wherever a backend the directory declares itself says.
+        """
+        if self.state is None or declares_backend(self.working_dir):
+            return None
+        return self.state
+
+    def _write_backend_file(self, state: StateBinding):
+        """
+        Writes the file that tells Terraform the state is in a bucket, and records it so an edit
+        to it is refused.
+
+        :param state: The bucket.
+        :raises TemplateInvalid: The file was edited by hand.
+        """
+        check_rendered(
+            self.working_dir,
+            BACKEND_FILE,
+            hint=(
+                f"Delete {BACKEND_FILE} and run the command again: Opsmith writes it. A backend of"
+                " your own goes in a .tf file of your own, and Opsmith then leaves the directory's"
+                " state where that file says."
+            ),
+        )
+        text = backend_file_text(state.backend_type)
+        path = self.working_dir / BACKEND_FILE
+        if path.is_file() and path.read_text(encoding="utf-8") == text:
+            return
+        write_rendered(self.working_dir, BACKEND_FILE, text)
+
+    def _backend_arguments(self, state: StateBinding) -> List[str]:
+        """
+        :param state: The bucket.
+        :return: The ``init`` arguments that connect the directory to its key in the bucket,
+            whatever ``.terraform/`` says it was connected to before.
+        """
+        arguments = ["-reconfigure"]
+        for key, value in state.backend_config(self.working_dir).items():
+            arguments.append(f"-backend-config={key}={value}")
+        return arguments
+
+    def _init(self, writes: bool = True):
+        """
+        Runs ``terraform init``, once for this provisioner, never prompting.
+
+        With a bucket, the backend file is written and the bucket's pairs passed, and a local
+        state beside the files stops the run: that state has not moved, and Terraform would
+        leave it behind.
+
+        :param writes: Whether the command that follows writes state, which is what has the
+            bucket created. A command that only reads has the claim checked and nothing more.
+        :raises StateConflict: A local state has not moved to the bucket.
+        :raises TerraformFailed: terraform is missing, or the init failed.
+        """
+        if self._initialized:
+            return
+        command = ["terraform", "init", "-input=false", "-no-color"]
+        state = self._bound_state()
+        if state is not None:
+            if (self.working_dir / STATE_FILE).exists():
+                raise StateConflict(
+                    f"{self.working_dir} holds a local Terraform state that has not moved to the"
+                    " state bucket, so Terraform was not run.",
+                    hint=(
+                        "Run the command again: Opsmith moves a local state to the bucket before it"
+                        f" runs Terraform, and renames the file {MOVED_STATE_FILE}."
+                    ),
+                    details={"working_dir": str(self.working_dir)},
+                )
+            if writes:
+                state.ready_for_writes()
+            else:
+                state.check_claim()
+            self._write_backend_file(state)
+            command.extend(self._backend_arguments(state))
+        self._run_command(command)
+        self._initialized = True
+
+    def _holds_nothing(self) -> bool:
+        """
+        :return: Whether the directory's state is in the bucket and the bucket holds none for it,
+            which is a module with nothing to destroy and no outputs. Asked only before ``init``.
+        """
+        state = self._bound_state()
+        return (
+            state is not None and not self._initialized and state.snapshot(self.working_dir) is None
+        )
+
+    def _run_command(
+        self, command: List[str], env: Optional[Dict[str, str]] = None
+    ) -> Dict[str, str]:
+        """
+        Runs a terraform command, telling a lock another run holds from any other failure.
+
+        :param command: The argument vector to run.
+        :param env: Extra environment variables for the process.
+        :return: What the base provisioner returns.
+        :raises StateLocked: Another run holds the lock on the directory's state.
+        :raises TerraformFailed: terraform is missing, or the command failed.
+        """
+        try:
+            return super()._run_command(command, env=env)
+        except TerraformFailed as error:
+            tail = str(error.details.get("output_tail", ""))
+            if LOCK_ERROR not in tail:
+                raise
+            match = _LOCK_ID.search(tail)
+            lock_id = match.group(1) if match else None
+            raise StateLocked(
+                f"Another run holds the lock on the Terraform state of {self.working_dir}, so"
+                " nothing was changed.",
+                hint=(
+                    "Wait for the other run to finish, then run the command again. Only if it is"
+                    f" known to be gone, run 'terraform force-unlock {lock_id or '<lock id>'}' in"
+                    " the working directory."
+                ),
+                details={
+                    "working_dir": str(self.working_dir),
+                    "lock_id": lock_id,
+                    "command": " ".join(command),
+                },
+            )
+
+    def push_state(self):
+        """
+        Puts the directory's local state into its key in the bucket: ``init`` connects to the
+        bucket without moving anything, and ``state push`` writes the local file there, which
+        Terraform refuses over another lineage or a later serial. The local file is left as it
+        was; the caller renames it.
+
+        A backend file written here is taken away again when the push fails, so a directory whose
+        state did not move is left as it was found.
+
+        :raises TerraformFailed: terraform is missing, or the push failed.
+        """
+        state = self._bound_state()
+        assert state is not None, "Only a directory whose state goes in a bucket is pushed."
+        backend_file = self.working_dir / BACKEND_FILE
+        created = not backend_file.exists()
+        try:
+            state.ready_for_writes()
+            self._write_backend_file(state)
+            command = ["terraform", "init", "-input=false", "-no-color"]
+            command.extend(self._backend_arguments(state))
+            self._run_command(command)
+            self._run_command(["terraform", "state", "push", STATE_FILE])
+        except OpsmithError:
+            if created:
+                backend_file.unlink(missing_ok=True)
+            raise
+        self._initialized = True
 
     def _declared_variables(self) -> Set[str]:
         """
@@ -153,7 +338,7 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         :raises TerraformFailed: terraform is missing, or the apply failed.
         """
         self._write_inputs(variables, env_vars)
-        self._run_command(["terraform", "init", "-no-color"])
+        self._init()
         command = ["terraform", "apply", "-auto-approve", "-no-color"]
         vars_list, tf_env_vars = self._build_vars(variables, env_vars)
         command.extend(vars_list)
@@ -163,12 +348,22 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
     def destroy(self, variables: Mapping[str, Any], env_vars: Optional[Mapping[str, Any]] = None):
         """
         Destroys the terraform-managed infrastructure, with the files that created it: nothing in
-        the working directory is written first.
+        the working directory is written first but the backend file. It initializes first, so a
+        checkout that never ran this module destroys what the bucket says it created; a module
+        whose state the bucket does not hold has nothing to destroy, and no bucket is created to
+        find that out.
 
         :param variables: The Terraform variables.
         :param env_vars: The provider's details.
         :raises TerraformFailed: terraform is missing, or the destroy failed.
         """
+        if self._holds_nothing():
+            self.events.log(
+                self.step,
+                f"The state bucket holds no state for {self.working_dir}: nothing to destroy.",
+            )
+            return
+        self._init()
         command = ["terraform", "destroy", "-auto-approve", "-no-color"]
         vars_list, tf_env_vars = self._build_vars(variables, env_vars)
         command.extend(vars_list)
@@ -189,7 +384,7 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         :raises TerraformFailed: terraform is missing, or the plan failed.
         """
         self._write_inputs(variables, env_vars)
-        self._run_command(["terraform", "init", "-no-color"])
+        self._init()
         command = ["terraform", "plan", "-no-color", f"-out={PLAN_FILE}"]
         vars_list, tf_env_vars = self._build_vars(variables, env_vars)
         command.extend(vars_list)
@@ -211,16 +406,21 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         :raises TerraformFailed: terraform is missing, or the apply failed - including when the
             infrastructure changed since the plan was made, which Terraform refuses.
         """
+        self._init()
         self._run_command(["terraform", "apply", "-auto-approve", "-no-color", PLAN_FILE])
         (self.working_dir / PLAN_FILE).unlink(missing_ok=True)
 
     def get_output(self) -> Dict[str, Any]:
         """
-        Retrieves terraform outputs from the working directory.
+        Retrieves terraform outputs from the working directory, initializing it first so the
+        outputs are the bucket's.
 
-        :return: The output names mapped to their values.
+        :return: The output names mapped to their values: none when the bucket holds no state.
         :raises TerraformFailed: terraform is missing, failed, or wrote something that is not JSON.
         """
+        if self._holds_nothing():
+            return {}
+        self._init(writes=False)
         outputs = self._json_command(["terraform", "output", "-json"], "read Terraform outputs")
         return {key: value["value"] for key, value in outputs.items()}
 

@@ -31,6 +31,7 @@ from opsmith.core.errors import (
     EXIT_CODES,
     AnsibleFailed,
     CapacityUnsatisfiable,
+    CloudPermission,
     DeployUnhealthy,
     InteractionCancelled,
     InvalidArgument,
@@ -42,6 +43,7 @@ from opsmith.core.errors import (
 )
 from opsmith.core.interaction import HeadlessInteraction
 from opsmith.core.results import ResourceKind
+from opsmith.core.state_backend import STATE_FILE, StateBinding
 from opsmith.core.templates import (
     MANIFEST_NAME,
     Manifest,
@@ -62,6 +64,7 @@ from opsmith.deployment_strategies.monolithic.validation import (
     health_wait_seconds,
 )
 from opsmith.infra_provisioners.terraform_provisioner import (
+    PLAN_FILE,
     PlannedChange,
     PlannedChangeList,
 )
@@ -71,6 +74,7 @@ from opsmith.tests.conftest import (
     FakeInteraction,
     FakeMachine,
     FakeProvisionerFactory,
+    FakeStateBackend,
     RecordingSink,
 )
 from opsmith.types import (
@@ -3412,6 +3416,9 @@ def test_a_resize_terraform_would_make_by_replacing_the_machine_is_refused(
 
     assert raised.value.details["replaced"] == ["aws_instance.app_server"]
     assert "terraform:apply_plan:virtual_machine" not in provisioners.actions()
+    assert not (
+        ctx.deployments_path / "environments" / "prod" / "virtual_machine" / PLAN_FILE
+    ).exists()
     state = MonolithicDeploymentState.load(
         ctx.deployments_path / "environments" / "prod" / "state.yml"
     )
@@ -3608,3 +3615,181 @@ def test_a_source_that_climbs_out_of_the_files_directories_is_refused(
         strategy.deploy(deployment_config, environment)
 
     assert raised.value.details == {"path": "services.0.files.0.source", "source": "../notes.txt"}
+
+
+# --- remote state: the state check, and destroy's keys ---------------------------------------
+
+
+class AccountFakeCloudDetail(FakeCloudDetail):
+    """The test provider's detail, with the account a real provider's bucket is chosen by."""
+
+    account: str = Field(default="111111111111", description="The account deployed into.")
+
+
+@pytest.fixture
+def accounts(monkeypatch):
+    """Gives the test provider accounts, as AWS and GCP have, so two can share a region."""
+    monkeypatch.setattr(
+        FakeCloudProvider, "get_detail_model", classmethod(lambda cls: AccountFakeCloudDetail)
+    )
+    monkeypatch.setattr(FakeCloudProvider, "account_ref", lambda self: self.provider_detail.account)
+
+
+@pytest.fixture
+def bucket(ctx: OpsmithContext, deployment_config: DeploymentConfig) -> FakeStateBackend:
+    """The account's state bucket, bound to the run's provisioners as prepare_state binds it."""
+    backend = FakeStateBackend(key="FAKE:111111111111")
+    ctx.provisioner_factory.bind_state(
+        StateBinding(
+            backend=backend,
+            config=deployment_config,
+            environments_dir=ctx.deployments_path / "environments",
+            save_config=lambda: None,
+        )
+    )
+    return backend
+
+
+VM_KEY = "acme-app/tfstate/prod/virtual_machine/terraform.tfstate"
+REGISTRY_KEY = "acme-app/tfstate/global/FAKE-us-test-1/container_registry/terraform.tfstate"
+
+
+def test_a_bound_deploy_keeps_every_module_state_in_the_bucket(
+    strategy, deployment_config, environment, ctx, bucket
+):
+    """
+    A new environment's every module keeps its state in the bucket, under its own key, and no
+    local terraform.tfstate is written anywhere.
+    """
+    strategy.deploy(deployment_config, environment)
+
+    assert set(bucket.objects) == {VM_KEY, REGISTRY_KEY}
+    assert list(ctx.deployments_path.rglob(STATE_FILE)) == []
+    assert bucket.claims["acme-app"].app_id == deployment_config.app_id
+
+
+def test_a_fresh_clone_destroys_what_the_bucket_holds_and_deletes_exactly_its_keys(
+    strategy, deployment_config, environment, ctx, provisioners, bucket
+):
+    """
+    A checkout with no local state destroys every module through the bucket, then deletes the
+    environment's keys and the registry's, and nothing else the bucket holds.
+    """
+    strategy.deploy(deployment_config, environment)
+    unrelated = "acme-app/tfstate/staging-on-a-branch/virtual_machine/terraform.tfstate"
+    bucket.objects[unrelated] = bucket.objects[VM_KEY]
+    provisioners.calls.clear()
+
+    strategy.destroy(deployment_config, environment)
+
+    assert provisioners.actions() == [
+        "terraform:destroy:virtual_machine",
+        "terraform:destroy:container_registry",
+    ]
+    assert bucket.deleted == [VM_KEY, REGISTRY_KEY]
+    assert set(bucket.objects) == {unrelated}
+
+
+def test_destroy_stops_before_anything_when_a_recorded_module_has_no_state(
+    strategy, deployment_config, environment, provisioners, bucket
+):
+    """
+    A recorded machine whose state is nowhere - left on the machine that deployed it - stops the
+    destroy before anything is torn down, naming where the state can be.
+    """
+    strategy.deploy(deployment_config, environment)
+    del bucket.objects[VM_KEY]
+    provisioners.calls.clear()
+
+    with pytest.raises(UnknownEnvironment) as raised:
+        strategy.destroy(deployment_config, environment)
+
+    assert provisioners.actions() == []
+    assert "machine that deployed" in (raised.value.hint or "")
+    assert deployment_config.environment_names == ["prod"]
+
+
+def test_a_resize_whose_machine_state_is_not_in_the_bucket_is_refused(
+    strategy,
+    deployment_config,
+    bucket,
+    deployed_env,
+    provisioners,
+    interact,
+    _offer_a_larger_machine,
+):
+    """
+    Planning against no state would plan a second machine: with the state not in the bucket, the
+    resize stops before Terraform is run.
+    """
+    del bucket.objects[VM_KEY]
+
+    with pytest.raises(UnknownEnvironment):
+        strategy.resize(deployment_config, deployed_env, _resize_to(interact, "t4g.large"))
+
+    assert provisioners.calls == []
+
+
+def test_a_registry_shared_by_two_accounts_goes_with_the_last_of_each(
+    strategy, deployment_config, environment, ctx, provisioners, bucket, accounts
+):
+    """
+    The registry is the account's in a region. Destroying the last environment of one account
+    takes that account's registry and its key, while the region's directory stays for the other
+    account's environment, whose registry runs in it too.
+    """
+    strategy.deploy(deployment_config, environment)
+    deployment_config.environments.append(
+        DeploymentEnvironment(
+            name="other-account",
+            cloud_provider={"name": "FAKE", "region": "us-test-1", "account": "222222222222"},
+            strategy="Monolithic",
+        )
+    )
+    provisioners.calls.clear()
+
+    strategy.destroy(deployment_config, environment)
+
+    assert provisioners.actions() == [
+        "terraform:destroy:virtual_machine",
+        "terraform:destroy:container_registry",
+    ]
+    assert REGISTRY_KEY in bucket.deleted
+    assert (ctx.deployments_path / "environments" / "global" / "FAKE-us-test-1").exists()
+
+
+def test_a_registry_stays_while_its_account_has_an_environment_in_the_region(
+    strategy, deployment_config, environment, provisioners, bucket, accounts
+):
+    """Another environment of the same account and region keeps the registry, and its key."""
+    strategy.deploy(deployment_config, environment)
+    deployment_config.environments.append(
+        DeploymentEnvironment(
+            name="staging",
+            cloud_provider={"name": "FAKE", "region": "us-test-1"},
+            strategy="Monolithic",
+        )
+    )
+    provisioners.calls.clear()
+
+    strategy.destroy(deployment_config, environment)
+
+    assert provisioners.actions() == ["terraform:destroy:virtual_machine"]
+    assert bucket.deleted == [VM_KEY]
+    assert REGISTRY_KEY in bucket.objects
+
+
+def test_a_failed_delete_only_warns(
+    strategy, deployment_config, environment, provisioners, bucket, events
+):
+    """What a failed delete would have removed describes nothing, so the destroy carries on."""
+    strategy.deploy(deployment_config, environment)
+
+    def refuse(module_keys):
+        raise CloudPermission("S3 refused to delete Terraform state.")
+
+    bucket.delete = refuse
+    result = strategy.destroy(deployment_config, environment)
+
+    assert any(resource.kind == ResourceKind.VIRTUAL_MACHINE for resource in result.destroyed)
+    assert any("left in the state bucket" in message for message in events.messages("warning"))

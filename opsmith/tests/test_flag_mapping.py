@@ -48,7 +48,6 @@ GENERIC_FLAGS = {"--answer", "--accept-defaults", "--accept-detected", "--wait-t
 #: must not be in the code; asserting both is what stops this test passing because a 0f flag
 #: quietly disappeared alongside them.
 LATER_PHASES = {
-    "--state",  # phase 4
     "--input",  # phase 5
 }
 

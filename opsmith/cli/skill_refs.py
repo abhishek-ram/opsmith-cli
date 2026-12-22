@@ -710,7 +710,8 @@ def render_ownership_markdown(app: Any) -> str:
     lines += _ownership_table(_of_category(ownership, "rendered"))
     lines += [
         "An edited rendered file stops the next command that reads it with `TEMPLATE_INVALID`."
-        " Restore it from git, or delete it and run `opsmith update`, which renders it again.",
+        " Restore it from git, or delete it: `opsmith update` renders the compose file again,"
+        " and the next command that runs Terraform in a module writes its backend file again.",
         "",
         "## State",
         "",

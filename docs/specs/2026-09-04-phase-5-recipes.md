@@ -1,7 +1,7 @@
 # Phase 5: Recipes
 
-**Goal:** deploy prebuilt open-source applications such as Odoo from public images, on any strategy, without a source repository and without any model-generated artifacts.
-**Depends on:** phase 2 (service model v2), phase 3 (`files/` and customization of installed recipes), phase 4 (state without git).
+**Goal:** deploy prebuilt open-source applications such as Odoo from public images, on any strategy, with no source code to build and without any model-generated artifacts.
+**Depends on:** phase 2 (service model v2), phase 3 (`files/` and customization of installed recipes).
 **Size:** L.
 **Ships as:** 1.2.0.
 
@@ -10,7 +10,7 @@
 1. The recipe format: a partial `deployments.yml` plus metadata and inputs.
 2. Install, upgrade, remove, list, show, validate commands.
 3. Catalog sources: bundled, project-local, git URL, plugin entry points.
-4. App-only projects: no repo scan, git optional.
+4. App-only projects: a repository holding only `.opsmith/`, with no scan.
 5. An initial bundled catalog with CI validation.
 
 ## Non-goals
@@ -144,7 +144,7 @@ Resolution order for `recipe add <name>`: project-local `.opsmith/recipes/<name>
 ### App-only projects
 
 - `opsmith init --app-name "My ERP"` creates `.opsmith/deployments.yml` in the current directory; no repository scan.
-- `GitRepo` becomes optional in `OpsmithContext`. It is required only for build sources (build context) and for `ensure_gitignore` when a `.git` directory exists. When absent, `init` prints a one-time recommendation to run `git init`; safety comes from phase 4.
+- The project is a git repository like any other. `init` refuses outside one with `NotAGitRepository` and the `git init` hint, as `setup` does. The repository holds only `.opsmith/`, and pushing it is what keeps the configuration when the machine is lost; phase 4 keeps the Terraform state in the bucket. An earlier draft made git optional here and relied on phase 4 copying the configuration to the bucket; both were dropped on 2026-12-21.
 - `env create` with only image sources makes one model call on the happy path, the capacity estimate, which takes the recipe's declared `resources` and the environment's workload profile as input; rendering and validation are deterministic (phase 2). The model also explains a failed deployment.
 
 ### Commands
@@ -186,7 +186,7 @@ Per the [definition of done](../notes/2026-09-04-migration-plan.md#definition-of
 
 - `references/recipes.md` is new, generated from the bundled catalog: every recipe, its inputs with types and defaults, and what it deploys.
 - `references/commands.md` regenerates for `recipe list|show|add|upgrade|remove`.
-- `SKILL.md` gains the recipe-versus-detection section, and the golden workflow branches at its first step for a project that has no source repository to explore — which is the case a harness otherwise handles by inventing a Dockerfile for something that ships an image.
+- `SKILL.md` gains the recipe-versus-detection section, and the golden workflow branches at its first step for a project that has no source to explore — which is the case a harness otherwise handles by inventing a Dockerfile for something that ships an image.
 
 ## Code changes by file
 
@@ -198,13 +198,12 @@ Per the [definition of done](../notes/2026-09-04-migration-plan.md#definition-of
 | `opsmith/deployment_strategies/monolithic.py` | secret store for generated inputs alongside infra passwords; `post_deploy_message` in results |
 | `opsmith/cli/commands/recipe.py`, `init` in `setup.py` | commands above |
 | `opsmith/recipes/<name>/` | bundled catalog |
-| `opsmith/git_repo.py`, `opsmith/core/context.py` | optional git |
 | `.github/workflows/` | recipe validation job: render every bundled recipe and run `docker compose config` |
 | `README.md`, `docs/recipes.md` | user and author docs |
 
 ## Acceptance criteria
 
-1. In an empty directory without git: `opsmith init --app-name erp && opsmith recipe add odoo && opsmith env create --name prod --provider AWS --region eu-west-1 --strategy Monolithic --domain odoo=erp.example.com --domain-email me@example.com` deploys Odoo without a repository scan, a registry or an image build, and the post-deploy message prints.
+1. In an empty git repository: `opsmith init --app-name erp && opsmith recipe add odoo && opsmith env create --name prod --provider AWS --region eu-west-1 --strategy Monolithic --domain odoo=erp.example.com --domain-email me@example.com` deploys Odoo without a repository scan, a registry or an image build, and the post-deploy message prints.
 2. The Odoo websocket route works through Traefik and the master password is retrievable with `env secrets --reveal`.
 3. `recipe add odoo` into a project that already has a `postgresql` instance keeps both instances separate.
 4. `recipe upgrade odoo --to 19.0` on an edited config applies the tag change and reports the user's edited `resources` field as kept.

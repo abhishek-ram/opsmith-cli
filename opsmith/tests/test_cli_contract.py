@@ -45,8 +45,7 @@ def test_every_error_class_has_an_exit_code():
 def test_exit_codes_match_the_cli_contract():
     """
     Asserts the code-to-exit-code map is exactly the table in the migration plan, for the
-    codes declared so far. The recipe and remote state codes belong to later phases and are not
-    here yet.
+    codes declared so far. The recipe codes belong to a later phase and are not here yet.
     """
     assert EXIT_CODES == {
         "INTERNAL": 1,
@@ -67,6 +66,8 @@ def test_exit_codes_match_the_cli_contract():
         "CLOUD_CREDENTIALS": 5,
         "CLOUD_PERMISSION": 5,
         "LLM_GAVE_UP": 6,
+        "STATE_LOCKED": 7,
+        "STATE_CONFLICT": 7,
         "PENDING_ACTION": 8,
     }
 

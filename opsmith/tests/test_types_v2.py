@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from opsmith.core.config import parse_service, validate_config_data
 from opsmith.types import (
     BuildSource,
+    DeploymentConfig,
     FileMount,
     HealthCheck,
     ImageSource,
@@ -301,3 +302,25 @@ def test_the_setup_editor_applies_the_same_service_rules():
 
     assert service is None
     assert [issue.path for issue in issues] == ["routes", "routes.0.port"]
+
+
+def test_a_new_project_has_an_id_of_its_own():
+    """Two projects started with one app name are given two different ids."""
+    first = DeploymentConfig.for_new_project("Acme App", "acme-app")
+    second = DeploymentConfig.for_new_project("Acme App", "acme-app")
+
+    assert first.app_id and second.app_id
+    assert first.app_id != second.app_id
+
+
+def test_an_id_that_is_set_is_never_replaced():
+    """
+    A project without an id is given one, and says so, so the caller knows to save it. A project
+    that has one keeps it, since the state bucket's claim names it.
+    """
+    config = DeploymentConfig(app_name="Acme App", app_name_slug="acme-app")
+
+    assert config.assign_app_id() is True
+    assigned = config.app_id
+    assert config.assign_app_id() is False
+    assert config.app_id == assigned

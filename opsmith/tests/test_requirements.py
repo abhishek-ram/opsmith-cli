@@ -59,13 +59,17 @@ def test_the_terraform_version_is_read_from_its_json(monkeypatch):
 
 
 def test_a_terraform_too_old_for_json_still_counts_as_installed(monkeypatch):
-    """Only the version is unknown when -json prints something else; the tool is there."""
+    """
+    Only the version is unknown when -json prints something else; the tool is there. The empty
+    version is recorded rather than dropped, so a run that needs a minimum version can tell a
+    terraform it could not read from a check that never ran.
+    """
     monkeypatch.setattr(subprocess, "run", _fake_run({"terraform": "Terraform v0.12.31"}))
 
     report = check_external_tools(["terraform"])
 
     assert report.missing == []
-    assert report.versions == {}
+    assert report.versions == {"terraform": ""}
 
 
 def test_a_docker_that_is_installed_but_not_running_is_missing(monkeypatch):

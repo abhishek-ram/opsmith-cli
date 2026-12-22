@@ -28,6 +28,7 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from opsmith.core.state_backend import BACKEND_FILE
 from opsmith.core.templates import (
     BASE_DIR,
     ENVIRONMENTS_DIR,
@@ -337,6 +338,17 @@ class OwnershipList(BaseModel):
                 description=(
                     "The compose file, rendered from the configuration by env create and update."
                     " A change to it belongs in deployments.yml."
+                ),
+            ),
+            Ownership(
+                pattern=rooted(f"{ENVIRONMENTS_DIR}/**/{BACKEND_FILE}"),
+                category="rendered",
+                editable_by_agents=False,
+                description=(
+                    "Tells Terraform that a module's state is in the state bucket. It names only"
+                    " the kind of backend: the bucket and the key are passed to terraform init. A"
+                    " backend of your own goes in a .tf file of your own, and Opsmith then leaves"
+                    " the module's state where that file says."
                 ),
             ),
         ]

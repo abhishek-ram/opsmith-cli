@@ -5,6 +5,64 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Remote Terraform state, [phase 4](docs/specs/2026-09-04-phase-4-remote-state.md) of the
+[migration](docs/notes/2026-09-04-migration-plan.md). On AWS and GCP every module's state is kept
+in a bucket in the cloud account, so any checkout of the repository - another machine, a CI
+runner - can manage an environment, and losing the machine that deployed it no longer loses it.
+
+**Read this before upgrading.**
+
+- **Terraform 1.10 or newer is required** on AWS and GCP, for every run that applies Terraform.
+  It is the first version that locks state kept in a bucket. `env create`, `update`, `env resize`
+  and `destroy` stop with the version to install before anything is created; `release` warns.
+- **Release each environment once from the machine that deployed it.** Its state is in local
+  files there. The first `release`, `update`, `env resize` or `destroy` of it on that machine
+  moves the state to the bucket and renames each file `terraform.tfstate.migrated`. Until then,
+  `update`, `env resize` and `destroy` stop on any other checkout with `UNKNOWN_ENVIRONMENT`,
+  naming the machine. Commit what the release changed afterwards.
+- **The bucket is created without a question**, the first time a run writes to it: versioned,
+  encrypted, never public. The credentials need the permissions in
+  [docs/reference/2026-12-22-permissions.md](docs/reference/2026-12-22-permissions.md), or a
+  bucket created by someone else recorded under `state_buckets`.
+- **`global` can no longer name a new environment**: it is the directory the regions'
+  registries are kept in.
+
+### Added
+
+- **A state bucket per app and account**, `opsmith-<app slug>-<account>`, recorded under
+  `state_buckets` in `deployments.yml`. Each module keeps its state under its working
+  directory's path. `opsmith_backend.tf`, a rendered file in each module's directory, names only
+  the kind of backend; the bucket and the key go on the `terraform init` line. A module whose own
+  `.tf` file declares a backend keeps it.
+- **`app_id`**, a project's id in `deployments.yml`, written by `setup`, or by the first run of an
+  existing project that writes to the bucket. The bucket records it, so a second project with the
+  same app name in the same account stops with `STATE_CONFLICT` instead of applying over the
+  first one's machines. `env create` also refuses an environment the bucket already holds state
+  for that the configuration does not declare: one created on a branch that is not merged.
+- **Locking.** A run that finds another holding an environment's lock stops with `STATE_LOCKED`
+  (exit 7), naming the lock.
+- **Moving existing state**, automatically, as above. A copy the bucket already holds is not
+  pushed twice, and one that differs from the bucket's stops the move with `STATE_CONFLICT`,
+  changing nothing.
+- **A commit reminder.** `setup`, `env create`, `update`, `env resize`, `destroy`, and a
+  `release` that moved state, end by naming what they left uncommitted under `.opsmith/`, and
+  in a repository with no remote, say that `.opsmith/` exists on that machine only.
+
+### Changed
+
+- `terraform init` never prompts, and runs before `destroy` and before reading outputs too, so a
+  fresh clone destroys what the bucket says exists.
+- `destroy` deletes from the bucket exactly the keys of the modules it destroyed. The bucket itself
+  is never deleted.
+- The container registry belongs to an account's region rather than to a region: it is destroyed
+  with the last environment of that account and region, and its directory under `global/` with
+  the last environment of the region in any account.
+- `env resize` deletes the plan it refused, and its check for the machine's state looks in the
+  bucket.
+- The `.gitignore` block gains `**/*.tfstate.migrated` and `**/opsmith.tfplan`.
+
 ## [1.0.0] - 2026-12-21
 
 The customization layer, [phase 3](docs/specs/2026-09-04-phase-3-customization.md) of the

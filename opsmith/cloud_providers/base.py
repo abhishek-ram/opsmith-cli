@@ -20,6 +20,7 @@ from opsmith.core.errors import InvalidArgument
 from opsmith.core.events import STEP_REGISTRY, BufferingSink
 from opsmith.core.interaction import Choice
 from opsmith.core.questions import Question
+from opsmith.core.state_backend import StateBackend, StateBucket
 
 if TYPE_CHECKING:
     from opsmith.core.context import OpsmithContext
@@ -328,6 +329,34 @@ class BaseCloudProvider(abc.ABC, Generic[AccountT, DetailT]):
         :return: The full image reference, such as ``registry.example/app/api:latest``.
         """
         return f"{registry_url}/{name}:{tag}"
+
+    def account_ref(self) -> Optional[str]:
+        """
+        Names the account this provider deploys into, so two environments can be told to be in
+        the same one: they share a state bucket, and a registry in each region.
+
+        It is optional and pure: a provider that does not say is treated as having one account.
+
+        :return: The account, such as an AWS account id or a GCP project id, or None.
+        """
+        return None
+
+    def state_backend(
+        self, app_slug: str, recorded: Mapping[str, StateBucket]
+    ) -> Optional[StateBackend]:
+        """
+        Offers the bucket an app's Terraform state is kept in, in this provider's account.
+
+        It is optional: a provider that offers none keeps every module's state in a local file
+        beside its configuration, as Opsmith did before 1.1. Building the backend is pure: it
+        reaches the cloud only when it is used.
+
+        :param app_slug: The app's slug, which the bucket's name is derived from.
+        :param recorded: The buckets ``deployments.yml`` records, by ``state_buckets`` key. An
+            entry for this account overrides the derived name.
+        :return: The backend, or None to keep state locally.
+        """
+        return None
 
     def __init__(self, provider_detail: dict, *args, **kwargs):
         """

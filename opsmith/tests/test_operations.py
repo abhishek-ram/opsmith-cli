@@ -502,6 +502,20 @@ def test_create_environment_refuses_a_name_that_is_already_deployed(
         operations.create_environment(ctx, deployment_config)
 
 
+def test_create_environment_refuses_the_name_global(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, interact: FakeInteraction
+):
+    """
+    `global` is the directory the regions' registries live in, so an environment of that name
+    would share its working directories and its keys in the state bucket with every region's
+    registry. The validator refuses it before anything is bound to it.
+    """
+    interact.answers.update({"env.cloud_provider": "RECORDING", "env.name": "global"})
+
+    with pytest.raises(AssertionError, match="cannot name an environment"):
+        operations.create_environment(ctx, deployment_config)
+
+
 def test_creating_binds_the_answer_store_as_soon_as_the_name_is_known(
     ctx: OpsmithContext, deployment_config: DeploymentConfig, events
 ):
@@ -553,6 +567,80 @@ def test_release_binds_the_store_and_calls_the_strategy(
     assert RecordingStrategy.calls == [("release", "prod")]
     assert ctx.answers.environment == "prod"
     assert result.services == [API_SLUG]
+
+
+# --- keeping the repository current ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "operation", ["update", "resize_environment", "destroy_environment", "init_config"]
+)
+def test_a_command_that_changes_opsmith_ends_with_a_commit_step(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    deployed: DeploymentEnvironment,
+    interact: FakeInteraction,
+    git_repo: FakeGitRepo,
+    operation: str,
+):
+    """
+    A change to an environment reaches other checkouts once it is committed and pushed, so each
+    command that changes .opsmith/ ends naming what it left uncommitted there, as a next step.
+    """
+    git_repo.uncommitted_opsmith = [".opsmith/deployments.yml", ".opsmith/environments/prod/"]
+    interact.answers.update({"delete.confirm": DELETE_CONFIRMATION, "app.name": "Acme App"})
+
+    if operation == "init_config":
+        result = operations.init_config(ctx)
+    else:
+        result = getattr(operations, operation)(ctx, deployment_config, "prod")
+
+    reminders = [n.details for n in result.notices if n.details and "uncommitted" in n.details]
+    assert reminders and reminders[0]["uncommitted"] == git_repo.uncommitted_opsmith
+    assert any("Commit and push" in step for step in result.next_steps)
+
+
+def test_a_clean_opsmith_directory_with_a_remote_says_nothing_more(
+    ctx: OpsmithContext, deployment_config: DeploymentConfig, deployed: DeploymentEnvironment
+):
+    """Nothing uncommitted and a remote to push to: the result carries no reminder at all."""
+    result = operations.update(ctx, deployment_config, "prod")
+
+    assert result.notices == []
+    assert result.next_steps == []
+
+
+def test_a_repository_without_a_remote_is_told_its_configuration_lives_here_only(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    deployed: DeploymentEnvironment,
+    git_repo: FakeGitRepo,
+):
+    """Losing the machine would lose .opsmith/, so a repository with no remote is told so."""
+    git_repo.remote = False
+
+    result = operations.update(ctx, deployment_config, "prod")
+
+    assert any("no remote" in notice.message for notice in result.notices)
+    assert any("git remote add" in step for step in result.next_steps)
+
+
+def test_a_release_that_moved_nothing_reminds_of_nothing(
+    ctx: OpsmithContext,
+    deployment_config: DeploymentConfig,
+    deployed: DeploymentEnvironment,
+    git_repo: FakeGitRepo,
+):
+    """
+    A release changes nothing under .opsmith/ unless it moved state, so it carries no reminder,
+    even with something uncommitted there.
+    """
+    git_repo.uncommitted_opsmith = [".opsmith/deployments.yml"]
+    git_repo.remote = False
+
+    result = operations.release(ctx, deployment_config, "prod")
+
+    assert result.notices == []
 
 
 def test_update_saves_new_domains_before_the_strategy_runs(

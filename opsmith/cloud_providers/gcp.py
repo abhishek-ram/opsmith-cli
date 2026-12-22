@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -15,6 +16,8 @@ from typing import (
 )
 
 import google.auth
+import google.cloud.storage as storage
+from google.api_core.exceptions import Conflict, GoogleAPICallError, NotFound
 from google.auth.credentials import Credentials
 from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from google.cloud import compute_v1
@@ -39,6 +42,14 @@ from opsmith.core.errors import (
 from opsmith.core.events import STEP_VM, EventSink
 from opsmith.core.interaction import Choice
 from opsmith.core.questions import Question, Resolution
+from opsmith.core.state_backend import (
+    STATE_FILE,
+    AppClaim,
+    StateBucket,
+    StateSnapshot,
+    bucket_name,
+    claim_key,
+)
 
 if TYPE_CHECKING:
     from opsmith.core.context import OpsmithContext
@@ -169,6 +180,267 @@ def gcp_errors(doing: str) -> Iterator[None]:
             message=f"An unexpected error occurred while {doing}: {e}",
             help_url=GCP_CREDENTIALS_HELP,
         )
+
+
+#: The permissions the state bucket needs, for the hint when one is refused.
+STATE_BUCKET_PERMISSIONS = "storage.buckets.create, storage.buckets.get and storage.objects.*"
+
+#: The object name the GCS backend keeps a module's state in, below its prefix.
+GCS_STATE_OBJECT = "default.tfstate"
+
+
+@contextmanager
+def state_bucket_errors(bucket: str, doing: str) -> Iterator[None]:
+    """
+    Reports a Cloud Storage failure on the state bucket as what it is: unusable credentials, or a
+    permission they lack.
+
+    :param bucket: The state bucket.
+    :param doing: What was being attempted, for the message.
+    :raises CloudCredentialsError: The credentials are missing or unusable.
+    :raises CloudPermission: Cloud Storage refused the call.
+    """
+    try:
+        yield
+    except OpsmithError:
+        raise
+    except (DefaultCredentialsError, GoogleAuthError) as e:
+        raise CloudCredentialsError(
+            message=f"GCP credentials error while trying to {doing}: {e}",
+            help_url=GCP_CREDENTIALS_HELP,
+        )
+    except GoogleAPICallError as e:
+        raise CloudPermission(
+            f"Cloud Storage refused to {doing} for the Terraform state bucket '{bucket}': {e}",
+            hint=(
+                f"Grant {STATE_BUCKET_PERMISSIONS} on the project, or create the bucket"
+                " yourself and record it under state_buckets in .opsmith/deployments.yml."
+            ),
+            details={"bucket": bucket},
+        )
+
+
+class GCSStateBackend:
+    """
+    The Cloud Storage bucket an app's Terraform state is kept in, in one GCP project.
+
+    The bucket is created the first time a run writes to it, and never by a run that only reads:
+    every read of a bucket that is not there finds nothing.
+    """
+
+    backend_type = "gcs"
+
+    def __init__(
+        self,
+        key: str,
+        bucket: str,
+        app_slug: str,
+        project_id: str,
+        default_region: str,
+        credentials: Callable[[], Credentials],
+        region: Optional[str] = None,
+    ):
+        """
+        :param key: The ``state_buckets`` key of the project, such as ``GCP:my-project``.
+        :param bucket: The bucket's name.
+        :param app_slug: The app's slug, for the bucket's labels.
+        :param project_id: The project the bucket is in.
+        :param default_region: The location to create the bucket in when it does not exist yet:
+            the environment's region.
+        :param credentials: Where the credentials come from, asked only when the bucket is used.
+        :param region: The bucket's location, when ``state_buckets`` records it. Otherwise it is
+            read from Cloud Storage when first needed.
+        """
+        self.key = key
+        self.bucket = bucket
+        self.app_slug = app_slug
+        self.project_id = project_id
+        self.default_region = default_region
+        self.credentials = credentials
+        self._region = region
+        self._exists: Optional[bool] = None
+        self._client: Any = None
+
+    def _storage(self) -> Any:
+        """:return: A Cloud Storage client for the project, made once."""
+        if self._client is None:
+            with state_bucket_errors(self.bucket, "connect to Cloud Storage"):
+                self._client = storage.Client(
+                    project=self.project_id, credentials=self.credentials()
+                )
+        return self._client
+
+    def _look_up(self):
+        """
+        Finds out whether the bucket exists and where.
+
+        :raises CloudPermission: The bucket belongs to another project, or the credentials may not
+            look at it.
+        """
+        client = self._storage()
+        try:
+            with state_bucket_errors(self.bucket, "look up the bucket"):
+                found = client.lookup_bucket(self.bucket)
+        except CloudPermission as e:
+            raise CloudPermission(
+                f"The Terraform state bucket '{self.bucket}' cannot be used: it belongs to another"
+                " project, or these credentials may not look at it.",
+                hint=(
+                    "Create a bucket under another name and record it under state_buckets in"
+                    f" .opsmith/deployments.yml, or grant {STATE_BUCKET_PERMISSIONS}."
+                ),
+                details=e.details,
+            )
+        if found is None:
+            self._exists = False
+            self._region = self._region or self.default_region
+            return
+        self._exists = True
+        self._region = str(found.location or self._region or self.default_region).lower()
+
+    def region(self) -> str:
+        """:return: Where the bucket is, or where it will be created."""
+        if self._region is None:
+            self._look_up()
+        assert self._region is not None
+        return self._region
+
+    def entry(self) -> StateBucket:
+        """:return: What ``state_buckets`` records about the bucket."""
+        return StateBucket(bucket=self.bucket, region=self.region())
+
+    def ensure(self) -> None:
+        """
+        Creates the bucket when it does not exist: versioned, with uniform access, never public,
+        and labelled as Opsmith's. An existing bucket the project owns is used as it is.
+
+        :raises CloudPermission: The name belongs to another project, or a call was refused.
+        """
+        if self._exists is None:
+            self._look_up()
+        if self._exists:
+            return
+
+        client = self._storage()
+        new_bucket = client.bucket(self.bucket)
+        new_bucket.versioning_enabled = True
+        new_bucket.iam_configuration.uniform_bucket_level_access_enabled = True
+        new_bucket.iam_configuration.public_access_prevention = "enforced"
+        new_bucket.labels = {"managed-by": "opsmith", "app": self.app_slug}
+        with state_bucket_errors(self.bucket, "create the bucket"):
+            try:
+                client.create_bucket(new_bucket, location=self.region())
+            except Conflict:
+                raise CloudPermission(
+                    f"The name '{self.bucket}' for the Terraform state bucket is taken.",
+                    hint=(
+                        "Create a bucket under another name and record it under state_buckets in"
+                        " .opsmith/deployments.yml."
+                    ),
+                    details={"bucket": self.bucket},
+                )
+        self._exists = True
+
+    def backend_config(self, module_key: str) -> Dict[str, str]:
+        """
+        :param module_key: The module's key.
+        :return: The ``-backend-config`` pairs for the module. GCS locks by itself.
+        """
+        return {"bucket": self.bucket, "prefix": self.prefix(module_key)}
+
+    @staticmethod
+    def prefix(module_key: str) -> str:
+        """
+        :param module_key: A module's key, which ends in ``terraform.tfstate``.
+        :return: The prefix the GCS backend keeps the module's state under.
+        """
+        suffix = f"/{STATE_FILE}"
+        return module_key[: -len(suffix)] if module_key.endswith(suffix) else module_key
+
+    def _object_name(self, module_key: str) -> str:
+        """:return: The object the GCS backend keeps a module's state in."""
+        return f"{self.prefix(module_key)}/{GCS_STATE_OBJECT}"
+
+    def _read(self, name: str) -> Optional[str]:
+        """
+        :param name: An object's name.
+        :return: Its content, or None when it or the bucket is not there.
+        """
+        if self._exists is False:
+            return None
+        client = self._storage()
+        with state_bucket_errors(self.bucket, f"read {name}"):
+            try:
+                return client.bucket(self.bucket).blob(name).download_as_text()
+            except NotFound:
+                return None
+
+    def snapshot(self, module_key: str) -> Optional[StateSnapshot]:
+        """
+        :param module_key: The module's key.
+        :return: What the bucket holds under it, or None for nothing.
+        """
+        name = self._object_name(module_key)
+        text = self._read(name)
+        if text is None:
+            return None
+        return StateSnapshot.from_json(text, f"gs://{self.bucket}/{name}")
+
+    def holds_any(self, prefix: str) -> bool:
+        """
+        :param prefix: A key prefix.
+        :return: Whether any object is stored under it.
+        """
+        if self._exists is False:
+            return False
+        client = self._storage()
+        with state_bucket_errors(self.bucket, f"list {prefix}"):
+            try:
+                return any(
+                    True for _ in client.list_blobs(self.bucket, prefix=prefix, max_results=1)
+                )
+            except NotFound:
+                return False
+
+    def read_claim(self, app_slug: str) -> Optional[AppClaim]:
+        """
+        :param app_slug: The app's slug.
+        :return: The project that owns the slug's state, or None.
+        """
+        text = self._read(claim_key(app_slug))
+        if text is None:
+            return None
+        return AppClaim.model_validate_json(text)
+
+    def write_claim(self, app_slug: str, claim: AppClaim) -> None:
+        """
+        Records the project that owns the slug's state.
+
+        :param app_slug: The app's slug.
+        :param claim: The project.
+        """
+        client = self._storage()
+        with state_bucket_errors(self.bucket, "write the claim"):
+            client.bucket(self.bucket).blob(claim_key(app_slug)).upload_from_string(
+                claim.model_dump_json(indent=2), content_type="application/json"
+            )
+
+    def delete(self, module_keys: List[str]) -> None:
+        """
+        Deletes the current state of each module. Versioning keeps the previous objects.
+
+        :param module_keys: The modules' keys.
+        """
+        if not module_keys or self._exists is False:
+            return
+        client = self._storage()
+        bucket = client.bucket(self.bucket)
+        with state_bucket_errors(self.bucket, "delete Terraform state"):
+            for key in module_keys:
+                try:
+                    bucket.blob(self._object_name(key)).delete()
+                except NotFound:
+                    continue
 
 
 GCP_REGION_DESCRIPTIONS = {
@@ -513,4 +785,32 @@ class GCPProvider(BaseCloudProvider[GCPAccountInfo, GCPCloudDetail]):
             project_id=answers["env.project_id"],
             region=answers["env.region"],
             zone=answers["env.zone"],
+        )
+
+    def account_ref(self) -> Optional[str]:
+        """:return: The GCP project the environment deploys into."""
+        return self.provider_detail.project_id
+
+    def state_backend(
+        self, app_slug: str, recorded: Mapping[str, StateBucket]
+    ) -> Optional[GCSStateBackend]:
+        """
+        Offers the Cloud Storage bucket the app's Terraform state is kept in, in this project.
+
+        :param app_slug: The app's slug.
+        :param recorded: The buckets ``deployments.yml`` records, by ``state_buckets`` key.
+        :return: The backend. Building it reaches nothing: the credentials are read when it is
+            first used.
+        """
+        project_id = self.provider_detail.project_id
+        key = f"{self.name()}:{project_id}"
+        entry = recorded.get(key)
+        return GCSStateBackend(
+            key=key,
+            bucket=entry.bucket if entry else bucket_name(app_slug, project_id),
+            app_slug=app_slug,
+            project_id=project_id,
+            default_region=self.provider_detail.region,
+            credentials=self.get_credentials,
+            region=entry.region if entry else None,
         )

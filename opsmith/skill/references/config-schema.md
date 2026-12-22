@@ -10,6 +10,8 @@ Describes the deployment config for the repository, listing all services.
 | `schema_version` | integer | no | `2` | The version of this file's schema. |
 | `app_name` | string | yes |  | The name of the application. |
 | `app_name_slug` | string | yes |  | The slugified name of the application. |
+| `app_id` | string | null | no | `None` | The project's id, written once by setup and never changed: a state bucket's claim names it, so another project with the same app name in the same account cannot use this one's Terraform state. Delete it from a configuration copied into another repository. |
+| `state_buckets` | object | no |  | The bucket each cloud account keeps this app's Terraform state in, by provider and account, such as 'AWS:123456789012'. Opsmith records the bucket it creates or finds; an entry written by hand names a bucket someone else created. |
 | `environments` | DeploymentEnvironment[] | no |  | A list of deployment environments. |
 
 ## BuildSource
@@ -183,6 +185,15 @@ Whether a service is reachable from outside is decided by its ``routes``, not by
 the type says what kind of process it is.
 
 One of: `WEB_SERVICE`, `WORKER`, `STATIC_SITE`
+
+## StateBucket
+
+The bucket one cloud account keeps an app's Terraform state in, as ``state_buckets`` records it.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `bucket` | string | yes |  | The bucket's name. |
+| `region` | string | yes |  | Where the bucket is: the AWS region of an S3 bucket, the location of a GCS bucket. |
 
 ## VolumeMount
 

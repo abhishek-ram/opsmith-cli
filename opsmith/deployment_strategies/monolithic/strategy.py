@@ -101,6 +101,7 @@ from opsmith.deployment_strategies.monolithic.validation import (
     parse_compose_facts,
     unhealthy_details,
 )
+from opsmith.infra_provisioners.terraform_provisioner import PLAN_FILE
 from opsmith.types import (
     CapacityEstimate,
     CapacityPlan,
@@ -2507,16 +2508,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             )
 
         vm_path = self._virtual_machine_path(environment)
-        if not (vm_path / "terraform.tfstate").exists():
-            raise UnknownEnvironment(
-                f"There is no Terraform state for the machine of '{environment.name}' at"
-                f" {vm_path}.",
-                hint=(
-                    "Run the resize from the checkout the environment was created from: its"
-                    " machine's Terraform state is kept under .opsmith/environments/."
-                ),
-                details={"environment": environment.name, "path": str(vm_path)},
-            )
+        self._require_terraform_state(environment, [vm_path])
 
         # Read before anything changes, so a checkout without the compose file, or a machine that
         # cannot be reached, stops the run with nothing changed - and the env file is what is
@@ -2536,6 +2528,8 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
         changes = tf.plan(variables, env_vars=cloud_provider.provider_detail_dump)
         replaced = [change.address for change in changes.deletions()]
         if replaced:
+            # The refused plan is not left behind for anybody to apply by hand.
+            (vm_path / PLAN_FILE).unlink(missing_ok=True)
             raise InvalidArgument(
                 f"Resizing '{environment.name}' would replace {', '.join(replaced)}, which would"
                 " lose the data on the machine's disk. Nothing was changed.",
@@ -2632,6 +2626,39 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             return DestroyResult(environment=environment.name, destroyed=destroyed)
 
         env_state = MonolithicDeploymentState.load(env_state_path)
+        environment_path = self.deployments_path / "environments" / environment.name
+
+        # The registry belongs to an account's region, not to an environment: an environment
+        # whose services all run published images records none, yet may be the last of its
+        # account and region. So it goes with the last such environment, if it exists at all.
+        # Its directory is shared by the region's environments in every account, and goes only
+        # with the last of those.
+        remaining_environments = [
+            e for e in deployment_config.environments if e.name != environment.name
+        ]
+        registry_goes = not any(
+            environment.shares_account_and_region(other) for other in remaining_environments
+        )
+        registry_directory_goes = not any(
+            environment.shares_provider_and_region(other) for other in remaining_environments
+        )
+        registry_infra_path = self._registry_path(environment)
+
+        # Every recorded module's state is looked for before anything is destroyed, so a checkout
+        # that cannot see it stops with nothing half torn down.
+        recorded: List[Path] = []
+        for cdn_state in env_state.frontend_cdn:
+            for module in ("frontend_cdn", "frontend_bucket_cert"):
+                module_path = environment_path / module / cdn_state.service_name_slug
+                if module_path.exists():
+                    recorded.append(module_path)
+        if env_state.virtual_machine and (environment_path / "virtual_machine").exists():
+            recorded.append(environment_path / "virtual_machine")
+        if registry_goes and env_state.registry_url and registry_infra_path.exists():
+            recorded.append(registry_infra_path)
+        self._require_terraform_state(environment, recorded)
+
+        destroyed_paths: List[Path] = []
 
         # Destroy frontend CDNs
         for cdn_state in env_state.frontend_cdn:
@@ -2643,13 +2670,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 ),
             )
             # Destroy part 2 first
-            infra_path_p2 = (
-                self.deployments_path
-                / "environments"
-                / environment.name
-                / "frontend_cdn"
-                / cdn_state.service_name_slug
-            )
+            infra_path_p2 = environment_path / "frontend_cdn" / cdn_state.service_name_slug
             if infra_path_p2.exists():
                 tf_p2 = self.provisioners.terraform(infra_path_p2, step=STEP_DESTROY)
                 variables_p2 = {
@@ -2660,6 +2681,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 }
                 env_vars = cloud_provider.provider_detail_dump
                 tf_p2.destroy(variables_p2, env_vars=env_vars)
+                destroyed_paths.append(infra_path_p2)
 
             # Delete the bucket contents
             self._cleanup_cloud_storage(
@@ -2667,14 +2689,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
             )
 
             # Destroy part 1
-            infra_path_p1 = (
-                self.deployments_path
-                / "environments"
-                / environment.name
-                / "frontend_bucket_cert"
-                / cdn_state.service_name_slug
-            )
-
+            infra_path_p1 = environment_path / "frontend_bucket_cert" / cdn_state.service_name_slug
             if infra_path_p1.exists():
                 tf_p1 = self.provisioners.terraform(infra_path_p1, step=STEP_DESTROY)
                 variables_p1 = {
@@ -2683,6 +2698,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 }
                 env_vars = cloud_provider.provider_detail_dump
                 tf_p1.destroy(variables_p1, env_vars=env_vars)
+                destroyed_paths.append(infra_path_p1)
                 destroyed.append(_cdn_resource(cdn_state, region))
             else:
                 self.events.warning(
@@ -2695,9 +2711,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
 
         # Destroy virtual machine
         if env_state.virtual_machine:
-            infra_path = (
-                self.deployments_path / "environments" / environment.name / "virtual_machine"
-            )
+            infra_path = environment_path / "virtual_machine"
             if infra_path.exists():
                 tf = self.provisioners.terraform(infra_path, step=STEP_DESTROY)
 
@@ -2710,6 +2724,7 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 }
                 env_vars = cloud_provider.provider_detail.model_dump(mode="json")
                 tf.destroy(variables, env_vars=env_vars)
+                destroyed_paths.append(infra_path)
                 destroyed.append(_machine_resource(env_state.virtual_machine, region))
             else:
                 self.events.warning(
@@ -2720,52 +2735,35 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                     ),
                 )
 
+        # Before the directory goes, so a registry destroy that fails below leaves nothing of the
+        # environment's own in the bucket.
+        self._forget_terraform_state(destroyed_paths)
+
         # Clean up environment directory
-        env_dir_path = self.deployments_path / "environments" / environment.name
-        if env_dir_path.exists():
+        if environment_path.exists():
             try:
-                shutil.rmtree(env_dir_path)
+                shutil.rmtree(environment_path)
                 destroyed.append(
                     Resource(
                         kind=ResourceKind.WORKING_DIRECTORY,
-                        id=str(env_dir_path),
+                        id=str(environment_path),
                         name=environment.name,
                     )
                 )
-                self.events.log(STEP_DESTROY, f"Environment directory '{env_dir_path}' deleted.")
+                self.events.log(
+                    STEP_DESTROY, f"Environment directory '{environment_path}' deleted."
+                )
             except OSError as e:
                 self.events.warning(
-                    STEP_DESTROY, f"Error deleting environment directory {env_dir_path}: {e}"
+                    STEP_DESTROY, f"Error deleting environment directory {environment_path}: {e}"
                 )
 
-        # Clean up the container registry if there are no more envs in that region
-        remaining_environments = [
-            e for e in deployment_config.environments if e.name != environment.name
-        ]
-        remaining_environments_in_region = [
-            e
-            for e in remaining_environments
-            if e.cloud_provider_detail.region == environment.cloud_provider_detail.region
-        ]
-
-        # The registry is the region's, not the environment's: an environment whose services all
-        # run published images records none, yet may be the last in a region whose registry an
-        # earlier environment set up. So it goes with the last environment, if it exists at all.
-        registry_infra_path = (
-            self.deployments_path
-            / "environments"
-            / "global"
-            / f"{cloud_provider.name()}-{environment.cloud_provider_detail.region}"
-            / "container_registry"
-        )
-        if not remaining_environments_in_region and (
-            env_state.registry_url or registry_infra_path.exists()
-        ):
+        if registry_goes and (env_state.registry_url or registry_infra_path.exists()):
             self.events.step(
                 STEP_DESTROY,
                 (
-                    f"Last environment in region '{environment.cloud_provider_detail.region}'."
-                    " Destroying container registry..."
+                    f"Last environment in region '{environment.cloud_provider_detail.region}'"
+                    " of this account. Destroying container registry..."
                 ),
             )
             app_name = deployment_config.app_name_slug
@@ -2783,17 +2781,20 @@ class MonolithicDeploymentStrategy(BaseDeploymentStrategy):
                 tf.destroy(variables, env_vars=env_vars)
                 destroyed.append(_registry_resource(registry_url or registry_name, region))
                 self.events.log(STEP_DESTROY, "Container registry destroyed successfully.")
-                try:
-                    shutil.rmtree(registry_infra_path.parent)
-                    self.events.log(
-                        STEP_DESTROY,
-                        f"Global region directory '{registry_infra_path.parent}' deleted.",
-                    )
-                except OSError as e:
-                    self.events.warning(
-                        STEP_DESTROY,
-                        f"Error deleting global region directory {registry_infra_path.parent}: {e}",
-                    )
+                self._forget_terraform_state([registry_infra_path])
+                if registry_directory_goes:
+                    try:
+                        shutil.rmtree(registry_infra_path.parent)
+                        self.events.log(
+                            STEP_DESTROY,
+                            f"Global region directory '{registry_infra_path.parent}' deleted.",
+                        )
+                    except OSError as e:
+                        self.events.warning(
+                            STEP_DESTROY,
+                            "Error deleting global region directory"
+                            f" {registry_infra_path.parent}: {e}",
+                        )
             else:
                 self.events.warning(
                     STEP_DESTROY,

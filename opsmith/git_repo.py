@@ -7,7 +7,7 @@ from typing import Any, ContextManager, Iterator, List, Optional, Protocol, Tupl
 
 from opsmith.core.errors import GitNotAvailable, InvalidArgument, NotAGitRepository
 from opsmith.core.events import STEP_BUILD, STEP_SETUP, EventSink, resolve_sink
-from opsmith.infra_provisioners.terraform_provisioner import INPUTS_FILE
+from opsmith.infra_provisioners.terraform_provisioner import INPUTS_FILE, PLAN_FILE
 
 #: The comment Opsmith's block in ``.gitignore`` starts with.
 GITIGNORE_HEADER = "# Opsmith"
@@ -19,6 +19,8 @@ GITIGNORE_PATTERNS = [
     "**/*.tfstate",
     "**/*.tfstate.backup",
     f"**/{INPUTS_FILE}",
+    "**/*.tfstate.migrated",
+    f"**/{PLAN_FILE}",
 ]
 
 
@@ -59,7 +61,11 @@ class Repository(Protocol):
 
     def git_archive_context(self) -> ContextManager[Path]: ...
 
-    def uncommitted_changes(self, excluding: Optional[Path] = None) -> List[str]: ...
+    def uncommitted_changes(
+        self, excluding: Optional[Path] = None, under: Optional[Path] = None
+    ) -> List[str]: ...
+
+    def has_remote(self) -> bool: ...
 
     def ensure_gitignore(self): ...
 
@@ -155,7 +161,9 @@ class GitRepo:
         absolute_paths = [git_root / p for p in relative_paths if p]
         return absolute_paths
 
-    def uncommitted_changes(self, excluding: Optional[Path] = None) -> List[str]:
+    def uncommitted_changes(
+        self, excluding: Optional[Path] = None, under: Optional[Path] = None
+    ) -> List[str]:
         """
         Lists what in the working tree differs from the last commit: modified, staged, deleted and
         untracked files, with ``.gitignore`` respected.
@@ -166,11 +174,18 @@ class GitRepo:
         :param excluding: A directory inside the repository whose changes the caller does not care
             about, such as ``.opsmith/``, which Opsmith writes to on every run. A directory outside
             the repository excludes nothing.
+        :param under: The directory to look in, such as ``.opsmith/``, when only its changes are
+            wanted. A directory outside the repository holds none.
         :return: Paths relative to the repository root, in the order git reports them. An untracked
             directory is one entry, ending in a slash.
         """
         git_root = Path(self.repo.working_dir).resolve()
-        status_args = ["--porcelain=v1", "-z", "--", "."]
+        pathspec = "."
+        if under is not None:
+            if not under.resolve().is_relative_to(git_root):
+                return []
+            pathspec = under.resolve().relative_to(git_root).as_posix() or "."
+        status_args = ["--porcelain=v1", "-z", "--", pathspec]
         if excluding is not None and excluding.resolve().is_relative_to(git_root):
             excluded = excluding.resolve().relative_to(git_root)
             status_args.append(f":(exclude){excluded.as_posix()}")
@@ -196,6 +211,13 @@ class GitRepo:
                 index += 1
 
         return changed
+
+    def has_remote(self) -> bool:
+        """
+        :return: Whether the repository has a remote: without one, what is committed exists on
+            this machine only.
+        """
+        return bool(self.repo.remotes)
 
     def merge_file(
         self, current: Path, base: Path, other: Path, labels: Tuple[str, str, str]

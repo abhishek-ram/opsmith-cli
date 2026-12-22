@@ -95,3 +95,6 @@ target-version = ["py312"]
 testpaths = ["opsmith/tests"]
 python_files = ["test_*.py"]
 addopts = "-q"
+markers = [
+    "cloud_state_backend: the test uses AWS's and GCP's real state backends, against stand-ins for their SDK clients",
+]

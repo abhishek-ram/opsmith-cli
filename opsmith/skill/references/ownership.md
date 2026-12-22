@@ -65,8 +65,9 @@ Written by Opsmith from the configuration on every render. An edit is refused: c
 | Path | What it is |
 |---|---|
 | `.opsmith/environments/*/docker_compose_deploy/docker-compose.yml` | The compose file, rendered from the configuration by env create and update. A change to it belongs in deployments.yml. |
+| `.opsmith/environments/**/opsmith_backend.tf` | Tells Terraform that a module's state is in the state bucket. It names only the kind of backend: the bucket and the key are passed to terraform init. A backend of your own goes in a .tf file of your own, and Opsmith then leaves the module's state where that file says. |
 
-An edited rendered file stops the next command that reads it with `TEMPLATE_INVALID`. Restore it from git, or delete it and run `opsmith update`, which renders it again.
+An edited rendered file stops the next command that reads it with `TEMPLATE_INVALID`. Restore it from git, or delete it: `opsmith update` renders the compose file again, and the next command that runs Terraform in a module writes its backend file again.
 
 ## State
 

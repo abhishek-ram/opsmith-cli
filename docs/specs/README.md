@@ -44,8 +44,8 @@ Nine phases from 0.4.x to 1.4.0, planned together in the [migration plan](../not
 | [Phase 1 — harness integration](2026-09-04-phase-1-harness-integration.md) | 0 | 0.6.0 |
 | [Phase 2 — service model v2](2026-09-04-phase-2-service-model-v2/) (9 parts) | 0 | 0.8.0 |
 | [Phase 3 — customization layer](2026-09-04-phase-3-customization.md) | 0, 2 | 1.0.0 |
-| [Phase 4 — remote state](2026-09-04-phase-4-remote-state.md) | 0 | 1.1.0 |
-| [Phase 5 — recipes](2026-09-04-phase-5-recipes.md) | 2, 3, 4 | 1.2.0 |
+| [Phase 4 — remote Terraform state](2026-09-04-phase-4-remote-state.md) | 0, 3 | 1.1.0 |
+| [Phase 5 — recipes](2026-09-04-phase-5-recipes.md) | 2, 3 | 1.2.0 |
 | [Phase 6 — agentic repo analysis](2026-09-04-phase-6-agentic-analysis.md) | 0, 2 | 1.3.0 |
 | [Phase 7 — MCP server](2026-09-04-phase-7-mcp-server.md) | 1, 5 | 1.3.x |
 | [Phase 8 — data durability](2026-09-04-phase-8-data-durability.md) | 2, 4 | 1.4.0 |

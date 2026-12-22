@@ -369,6 +369,22 @@ class LlmGaveUp(OpsmithError):
     code: ClassVar[str] = "LLM_GAVE_UP"
 
 
+# --- exit code 7: Terraform state ----------------------------------------------------------
+
+
+class StateLocked(OpsmithError):
+    """Another run holds the lock on a module's Terraform state."""
+
+    code: ClassVar[str] = "STATE_LOCKED"
+
+
+class StateConflict(OpsmithError):
+    """Two copies of a module's Terraform state disagree, or the state bucket belongs to another
+    project, and only a person can say which is right."""
+
+    code: ClassVar[str] = "STATE_CONFLICT"
+
+
 # --- exit code 8: something outside opsmith has to happen first ----------------------------
 
 
@@ -443,6 +459,8 @@ EXIT_CODES: Dict[str, int] = {
     "CLOUD_CREDENTIALS": 5,
     "CLOUD_PERMISSION": 5,
     "LLM_GAVE_UP": 6,
+    "STATE_LOCKED": 7,
+    "STATE_CONFLICT": 7,
     "PENDING_ACTION": 8,
 }
 """Maps every declared error code to the process exit code the CLI returns for it.
@@ -450,5 +468,5 @@ EXIT_CODES: Dict[str, int] = {
 EDIT_REQUIRED sits in the external-tool band because that is where the migration plan puts a fix
 editor that cannot be opened, even though the band is otherwise about terraform, ansible and
 docker: a document that will not validate and cannot be edited is the same kind of stop. Codes
-owned by later phases (UNKNOWN_RECIPE, STATE_*) are not declared yet.
+owned by later phases (UNKNOWN_RECIPE) are not declared yet.
 """
