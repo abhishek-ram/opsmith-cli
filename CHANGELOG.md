@@ -5,7 +5,7 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-22
 
 Remote Terraform state, [phase 4](docs/specs/2026-09-04-phase-4-remote-state.md) of the
 [migration](docs/notes/2026-09-04-migration-plan.md). On AWS and GCP every module's state is kept
