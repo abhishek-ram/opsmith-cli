@@ -47,7 +47,7 @@ provider's own key variable. The `agent` commands are the exception and need nei
 | Template files in `.opsmith/environments/<env>/<module>/`, the compose snippets included | Opsmith's until edited, then yours | Edit only when nothing above can express the change. The edit is kept, but an upgrade that changes the same file stops the run with `TEMPLATE_DRIFT`. |
 | `.opsmith/environments/<env>/docker_compose_deploy/docker-compose.yml` | Opsmith's | Never edit. It is rendered from the configuration, and an edit is refused with `TEMPLATE_INVALID`. |
 | `opsmith_backend.tf` in a Terraform module's directory | Opsmith's | Never edit. It tells Terraform the module's state is in the state bucket, and an edit is refused with `TEMPLATE_INVALID`. A backend of the user's own goes in an extension `.tf` file, and Opsmith then leaves that module's state where it says. |
-| `state.yml`, `.opsmith-manifest.json`, `.opsmith-base/`, `opsmith.auto.tfvars.json`, `opsmith.tfplan`, Terraform state (`terraform.tfstate`, `terraform.tfstate.migrated`), `.terraform/`, `.terraform.lock.hcl` | Opsmith's | Never touch. |
+| `state.yml`, `.opsmith-manifest.json`, `.opsmith-base/`, `opsmith.auto.tfvars.json`, `opsmith.tfplan`, Terraform state (`terraform.tfstate`), `.terraform/`, `.terraform.lock.hcl` | Opsmith's | Never touch. |
 | `app_id` and `state_buckets` in `deployments.yml` | Opsmith's | Never change. `app_id` is what makes the state bucket's state this project's. |
 
 When you are not sure what a file is, ask before you write:
@@ -470,10 +470,10 @@ anything is built or created.
   `.terraform/`. They are
   Opsmith's record of what it wrote and of what exists; `opsmith paths` says which files are.
 - **Never touch Terraform state yourself.** Do not edit or delete objects in the state bucket,
-  delete a local `terraform.tfstate` or `terraform.tfstate.migrated`, change `app_id`, or run
-  `terraform init -reconfigure`, `terraform state push` or `terraform force-unlock` unless the
-  user asks for it by name. Opsmith moves an environment's state to the bucket itself, the first
-  time it runs Terraform for it on the machine that holds it.
+  delete a local `terraform.tfstate`, change `app_id`, or run `terraform init -reconfigure`,
+  `terraform state push` or `terraform force-unlock` unless the user asks for it by name. Every
+  module's state is in the bucket: a local `terraform.tfstate` beside a module stops the run with
+  `STATE_CONFLICT`, for the user to settle.
 - **Never run `ansible` yourself.** Run `terraform` only to apply your own edit to a live
   environment, as [Applying an edit](#applying-an-edit) says: plan first, show the user the plan,
   and stop if it destroys or replaces anything. A partial apply is the one failure Opsmith cannot
@@ -494,12 +494,12 @@ anything is built or created.
 |---|---|---|
 | 0 | success | — |
 | 1 | unexpected failure | Report it. Re-run with `--verbose` for a traceback. |
-| 2 | usage or configuration error; `CAPACITY_UNSATISFIABLE` when no machine on offer meets the capacity plan; `TEMPLATE_DRIFT` when an edited file's default changed; `TEMPLATE_INVALID` when a file Opsmith tracks cannot be used; `UNKNOWN_ENVIRONMENT` with `error.details.missing` when a module's Terraform state cannot be found | Read `error.hint`; it names the command or flag to fix. For `CAPACITY_UNSATISFIABLE`, `error.details` has the vCPUs and RAM needed and the largest type offered: ask the user whether to plan for a smaller `--workload-scale`, lower the services' `resources`, or name an `--instance-type`. For the two template errors, see [Customizing a deployment](#when-the-run-stops-with-template_drift). For missing state, the state is still on the machine that deployed the environment: ask the user to run `opsmith release --env <env>` there once, which moves it to the state bucket. |
+| 2 | usage or configuration error; `CAPACITY_UNSATISFIABLE` when no machine on offer meets the capacity plan; `TEMPLATE_DRIFT` when an edited file's default changed; `TEMPLATE_INVALID` when a file Opsmith tracks cannot be used; `UNKNOWN_ENVIRONMENT` with `error.details.missing` when a module's Terraform state cannot be found | Read `error.hint`; it names the command or flag to fix. For `CAPACITY_UNSATISFIABLE`, `error.details` has the vCPUs and RAM needed and the largest type offered: ask the user whether to plan for a smaller `--workload-scale`, lower the services' `resources`, or name an `--instance-type`. For the two template errors, see [Customizing a deployment](#when-the-run-stops-with-template_drift). For missing state, nothing was changed: ask the user to restore the module's state from the state bucket's previous object versions. |
 | 3 | an answer is missing | Add `--answer <key>=<value>` from `error.details` and run again. |
 | 4 | an external tool failed: docker, terraform or ansible; or a deployment did not come up (`DEPLOY_UNHEALTHY`) | Read the tails in `error.details`. For a Dockerfile, fix it and validate again. For `DEPLOY_UNHEALTHY`, see below. |
 | 5 | cloud credentials or permissions | The user has to fix their credentials. Say which account and region. |
 | 6 | the model could not produce a usable result | Retry once; then hand it to the user with the explanation. |
-| 7 | Terraform state: `STATE_LOCKED` or `STATE_CONFLICT` | `STATE_LOCKED`: another run holds the lock. Wait for it to finish and run again; `terraform force-unlock` with `error.details.lock_id` only when the user knows that run is gone. `STATE_CONFLICT`: two copies of a module's state differ, or the state bucket's state belongs to another project (`error.details.claimed_by`). Only a person can settle which is right: hand the user `error.message` and `error.hint`, and change nothing. |
+| 7 | Terraform state: `STATE_LOCKED` or `STATE_CONFLICT` | `STATE_LOCKED`: another run holds the lock. Wait for it to finish and run again; `terraform force-unlock` with `error.details.lock_id` only when the user knows that run is gone. `STATE_CONFLICT`: a local `terraform.tfstate` is beside a module whose state is in the bucket, or the state bucket's state belongs to another project (`error.details.claimed_by`). Only a person can settle which is right: hand the user `error.message` and `error.hint`, and change nothing. |
 | 8 | something outside Opsmith must happen first | Do what `error.details` says, then run again. |
 
 Every failure carries a `hint` naming a runnable next command. Read it before deciding anything.

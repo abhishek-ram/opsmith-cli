@@ -486,14 +486,6 @@ class FakeStateBackend:
         self.calls.append("write_claim")
         self.claims[app_slug] = claim
 
-    def create_state(self, module_key: str, text: str) -> bool:
-        """Stores a state file's snapshot under a key that holds none, as a create-only write."""
-        self.calls.append(f"create_state:{module_key}")
-        if module_key in self.objects:
-            return False
-        self.objects[module_key] = StateSnapshot.from_json(text, module_key)
-        return True
-
     def delete(self, module_keys: List[str]):
         """Deletes exactly the keys given."""
         self.calls.append("delete")
@@ -582,7 +574,7 @@ class FakeTerraformProvisioner(FakeProvisioner):
         local state beside a bound directory as its guard does.
 
         :return: The fake bucket the directory is bound to, or None for local state.
-        :raises StateConflict: A local state has not moved.
+        :raises StateConflict: A local state is beside a bound directory.
         """
         if self.state is None or not self.state.binds(self.working_dir):
             return None

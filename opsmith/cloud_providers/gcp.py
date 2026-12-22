@@ -17,12 +17,7 @@ from typing import (
 
 import google.auth
 import google.cloud.storage as storage
-from google.api_core.exceptions import (
-    Conflict,
-    GoogleAPICallError,
-    NotFound,
-    PreconditionFailed,
-)
+from google.api_core.exceptions import Conflict, GoogleAPICallError, NotFound
 from google.auth.credentials import Credentials
 from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from google.cloud import compute_v1
@@ -429,27 +424,6 @@ class GCSStateBackend:
             client.bucket(self.bucket).blob(claim_key(app_slug)).upload_from_string(
                 claim.model_dump_json(indent=2), content_type="application/json"
             )
-
-    def create_state(self, module_key: str, text: str) -> bool:
-        """
-        Stores a module's state file in the object the GCS backend reads it from, only when
-        there is none: ``if_generation_match=0`` has Cloud Storage refuse the write rather than
-        replace a live object.
-
-        :param module_key: The module's key.
-        :param text: The state file.
-        :return: Whether it was stored; False when the object already existed.
-        """
-        client = self._storage()
-        name = self._object_name(module_key)
-        with state_bucket_errors(self.bucket, f"write {name}"):
-            try:
-                client.bucket(self.bucket).blob(name).upload_from_string(
-                    text, content_type="application/json", if_generation_match=0
-                )
-            except PreconditionFailed:
-                return False
-        return True
 
     def delete(self, module_keys: List[str]) -> None:
         """

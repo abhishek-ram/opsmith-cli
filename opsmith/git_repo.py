@@ -19,7 +19,6 @@ GITIGNORE_PATTERNS = [
     "**/*.tfstate",
     "**/*.tfstate.backup",
     f"**/{INPUTS_FILE}",
-    "**/*.tfstate.migrated",
     f"**/{PLAN_FILE}",
 ]
 

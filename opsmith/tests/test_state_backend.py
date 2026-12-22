@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 from botocore.exceptions import ClientError
-from google.api_core.exceptions import Conflict, NotFound, PreconditionFailed
+from google.api_core.exceptions import Conflict, NotFound
 
 from opsmith.cloud_providers.aws import AWSProvider, S3StateBackend
 from opsmith.cloud_providers.gcp import GCPProvider, GCSStateBackend
@@ -21,7 +21,6 @@ from opsmith.core.errors import CloudPermission, InvalidArgument, StateConflict
 from opsmith.core.state_backend import (
     AppClaim,
     StateBucket,
-    StateMove,
     StateSnapshot,
     bucket_name,
     environment_prefix,
@@ -99,7 +98,7 @@ def test_a_module_key_is_its_working_directory_under_environments(tmp_path: Path
 def test_a_snapshot_counts_only_managed_resources_that_exist():
     """
     Data sources and resources with no instance left are not something the state would lose, so
-    a state holding only those has nothing to move.
+    they are not counted as resources.
     """
     text = json.dumps(
         {
@@ -119,7 +118,7 @@ def test_a_snapshot_counts_only_managed_resources_that_exist():
 
 
 def test_an_empty_state_file_is_a_state_with_nothing_in_it():
-    """A failed first apply can leave an empty file, which is nothing to move, not an error."""
+    """A failed first apply can leave an empty file, which is a state with nothing in it."""
     assert StateSnapshot.from_json("", "local") == StateSnapshot()
 
 
@@ -127,46 +126,6 @@ def test_a_state_file_that_is_not_json_is_a_conflict():
     """A copy Opsmith cannot read is for a person to look at, never something to overwrite."""
     with pytest.raises(StateConflict):
         StateSnapshot.from_json("{not json", "local")
-
-
-@pytest.mark.parametrize(
-    "local, bucket, expected",
-    [
-        (StateSnapshot(lineage="a", serial=3, resources=0), None, StateMove.RETIRE),
-        (
-            StateSnapshot(lineage="a", serial=3, resources=0),
-            StateSnapshot(lineage="b", serial=9, resources=4),
-            StateMove.RETIRE,
-        ),
-        (StateSnapshot(lineage="a", serial=3, resources=2), None, StateMove.PUSH),
-        (
-            StateSnapshot(lineage="a", serial=3, resources=2),
-            StateSnapshot(lineage="a", serial=3, resources=2),
-            StateMove.RENAME,
-        ),
-        (
-            StateSnapshot(lineage="a", serial=3, resources=2),
-            StateSnapshot(lineage="a", serial=5, resources=2),
-            StateMove.RENAME,
-        ),
-        (
-            StateSnapshot(lineage="a", serial=5, resources=2),
-            StateSnapshot(lineage="a", serial=3, resources=2),
-            StateMove.CONFLICT,
-        ),
-        (
-            StateSnapshot(lineage="a", serial=3, resources=2),
-            StateSnapshot(lineage="b", serial=3, resources=2),
-            StateMove.CONFLICT,
-        ),
-    ],
-)
-def test_the_move_follows_the_table(local, bucket, expected):
-    """
-    Each row of the spec's table: nothing to move, nothing in the bucket, the bucket already
-    ahead, and the two cases only a person can settle - a newer local copy, or another lineage.
-    """
-    assert local.move_against(bucket) == expected
 
 
 @pytest.mark.parametrize("version", ["1.10.0", "1.12.2", "v1.10.5", "2.0.0"])
@@ -246,8 +205,6 @@ class FakeS3:
         self.buckets: Dict[str, Dict[str, Any]] = {}
         self.foreign: set = set()
         self.calls: List[str] = []
-        #: The arguments of the write that stored each object, beyond its bucket, key and body.
-        self.stored_with: Dict[str, Dict[str, Any]] = {}
 
     def head_bucket(self, Bucket: str):
         self.calls.append("head_bucket")
@@ -303,13 +260,9 @@ class FakeS3:
         body.__enter__.return_value.read.return_value = objects[Key]
         return {"Body": body}
 
-    def put_object(self, Bucket: str, Key: str, Body: bytes, **arguments: Any):
+    def put_object(self, Bucket: str, Key: str, Body: bytes, ContentType: str):
         self.calls.append("put_object")
-        objects = self._objects(Bucket, "PutObject")
-        if arguments.get("IfNoneMatch") == "*" and Key in objects:
-            raise _client_error("PreconditionFailed", 412, "PutObject")
-        objects[Key] = Body
-        self.stored_with[Key] = arguments
+        self._objects(Bucket, "PutObject")[Key] = Body
 
     def list_objects_v2(self, Bucket: str, Prefix: str, MaxKeys: int):
         self.calls.append("list_objects_v2")
@@ -477,30 +430,6 @@ def test_s3_snapshots_claims_and_deletes_round_trip(s3: FakeS3):
     assert cdn_key in objects
 
 
-def test_s3_stores_a_moved_state_as_it_is_and_never_over_an_object(s3: FakeS3):
-    """
-    A moved state is stored byte for byte, so its lineage and serial arrive with it, encrypted
-    and as JSON as Terraform stores one. The write is create-only: a key that holds an object is
-    left as it is, and the write says so rather than failing.
-    """
-    backend = _s3_backend()
-    backend.ensure()
-    objects = s3.buckets["opsmith-myapp-123456789012"]["objects"]
-    key = "myapp/tfstate/prod/virtual_machine/terraform.tfstate"
-    moved = state_json(lineage="lineage-local", serial=14)
-
-    assert backend.create_state(key, moved) is True
-    assert backend.create_state(key, state_json(lineage="another", serial=1)) is False
-
-    assert objects[key] == moved.encode()
-    assert backend.snapshot(key) == StateSnapshot(lineage="lineage-local", serial=14, resources=1)
-    assert s3.stored_with[key] == {
-        "ContentType": "application/json",
-        "ServerSideEncryption": "AES256",
-        "IfNoneMatch": "*",
-    }
-
-
 def test_the_aws_provider_offers_the_recorded_bucket_over_the_derived_one():
     """
     The backend is keyed by provider and account. An entry in state_buckets names the bucket
@@ -538,11 +467,7 @@ class FakeBlob:
             raise NotFound(self.name)
         return self.store[self.name]
 
-    def upload_from_string(
-        self, data: str, content_type: str, if_generation_match: Optional[int] = None
-    ):
-        if if_generation_match == 0 and self.name in self.store:
-            raise PreconditionFailed(self.name)
+    def upload_from_string(self, data: str, content_type: str):
         self.store[self.name] = data
 
     def delete(self):
@@ -661,24 +586,6 @@ def test_gcs_keeps_state_at_the_prefix_terraform_uses(gcs: FakeStorageClient):
 
     backend.delete([key])
     assert objects == {}
-
-
-def test_gcs_stores_a_moved_state_only_where_there_is_none(gcs: FakeStorageClient):
-    """
-    As on S3, a moved state is stored as it is, at the object the GCS backend reads, and a
-    create-only write leaves a live object where it is.
-    """
-    backend = _gcs_backend()
-    backend.ensure()
-    objects = gcs.created["opsmith-myapp-my-project"]["objects"]
-    key = "myapp/tfstate/prod/virtual_machine/terraform.tfstate"
-    moved = state_json(lineage="lineage-local", serial=14)
-
-    assert backend.create_state(key, moved) is True
-    assert backend.create_state(key, state_json(lineage="another", serial=1)) is False
-
-    assert objects["myapp/tfstate/prod/virtual_machine/default.tfstate"] == moved
-    assert backend.snapshot(key) == StateSnapshot(lineage="lineage-local", serial=14, resources=1)
 
 
 def test_gcs_reads_of_a_missing_bucket_find_nothing(gcs: FakeStorageClient):

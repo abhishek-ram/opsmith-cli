@@ -11,7 +11,6 @@ from pydantic import BaseModel, Field
 from opsmith.core.errors import StateConflict, StateLocked, TerraformFailed
 from opsmith.core.events import EventSink
 from opsmith.core.state_backend import (
-    MOVED_STATE_FILE,
     STATE_FILE,
     StateBinding,
     declares_backend,
@@ -135,12 +134,13 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         Runs ``terraform init``, once for this provisioner, never prompting.
 
         With a bucket, the backend file is written and the bucket's pairs passed, and a local
-        state beside the files stops the run: that state has not moved, and Terraform would
-        leave it behind.
+        state beside the files stops the run. Opsmith never leaves one there, so it was put
+        there by hand, and ``init`` beside it would offer to migrate it, which it cannot ask
+        without input.
 
         :param writes: Whether the command that follows writes state, which is what has the
             bucket created. A command that only reads has the claim checked and nothing more.
-        :raises StateConflict: A local state has not moved to the bucket.
+        :raises StateConflict: A local state is beside the files.
         :raises TerraformFailed: terraform is missing, or the init failed.
         """
         if self._initialized:
@@ -150,11 +150,11 @@ class TerraformProvisioner(BaseInfrastructureProvisioner):
         if state is not None:
             if (self.working_dir / STATE_FILE).exists():
                 raise StateConflict(
-                    f"{self.working_dir} holds a local Terraform state that has not moved to the"
+                    f"{self.working_dir} holds a local {STATE_FILE}, but its state is kept in the"
                     " state bucket, so Terraform was not run.",
                     hint=(
-                        "Run the command again: Opsmith moves a local state to the bucket before it"
-                        f" runs Terraform, and renames the file {MOVED_STATE_FILE}."
+                        f"Compare the local {STATE_FILE} with the bucket's copy, keep the one that"
+                        " matches what exists in the cloud, and take the local file away."
                     ),
                     details={"working_dir": str(self.working_dir)},
                 )

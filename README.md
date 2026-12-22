@@ -225,7 +225,7 @@ The skill tells the agent, in as many words:
 - Never edit the rendered compose file, `state.yml`, Terraform state or Opsmith's records of what
   it wrote into a working directory.
 - Never touch the state bucket, delete a local state file, change `app_id`, or run
-  `terraform init -reconfigure` or `terraform state push`: Opsmith moves state itself.
+  `terraform init -reconfigure` or `terraform state push`.
 - Never run ansible by hand. Run terraform only to apply an edit to a live environment, after
   showing you the plan, and stop if it would destroy or replace anything.
 - Never destroy an environment the user has not named. There is no flag that approves an
@@ -286,7 +286,7 @@ progress to stderr:
 | 4 | an external tool failed: terraform, ansible or docker |
 | 5 | cloud credentials or permissions |
 | 6 | a model step could not produce a usable result |
-| 7 | Terraform state: another run holds the lock (`STATE_LOCKED`), or two copies of a module's state differ, or the state bucket belongs to another project (`STATE_CONFLICT`) |
+| 7 | Terraform state: another run holds the lock (`STATE_LOCKED`), or a local state file is beside a module whose state is in the bucket, or the state bucket belongs to another project (`STATE_CONFLICT`) |
 | 8 | something outside Opsmith has to happen first |
 
 #### Answering questions from the command line
@@ -452,7 +452,7 @@ by file, and whether a template file has been edited.
 | owned | `deployments.yml`; `docker/<slug>/Dockerfile`, generated once; `files/` and `environments/<env>/files/`, the files services mount; the extension files you add to a working directory | you |
 | template | every file Opsmith copies into a working directory under `environments/<env>/`: Terraform modules, playbooks, `ansible.cfg`, and the compose snippets in `docker_compose_snippets/` | you, when you need to; Opsmith updates one only while it is untouched |
 | rendered | `environments/<env>/docker_compose_deploy/docker-compose.yml`, rendered from the configuration by `env create` and `update`; `opsmith_backend.tf` in each Terraform module's directory, which says its state is in the state bucket | nobody: an edit is refused |
-| state | `environments/<env>/state.yml`; `.opsmith-manifest.json` and `.opsmith-base/` in each working directory; `opsmith.auto.tfvars.json`; `opsmith.tfplan`; Terraform state, `terraform.tfstate.migrated` and `.terraform/` | Opsmith only |
+| state | `environments/<env>/state.yml`; `.opsmith-manifest.json` and `.opsmith-base/` in each working directory; `opsmith.auto.tfvars.json`; `opsmith.tfplan`; Terraform state and `.terraform/` | Opsmith only |
 
 `environments/global/<Provider>-<region>/` holds what the environments in one region share: the
 container registry, one per cloud account. `global` cannot name an environment.
@@ -522,19 +522,6 @@ apply the same environment at once: the second stops with `STATE_LOCKED` (exit 7
 permissions the bucket needs are in
 [docs/reference/2026-12-22-permissions.md](docs/reference/2026-12-22-permissions.md). A third-party cloud
 provider that offers no bucket keeps its state in local files, as before.
-
-#### Moving existing state
-
-An environment created before 1.1 has its state in `terraform.tfstate` files on the machine that
-deployed it. The first `release`, `update`, `env resize` or `destroy` of it on that machine moves
-each one to the bucket, the region's registry included, and renames the local file
-`terraform.tfstate.migrated`, as a backup. A copy the bucket already holds is not pushed again,
-and one that differs from the bucket's stops the move with `STATE_CONFLICT`, changing nothing. A
-`release` whose move fails warns and releases anyway; the other three stop. Until the move, those
-three stop everywhere else, naming the machine that holds the state.
-
-So after upgrading, release each environment once from the machine that deployed it, and commit
-what the release changed: the new `opsmith_backend.tf` files, and `app_id` and `state_buckets`.
 
 #### From another machine, or CI
 
@@ -641,11 +628,6 @@ its instance id or the registry's URL: nothing reads the new value back. And do 
 hand: the deploy playbook's variables include the whole `.env`, which is never left on disk.
 
 #### After upgrading Opsmith
-
-An environment created before 1.1 keeps its Terraform state in local files on the machine that
-deployed it, and its first `release`, `update`, `env resize` or `destroy` there moves the state to
-the bucket. Release each environment once from that machine after upgrading, then commit what the
-release changed: see [Moving existing state](#moving-existing-state).
 
 An untouched file follows Opsmith's default, so an upgrade replaces it the next time it is used.
 An edited file whose default the upgrade changed stops that run with `TEMPLATE_DRIFT` (exit 2),

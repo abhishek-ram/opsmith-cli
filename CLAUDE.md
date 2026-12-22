@@ -68,7 +68,7 @@ and is the first thing a new user does.
 | Module | Holds |
 |--------|-------|
 | `cli/` | Everything that knows about a terminal: `app.py` (Typer assembly, global options, the error handler), `output.py` (renderers), `interaction.py` (`TerminalInteraction`), `state.py` (`CliState`), `flags.py` (the flag-to-answer table), `skill_refs.py` (the skill reference generator, here because it walks the Typer app), `agent_install.py` (where the skill goes in each harness), `commands/` (one per command, plus the `@requires` and `@no_model` declarations in its `__init__.py`) |
-| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py`, `templates.py` (hashing, the manifest, materializing a working directory, the `template` commands' logic), `ownership.py` (what every path under `.opsmith/` is), `state_backend.py` (the state bucket's protocol, the binding a run's provisioners share, the claim, the move of local state) |
+| `core/` | Orchestration that never touches a terminal: `errors.py`, `events.py`, `interaction.py`, `context.py`, `provisioners.py`, `llm.py`, `config.py`, `render.py` (references, `secret()` and resolving them), `answers.py`, `steps.py`, `questions.py`, `results.py`, `operations.py`, `templates.py` (hashing, the manifest, materializing a working directory, the `template` commands' logic), `ownership.py` (what every path under `.opsmith/` is), `state_backend.py` (the state bucket's protocol, the binding a run's provisioners share, the claim) |
 | `cloud_providers/` | AWS and GCP, plus the registry third parties plug into |
 | `deployment_strategies/` | `base.py` holds the shared steps; the `monolithic/` package composes them in `strategy.py`, `bindings.py` says what references resolve to on its one machine, and `compose.py` is the pure renderer from config, bindings and answers to a `ComposeBundle` |
 | `infra/` | `providers.py`, the registry of what Opsmith knows about each infrastructure provider: port, images, connection URL, the credential env keys each image reads, accepted settings, sizing |
@@ -297,17 +297,15 @@ Terraform state is kept in a bucket on AWS and GCP, and no strategy knows. A pro
 through `state_backend(app_slug, recorded)` (`S3StateBackend` in `aws.py`, `GCSStateBackend` in
 `gcp.py`; the base returns `None`, so a plugin provider keeps local state). Every operation that
 runs Terraform calls `prepare_state` in `core/operations.py`, which binds a `StateBinding` on the
-factory with `bind_state`, checks the Terraform version (1.10, for `use_lockfile`) and the claim,
-and moves any local `terraform.tfstate` there first (`move_local_state`: decide every directory,
-then store the local file's bytes create-only, read them back, rename to `.migrated` and write the
-backend file). It is not `terraform state push`: to an S3 backend that rewrites the lineage and
-the serial, and `init` beside a local state offers to migrate it, even with `-reconfigure`, and
-cannot ask under `-input=false`. The factory hands the binding to every working directory under
-`.opsmith/environments/`, so a plugin strategy's directories are bound too. The provisioner then
-writes `opsmith_backend.tf` - only `backend "s3" {}`, since a region's registry
-directory is shared across accounts - and passes the bucket and the key on `init -reconfigure`,
-initializes before `destroy` and `get_output`, and maps a held lock to `STATE_LOCKED`. The binding
-reaches the cloud only when asked: the claim is read before the first read, and the bucket created,
+factory with `bind_state`, and checks the Terraform version (1.10, for `use_lockfile`) and the
+claim. `release` runs no Terraform and binds nothing. The factory hands the binding to every
+working directory under `.opsmith/environments/`, so a plugin strategy's directories are bound
+too. The provisioner then writes `opsmith_backend.tf` - only `backend "s3" {}`, since a region's
+registry directory is shared across accounts - and passes the bucket and the key on
+`init -reconfigure`, initializes before `destroy` and `get_output`, and maps a held lock to
+`STATE_LOCKED`. A local `terraform.tfstate` beside a bound module is refused with
+`STATE_CONFLICT` before `init`, which would offer to migrate it and cannot ask under
+`-input=false`. The binding reaches the cloud only when asked: the claim is read before the first read, and the bucket created,
 `app_id` and `state_buckets` saved, and the claim written before the first write. A module whose
 own `.tf` declares a backend is left alone (`declares_backend`). The strategy's half is
 `_require_terraform_state`, which stops a run before Terraform touches a module some `state.yml`
@@ -356,10 +354,10 @@ them; `docker_compose_deploy/docker-compose.yml` is rendered, and refused when e
 `app_id`, `state_buckets` and Terraform state are opsmith's alone.
 `opsmith/core/ownership.py` is the one place that says so: `opsmith paths` prints it and the
 skill's `references/ownership.md` is generated from it, so a new kind of file gets its row there.
-`GitRepo.ensure_gitignore` holds Opsmith's block - the Terraform state patterns, the moved
-state, `opsmith.tfplan` and `opsmith.auto.tfvars.json` - and appends whichever of
+`GitRepo.ensure_gitignore` holds Opsmith's block - the Terraform state patterns,
+`opsmith.tfplan` and `opsmith.auto.tfvars.json` - and appends whichever of
 `GITIGNORE_PATTERNS` the file lacks. It runs on `setup`, before `env create`, `update` and
-`env resize`, and before a move renames anything, so a pattern added to the block
+`env resize`, so a pattern added to the block
 reaches an existing project on its next run that applies Terraform. Still, nothing goes in the
 repository merely to be ignored: `answers.yml`, `secrets.yml`, `steps.yml` and the rendered
 `files/` are outside it entirely. A command that changes `.opsmith/` ends with `remind_to_commit`,

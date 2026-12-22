@@ -94,7 +94,6 @@ def test_a_project_with_an_older_block_gains_only_what_it_lacks(tmp_project: Pat
         "",
         "# Opsmith",
         "**/opsmith.auto.tfvars.json",
-        "**/*.tfstate.migrated",
         "**/opsmith.tfplan",
     ]
 

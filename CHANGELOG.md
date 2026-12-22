@@ -5,6 +5,18 @@ All notable changes to Opsmith are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+
+- **Moving Terraform state from local files to the state bucket.** Every environment deployed
+  before 1.1 has moved, so `release`, `update`, `env resize` and `destroy` no longer look for a
+  local `terraform.tfstate` to move. An environment created before 1.1 has to be moved with
+  1.1.2 first. `release` no longer reaches the state bucket at all. A
+  `terraform.tfstate.migrated` file a move left behind is a backup Opsmith no longer reads:
+  delete it once you trust the bucket's copy, whose earlier versions the bucket keeps. New
+  projects no longer get its `.gitignore` pattern.
+
 ## [1.1.2] - 2026-12-22
 
 ### Fixed

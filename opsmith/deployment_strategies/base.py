@@ -259,9 +259,8 @@ class BaseDeploymentStrategy(abc.ABC):
 
         if state is not None:
             hint = (
-                "The state is on the machine that deployed the environment: run this command, or"
-                f" 'opsmith release --env {environment.name}', there once and it moves to the"
-                " state bucket. Otherwise restore it from the bucket's previous object versions."
+                "Restore the module's state from the state bucket's previous object versions,"
+                " then run the command again."
             )
         else:
             hint = (

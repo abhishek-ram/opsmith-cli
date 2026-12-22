@@ -288,19 +288,7 @@ Two runs on one environment cannot apply Terraform at once: the second stops wit
 
 Re-run `opsmith agent install` for this harness, so the skill matches the new CLI.
 
-An environment created before Opsmith 1.1 keeps its Terraform state in local files on the machine
-that deployed it. Its first `release`, `update`, `env resize` or `destroy` on that machine moves
-the state to the bucket and renames each local file `terraform.tfstate.migrated`. A release whose
-move fails warns and releases anyway; the others stop. Until it has moved, the other three stop
-everywhere else with `UNKNOWN_ENVIRONMENT`, naming that machine. So, once after upgrading, release
-each environment from the machine that deployed it, then commit what the release changed:
-
-```shell
-opsmith --output json release --env prod
-git add .opsmith && git commit -m "Keep Terraform state in the state bucket"
-```
-
-The first `release` after an upgrade may also stop like this:
+The first `release` after an upgrade may stop like this:
 
 ```json
 {"ok": false, "command": "release", "error": {"code": "TEMPLATE_DRIFT", "message": "...", "hint": "...", "details": {"working_dir": "...", "environment": "prod", "conflicts": [{"path": "main.yml", "environment_path": "docker_compose_deploy/main.yml", "template": "docker_compose_deploy/aws/main.yml", "base": "...", "default": "..."}]}}}

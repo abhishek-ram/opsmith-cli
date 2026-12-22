@@ -301,6 +301,12 @@ So the move stores the local file's bytes under the module's key itself, with a 
 
 **The commit reminder names five paths and counts the rest**, and its details carry every path. `remind_to_commit` in `core/operations.py` also gives the no-remote notice. `GitRepo.uncommitted_changes` gained `under`, a directory to limit the listing to, which is how it reports only `.opsmith/`. `init_config` reminds too, as `setup` does.
 
+### 1.1.3: the move removed
+
+**The move of local state was removed in 1.1.3**, once the one environment deployed before 1.1 had moved. `move_local_state`, `local_state_dirs`, `StateMove`, the backends' create-only `create_state`, `terraform.tfstate.migrated` and its `.gitignore` pattern went with it. `release` binds nothing: it runs no Terraform, so it never reaches the bucket. An environment created before 1.1 can no longer be upgraded, except through 1.1.2. A `.gitignore` that has the pattern keeps it, since `ensure_gitignore` only adds lines.
+
+The guard against a local `terraform.tfstate` beside a bound module stays, with a hint to compare it with the bucket's copy. Only a file copied in by hand can trip it now, and without the guard `init` would stop at its own migration prompt. The missing-state hint now points only at the bucket's previous object versions. The claim, `app_id` and `env create` tests moved to `test_state_bucket.py`, with a strategy that applies one module, since the move had been their first write. The second known gap below went with the move.
+
 ### Known gaps
 
 - **Writing the claim is not conditional.** Two projects with one app slug and one account whose first writes to the bucket overlap both find no claim, and the second one's claim wins. The first one's next run stops with `STATE_CONFLICT`, after both have applied once against the same keys, under Terraform's lock. A create-only write (`IfNoneMatch` on S3, `if_generation_match=0` on GCS) would close this.

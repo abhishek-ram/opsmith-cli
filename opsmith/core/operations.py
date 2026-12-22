@@ -32,10 +32,8 @@ from opsmith.core.config import ConfigIssue, parse_infra_deps, parse_service
 from opsmith.core.context import OpsmithContext
 from opsmith.core.errors import (
     DockerFailed,
-    InteractionCancelled,
     InvalidArgument,
     InvalidConfig,
-    MissingAnswerError,
     OpsmithError,
     TemplateInvalid,
     UnknownService,
@@ -80,12 +78,7 @@ from opsmith.core.results import (
     TemplateResolveResult,
     UpdateResult,
 )
-from opsmith.core.state_backend import (
-    StateBinding,
-    local_state_dirs,
-    move_local_state,
-    require_lockfile_support,
-)
+from opsmith.core.state_backend import StateBinding, require_lockfile_support
 from opsmith.core.templates import (
     ENVIRONMENTS_DIR,
     GLOBAL_ENVIRONMENT,
@@ -212,17 +205,6 @@ def state_binding(
     )
 
 
-def state_directories(environment: DeploymentEnvironment) -> List[str]:
-    """
-    :param environment: An environment.
-    :return: The directories under ``.opsmith/environments/`` whose Terraform state is its to
-        move: its own, and its provider's region under ``global/``.
-    """
-    provider_name = environment.cloud_provider_instance.name()
-    region = environment.cloud_provider_detail.region
-    return [environment.name, f"{GLOBAL_ENVIRONMENT}/{provider_name}-{region}"]
-
-
 def prepare_state(
     ctx: OpsmithContext,
     deployment_config: DeploymentConfig,
@@ -231,12 +213,11 @@ def prepare_state(
     record_environment: bool = False,
 ) -> Optional[StateBinding]:
     """
-    Binds the run's Terraform to the environment's state bucket and moves any state still in a
-    local file there, before anything runs Terraform.
+    Binds the run's Terraform to the environment's state bucket, before anything runs Terraform.
 
-    The Terraform version and the claim are checked first, so an old Terraform or another
-    project's bucket stops the run before anything is created. With nothing local to move, the
-    bucket is not written to, and is created only when Terraform first needs it.
+    The Terraform version and the claim are checked here, so an old Terraform or another
+    project's bucket stops the run before anything is created. The bucket is not written to
+    here: it is created only when Terraform first needs it.
 
     :param ctx: The run's context.
     :param deployment_config: What the repository deploys.
@@ -244,8 +225,7 @@ def prepare_state(
     :param record_environment: Whether the configuration is saved before the first write.
     :return: The binding, or None for a provider that keeps state locally.
     :raises InvalidArgument: Terraform is too old to lock the bucket.
-    :raises StateConflict: Another project claimed the bucket, or a local state conflicts with
-        the bucket's.
+    :raises StateConflict: Another project claimed the bucket.
     """
     binding = state_binding(
         ctx,
@@ -259,34 +239,6 @@ def prepare_state(
 
     require_lockfile_support(ctx.terraform_version)
     binding.check_claim()
-
-    working_dirs = local_state_dirs(binding.environments_dir, state_directories(environment))
-    if not working_dirs:
-        return binding
-
-    # Before the first rename, so the renamed files are ignored in a project whose .gitignore an
-    # older Opsmith wrote.
-    ctx.git_repo.ensure_gitignore()
-    with ctx.events.waiting(STEP_STATE, "Moving Terraform state to the state bucket"):
-        pushed = move_local_state(binding, working_dirs)
-    bucket = binding.backend.entry().bucket
-
-    def shown(path: Path) -> str:
-        """:return: The path as the repository names it, when it is inside it."""
-        return str(path.relative_to(ctx.src_dir)) if path.is_relative_to(ctx.src_dir) else str(path)
-
-    ctx.interact.notify(
-        (
-            f"The Terraform state of '{environment.name}' is now kept in the state bucket"
-            f" '{bucket}', so any checkout can manage it. The local files were renamed"
-            " terraform.tfstate.migrated and kept as a backup."
-        ),
-        details={
-            "bucket": bucket,
-            "moved": [shown(path) for path in working_dirs],
-            "pushed": [shown(path) for path in pushed],
-        },
-    )
     return binding
 
 
@@ -1600,60 +1552,9 @@ def release(
     environment = deployment_config.get_environment(environment_name)
     bind_environment(ctx, environment_name)
 
-    moved = _move_state_before_release(ctx, deployment_config, environment)
     result = strategy_for(ctx, environment).release(deployment_config, environment)
     ctx.events.log(STEP_SETUP, f"Deployment to '{environment_name}' environment completed.")
-    if moved:
-        remind_to_commit(ctx)
     return reported(ctx, result)
-
-
-def _move_state_before_release(
-    ctx: OpsmithContext, deployment_config: DeploymentConfig, environment: DeploymentEnvironment
-) -> bool:
-    """
-    Moves the environment's Terraform state to the bucket when this machine still holds it in a
-    local file, and otherwise does nothing - not even reach the cloud.
-
-    A release runs no Terraform of its own, so a move that cannot be made never holds it up: it
-    is reported as a warning and a notice, and the next release tries again.
-
-    :param ctx: The run's context.
-    :param deployment_config: What the repository deploys.
-    :param environment: The environment being released.
-    :return: Whether the state was moved, which leaves changes under ``.opsmith/`` to commit.
-    :raises InteractionCancelled: The person cancelled, which is never a reason to carry on.
-    :raises MissingAnswerError: A question had no answer, which is not either.
-    """
-    binding = state_binding(ctx, deployment_config, environment.cloud_provider_instance)
-    if binding is None:
-        return False
-    if not local_state_dirs(binding.environments_dir, state_directories(environment)):
-        return False
-    try:
-        prepare_state(ctx, deployment_config, environment)
-        return True
-    except (InteractionCancelled, MissingAnswerError):
-        raise
-    except OpsmithError as error:
-        ctx.events.warning(
-            STEP_STATE,
-            f"The Terraform state of '{environment.name}' was not moved to the state bucket:"
-            f" {error.message}",
-        )
-        ctx.interact.notify(
-            (
-                f"The Terraform state of '{environment.name}' is still on this machine only: it"
-                f" could not be moved to the state bucket ({error.message}). The release went"
-                " ahead, and the next one tries again."
-            ),
-            details={
-                "code": error.code,
-                "hint": error.hint,
-                "next_steps": [error.hint] if error.hint else [],
-            },
-        )
-        return False
 
 
 def update(
@@ -1995,7 +1896,6 @@ __all__ = [
     "set_env_vars",
     "settable_env_vars",
     "state_binding",
-    "state_directories",
     "state_path",
     "strategy_for",
     "update",

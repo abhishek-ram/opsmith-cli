@@ -3694,8 +3694,8 @@ def test_destroy_stops_before_anything_when_a_recorded_module_has_no_state(
     strategy, deployment_config, environment, provisioners, bucket
 ):
     """
-    A recorded machine whose state is nowhere - left on the machine that deployed it - stops the
-    destroy before anything is torn down, naming where the state can be.
+    A recorded machine whose state is not in the bucket stops the destroy before anything is
+    torn down, pointing at the bucket's previous object versions.
     """
     strategy.deploy(deployment_config, environment)
     del bucket.objects[VM_KEY]
@@ -3705,7 +3705,7 @@ def test_destroy_stops_before_anything_when_a_recorded_module_has_no_state(
         strategy.destroy(deployment_config, environment)
 
     assert provisioners.actions() == []
-    assert "machine that deployed" in (raised.value.hint or "")
+    assert "previous object versions" in (raised.value.hint or "")
     assert deployment_config.environment_names == ["prod"]
 
 

@@ -9,7 +9,7 @@ implementations live beside the rest of each provider's SDK code.
 
 It also holds what a run does with a bucket: the :class:`StateBinding` every Terraform working
 directory of the run is handed, which checks the claim before the first read and creates the
-bucket before the first write, and the move of state left in local files by an older Opsmith.
+bucket before the first write.
 
 Nothing here imports a cloud provider, so the providers can import it.
 """
@@ -17,7 +17,6 @@ Nothing here imports a cloud provider, so the providers can import it.
 import hashlib
 import json
 import re
-from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import (
     TYPE_CHECKING,
@@ -33,17 +32,13 @@ from typing import (
 from pydantic import BaseModel, Field
 
 from opsmith.core.errors import InvalidArgument, StateConflict
-from opsmith.core.templates import BASE_DIR, check_rendered, write_rendered
+from opsmith.core.templates import check_rendered, write_rendered
 
 if TYPE_CHECKING:
     from opsmith.types import DeploymentConfig
 
 #: The file a Terraform module keeps its state in when nothing says otherwise.
 STATE_FILE = "terraform.tfstate"
-
-#: What a local state file is renamed to once its state is in the bucket. The new name is what
-#: stops the next run moving it again, and the file is kept as a backup.
-MOVED_STATE_FILE = "terraform.tfstate.migrated"
 
 #: The file that tells Terraform a working directory's state is in a bucket. It names only the
 #: kind of backend; the bucket and the key are passed to ``terraform init`` on the command line.
@@ -61,10 +56,6 @@ STATE_PREFIX = "tfstate"
 
 #: The longest bucket name both S3 and GCS accept.
 MAX_BUCKET_NAME = 63
-
-#: The directory ``terraform init`` keeps its own files in. Its ``terraform.tfstate`` is the
-#: backend's configuration, not a module's state.
-TERRAFORM_DIR = ".terraform"
 
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
@@ -98,22 +89,6 @@ class AppClaim(BaseModel):
 
     app_id: str = Field(..., description="The id of the project that owns the slug's state.")
     app_name: str = Field(..., description="The project's app name, for a person to read.")
-
-
-class StateMove(str, Enum):
-    """What moving one working directory's local state to the bucket comes to."""
-
-    RETIRE = "retire"
-    """The local state holds no resources: it is renamed, and nothing is moved."""
-
-    PUSH = "push"
-    """The bucket holds nothing for the module: the local state is pushed to it."""
-
-    RENAME = "rename"
-    """The bucket already holds this state or a later one: the local file is renamed."""
-
-    CONFLICT = "conflict"
-    """The two copies differ in a way only a person can settle."""
 
 
 class StateSnapshot(BaseModel):
@@ -167,34 +142,6 @@ class StateSnapshot(BaseModel):
             serial=int(data.get("serial") or 0),
             resources=managed,
         )
-
-    @classmethod
-    def read(cls, path: Path) -> "StateSnapshot":
-        """
-        :param path: A local state file.
-        :return: What it holds.
-        :raises StateConflict: It is not a Terraform state.
-        """
-        return cls.from_json(path.read_text(encoding="utf-8", errors="replace"), str(path))
-
-    def move_against(self, bucket_copy: Optional["StateSnapshot"]) -> StateMove:
-        """
-        Decides what moving this local copy to the bucket comes to.
-
-        :param bucket_copy: What the bucket holds under the module's key, or None for nothing.
-        :return: The move to make.
-        """
-        if self.resources == 0:
-            return StateMove.RETIRE
-        if bucket_copy is None:
-            return StateMove.PUSH
-        if bucket_copy.lineage == self.lineage and bucket_copy.serial >= self.serial:
-            return StateMove.RENAME
-        return StateMove.CONFLICT
-
-    def describe(self) -> Dict[str, object]:
-        """:return: The copy, for an error's details."""
-        return {"lineage": self.lineage, "serial": self.serial, "resources": self.resources}
 
 
 class StateBackend(Protocol):
@@ -254,17 +201,6 @@ class StateBackend(Protocol):
 
         :param app_slug: The app's slug.
         :param claim: The project.
-        """
-        ...
-
-    def create_state(self, module_key: str, text: str) -> bool:
-        """
-        Stores a module's state file under its key, byte for byte, only when the key holds
-        nothing: the write is refused by the bucket itself rather than replace an object.
-
-        :param module_key: The module's key.
-        :param text: The state file as Terraform wrote it, lineage and serial included.
-        :return: Whether it was stored; False when the key already held an object.
         """
         ...
 
@@ -625,17 +561,6 @@ class StateBinding:
         self.check_claim()
         return self.backend.holds_any(environment_prefix(self.app_slug, environment_name))
 
-    def create_state(self, working_dir: Path, text: str) -> bool:
-        """
-        Stores a working directory's local state file under its key, only when the key holds
-        nothing.
-
-        :param working_dir: A bound working directory.
-        :param text: Its state file.
-        :return: Whether it was stored; False when the key already held an object.
-        """
-        return self.backend.create_state(self.module_key(working_dir), text)
-
     def delete(self, working_dirs: Sequence[Path]):
         """
         Deletes the state of exactly these working directories. Versioning keeps the previous
@@ -646,104 +571,3 @@ class StateBinding:
         keys = [self.module_key(working_dir) for working_dir in working_dirs]
         if keys:
             self.backend.delete(keys)
-
-
-def local_state_dirs(environments_dir: Path, names: Sequence[str]) -> List[Path]:
-    """
-    Finds the working directories that still keep their state in a local file.
-
-    :param environments_dir: The ``.opsmith/environments`` directory.
-    :param names: The directories under it to look in, such as ``prod`` and
-        ``global/AWS-us-east-1``.
-    :return: Every working directory below them holding a ``terraform.tfstate``, a module someone
-        added beside Opsmith's included, except those that declare a backend of their own.
-        Terraform's and Opsmith's own directories are not looked in: the file of that name inside
-        ``.terraform/`` is the backend's configuration.
-    """
-    found: List[Path] = []
-    for name in names:
-        root = environments_dir / name
-        if not root.is_dir():
-            continue
-        for path in sorted(root.rglob(STATE_FILE)):
-            parts = path.relative_to(root).parts
-            if TERRAFORM_DIR in parts or BASE_DIR in parts or not path.is_file():
-                continue
-            if declares_backend(path.parent):
-                continue
-            found.append(path.parent)
-    return found
-
-
-def move_local_state(binding: StateBinding, working_dirs: Sequence[Path]) -> List[Path]:
-    """
-    Moves the state of working directories from their local files to the bucket.
-
-    What each directory comes to is decided for all of them before anything changes, so a
-    conflict in one stops the move with none of them touched. A state with resources that the
-    bucket does not hold is stored under its key byte for byte, and read back to be sure it
-    arrived with its lineage and serial. ``terraform state push`` is not used: to an S3 backend it
-    writes the resources under a new lineage and serial 1, and the next run could then tell that
-    copy from the local one only as a conflict. Every local file is then renamed to
-    :data:`MOVED_STATE_FILE`, which keeps it as a backup and stops the next run moving it again,
-    and the directory is given its backend file, so a ``terraform`` typed in it is told to
-    initialize rather than plan from no state at all.
-
-    :param binding: The bucket to move to.
-    :param working_dirs: The directories holding a local ``terraform.tfstate``.
-    :return: The directories whose state was stored.
-    :raises StateConflict: A local copy and the bucket's differ in a way only a person can settle.
-    """
-    planned: List[Tuple[Path, StateMove, StateSnapshot]] = []
-    for working_dir in working_dirs:
-        local = StateSnapshot.read(working_dir / STATE_FILE)
-        bucket_copy = binding.snapshot(working_dir)
-        move = local.move_against(bucket_copy)
-        if move is StateMove.CONFLICT:
-            assert bucket_copy is not None
-            raise StateConflict(
-                f"The Terraform state of {working_dir} differs from the state bucket's copy, so"
-                " neither was moved.",
-                hint=(
-                    "Compare the two copies and keep the one that matches what exists in the"
-                    " cloud. To keep the bucket's, rename the local terraform.tfstate to"
-                    f" {MOVED_STATE_FILE}. To keep the local one, restore it into the bucket"
-                    " from its previous object versions, or ask for help: Opsmith never"
-                    " overwrites a state it cannot account for."
-                ),
-                details={
-                    "working_dir": str(working_dir),
-                    "key": binding.module_key(working_dir),
-                    "local": local.describe(),
-                    "bucket": bucket_copy.describe(),
-                },
-            )
-        planned.append((working_dir, move, local))
-
-    pushed: List[Path] = []
-    for working_dir, move, local in planned:
-        if move is StateMove.PUSH:
-            binding.ready_for_writes()
-            text = (working_dir / STATE_FILE).read_text(encoding="utf-8")
-            stored = binding.create_state(working_dir, text)
-            arrived = binding.snapshot(working_dir)
-            if arrived is None or arrived.lineage != local.lineage or arrived.serial < local.serial:
-                raise StateConflict(
-                    f"The Terraform state of {working_dir} was not stored in the state bucket:"
-                    " the bucket's copy is not this one. The local file was kept.",
-                    hint=(
-                        "Compare the two copies and keep the one that matches what exists in the"
-                        " cloud. Opsmith never overwrites a state it cannot account for."
-                    ),
-                    details={
-                        "working_dir": str(working_dir),
-                        "key": binding.module_key(working_dir),
-                        "local": local.describe(),
-                        "bucket": arrived.describe() if arrived else None,
-                    },
-                )
-            if stored:
-                pushed.append(working_dir)
-        (working_dir / STATE_FILE).replace(working_dir / MOVED_STATE_FILE)
-        write_backend_file(working_dir, binding.backend_type)
-    return pushed

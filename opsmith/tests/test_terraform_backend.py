@@ -249,7 +249,10 @@ def test_a_directory_outside_environments_or_an_unbound_factory_keeps_local_stat
 
 
 def test_a_local_state_beside_a_bound_directory_is_refused(factory, commands, environments):
-    """A local state that has not moved stops the run: initializing would leave it behind."""
+    """
+    A local state beside a bound directory stops the run before init, which would offer to
+    migrate it and cannot ask without input.
+    """
     working_dir = environments / "prod" / "virtual_machine"
     working_dir.mkdir(parents=True)
     (working_dir / STATE_FILE).write_text("{}")
